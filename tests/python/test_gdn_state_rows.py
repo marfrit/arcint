@@ -111,7 +111,7 @@ class GdnStateRows(unittest.TestCase):
         self.assertIn("result->src[6] = rows;", b)
         self.assertIn("ggml_set_op_params_i32(result, 1, GGML_GDN_MODE_ROWS);", b,
                       "the rows form is announced by the mode word, not by src[6] alone")
-        self.assertIn("states->ne[0] == S_v * S_v * H", b, "the cache rows are D wide")
+        self.assertIn("states->ne[0] == S_k * S_v * H", b, "the cache rows are D wide")
         self.assertIn("rows->ne[0] == n_seqs", b)
         self.assertIn("ggml_gated_delta_net_rows(", self.t[GGML_H])
 

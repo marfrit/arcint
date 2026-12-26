@@ -13,7 +13,7 @@ Three new served architectures on Intel Arc Xe2, opt-in drafter speedups, OpenCL
 - **Dory 2.0 4B (`dory2`, patches `0614`, `0615`, `0619`, `0622`):**
   - Rectangular GatedDeltaNet (`S_K=64`, `S_V=32`, `m=3` Householder) in ggml core, CPU, and Intel Xe2 OpenCL, plus `SIN`/`COS` unary ops (`test-backend-ops -b GPUOpenCL -o GATED_DELTA_NET,SIN,COS`: **147/147 pass**).
   - Dynamic loop count (`--llama-dory-loops 1..4`) and `per_loop`/`last_loop` recurrent KV (`--llama-dory-kv`).
-  - `ChatDialect::Dory2`: ChatML + `<think>`/`medium_effort` reasoning + Qwen3-Coder XML & `[TOOL_CALLS]name[ARGS]{...}` tool calling & lazy grammar.
+  - `ChatDialect::Dory2`: ChatML + think-block/`medium_effort` reasoning + Qwen3-Coder XML & `[TOOL_CALLS]name[ARGS]{...}` tool calling & lazy grammar.
   - Opt-in self-speculative loop decoding (`--llama-dory-loop-draft`, default `0`) with GDP `rs_replay` rollback (`0622`).
   - Hybrid `attention.head_count_kv` GGUF metadata fallback so layer-0 GDP models admit cleanly with `/props.dory` populated.
 - **Neutrino-2 FV51 + EAGLE-3 v2 NF4 (`inkling2_loop` + `fv51`, patches `0616`, `0617`, `0620`, `0621`):**
@@ -22,7 +22,7 @@ Three new served architectures on Intel Arc Xe2, opt-in drafter speedups, OpenCL
   - EAGLE-3 v2 NF4 draft head (`eagle3_v2`, `--llama-dflash-gguf`).
 - **Nanbeige 4.3 3B (`nanbeige`, patch `0618`):**
   - Looped-transformer architecture port, KV sizing, and serving.
-  - `third_party/minja` postfix call-chaining fix (`visible_text(x).startswith(...)`) so the shipped embedded chat template renders `<think>` out of the box.
+  - `third_party/minja` postfix call-chaining fix (`visible_text(x).startswith(...)`) so the shipped embedded chat template renders thinking blocks out of the box.
 
 ### Drafter, OpenCL & ops upgrades
 
@@ -41,10 +41,10 @@ Three new served architectures on Intel Arc Xe2, opt-in drafter speedups, OpenCL
 | OpenCL `GATED_DELTA_NET,SIN,COS` | `test-backend-ops`: **147/147 pass** | 0 |
 | `GGML_OPENCL_DFLASH2_CONV=1` | `test-dflash2-conv`: **8/8 bit-exact (`max_err=0`)** | 0 |
 | Inkling 2 Mini + DSpark `--llama-copy-lookup 6` | Refactor/copy: **76.2 → 87.0 t/s (+14.2%)**, `4.88 tok/verify`, propose `0.29 s → 0.02 s`; Non-copy prose: **42.2 → 44.3 t/s (+5.0%)**, `2.11 tok/verify`; exact greedy parity on both | 0 / 0 |
-| Dory 2.0 4B (`Q4_K_M`/`Q6_K`/`Q8_0`/`BF16`) | `Q4_K_M` `k=4` **31.7 t/s** (`k=2` **49.0**, `k=1` **59.5**, 14.7% VRAM); `Q6_K` **28.0 t/s**; `Q8_0` **25.3 t/s**; `BF16` **18.3 t/s**; `<think>` + `get_weather` tool call (`58.4 t/s`) | 0 / 0 |
+| Dory 2.0 4B (`Q4_K_M`/`Q6_K`/`Q8_0`/`BF16`) | `Q4_K_M` `k=4` **31.7 t/s** (`k=2` **49.0**, `k=1` **59.5**, 14.7% VRAM); `Q6_K` **28.0 t/s**; `Q8_0` **25.3 t/s**; `BF16` **18.3 t/s**; think-block reasoning + `get_weather` tool call (`58.4 t/s`) | 0 / 0 |
 | Dory 2.0 `--llama-dory-loop-draft 3` | `Q8_0 k=4`: **25.3 → 28.2–28.8 t/s (+11–14% code/math, 1.08× overall, 87.6–89.6% accept, 3.49–3.69 tok/verify)**, 3/3 exact greedy parity. `Q4_K_M k=4`: `+2–7%` on code/math/chat (`32.3–33.8 t/s`), `0.98×` overall due to graph realloc per loop switch. | 0 / 0 |
 | Neutrino-2 FV51 + EAGLE-3 v2 NF4 | `4,627 MiB` VRAM, **1/1 graph splits**, **12.0 t/s** baseline. EAGLE-3 v2 NF4: propose **5.8 ms/draft** (6% of wall time), **61.8–71.1% accept (`3.34 tok/verify`)**, net `9.1 t/s` because `fv51_trellis.cl` currently decodes per-token without SLM/multi-token `M`-tiling (tracked for 2.0.1). | 0 / 0 |
-| Nanbeige 4.3 3B (`Q4_K_M`/`Q8_0`/`BF16`) | `Q4_K_M` **61.5 t/s**, `Q8_0` **49.0 t/s**, `BF16` **26.9 t/s**; real embedded template renders `<think>` cleanly | 0 / 0 |
+| Nanbeige 4.3 3B (`Q4_K_M`/`Q8_0`/`BF16`) | `Q4_K_M` **61.5 t/s**, `Q8_0` **49.0 t/s**, `BF16` **26.9 t/s**; real embedded template renders thinking blocks cleanly | 0 / 0 |
 
 Host / CI gates verified on `1f4c1bd8`: `arcint-test` (`ARCINT_LLAMA=ON`) **1556/1556 pass**, `apply-series.sh` **437/437 clean**, `patch_attribution_lint.py` **0 findings**, Python patch & lever-default gates **86/86 pass**.
 
