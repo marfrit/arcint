@@ -75,7 +75,7 @@ engines, and their source is the design reference (operator rule,
   prefill streaming (`code`; paper arXiv 2608.16157).
 - **Infernix** (`~/src/Infernix-ref`), CUDA Flash-Next on one GPU: a global
   LFRU expert cache, layer-walk prefill, a shared prefix cache
-  (`docs/campaigns/research-infernix.md` (on the `qfndev` branch)).
+  (`docs/campaigns/research-infernix.md` (on tag `qfndev-history`)).
 - **llama.cpp** itself (CUDA and Vulkan backends for kernel shapes, its
   server for checkpoints and slot batching), **NInfer** (`~/src/ninfer`;
   dense models fully resident on one GPU), **vllm-xpu-kernels** and
@@ -84,7 +84,7 @@ engines, and their source is the design reference (operator rule,
 An arcint measurement counts against a reference technique only if it tested
 the reference's mechanism; a conflict between a reference mechanism and an
 invariant here goes to the operator, priced. The audit that applies this
-rule to the record is `docs/campaigns/research-reference-audit.md` (on the `qfndev` branch).
+rule to the record is `docs/campaigns/research-reference-audit.md` (on tag `qfndev-history`).
 
 ### 1.1 When llama.cpp has to change: smallest sufficient divergence
 
@@ -102,7 +102,7 @@ Moving the pin is a procedure, not an event: survey upstream, port the
 series one commit at a time, run the op suites on both cards, the patches'
 own red cases, KL as served and the three services
 (`contrib/llama.cpp/README.md`, "Moving the pin"; the move of 2026-10-15 is
-`docs/campaigns/research-upstream-llama-2026-10.md` (on the `qfndev` branch)).
+`docs/campaigns/research-upstream-llama-2026-10.md` (on tag `qfndev-history`)).
 
 ## 2. Target constraints
 
@@ -881,13 +881,13 @@ the page cache: an IQ3_XXS "28 t/s" was warm pages, 4-5 t/s from ZFS,
   Recurrent state and checkpoints stay per lane. Flash-Next's indexed memory
   refuses windows. The production agent runs one lane: the two-lane test drive
   of 2026-10-08 ended because a lane slowed with the other's pool fill before
-  0026 (`docs/campaigns/lanes-agent-subagent.md` (on the `qfndev` branch)).
+  0026 (`docs/campaigns/lanes-agent-subagent.md` (on tag `qfndev-history`)).
 - **Two cards** (`--device GPU.0,GPU.1 --llama-layer-split K`): layers
   [0, K) on the first card, [K, n_layer) and the output head on the second,
   each card with its own KV, recurrent state and expert cache
   (`--llama-expert-cache A,B`), after Strata's layer split. Flash-Next at
   131,072 tokens: 21.7 t/s split at layer 36 against 19.8 on the B60 alone
-  (`measured-here`, 0.7.0; `docs/campaigns/layer-split-two-cards.md` (on the `qfndev` branch)). Not
+  (`measured-here`, 0.7.0; `docs/campaigns/layer-split-two-cards.md` (on tag `qfndev-history`)). Not
   a production configuration.
 
 ### 3.11 The image service
@@ -1238,7 +1238,7 @@ drifts by up to 0.3 % (prefill) and 1 % (decode) over a day (§5).
 The agent's decode, not in the release gate: 38.9 / 25.6 / 16.6 / 13.5 t/s
 at 4k / 55k / 130k / 200k prompt tokens, 59.2 on a code answer and 33.0 on
 prose (MTP 5 at 212,992 tokens, the 1.0.0 series, `measured-here`,
-2026-10-16, `docs/campaigns/dflash2-agent.md` on the `qfndev` branch; the
+2026-10-16, `docs/campaigns/dflash2-agent.md` on tag `qfndev-history`; the
 unit runs 245,760). The
 writer: 25.2 t/s short, 18.2 at 16k
 (0.5.8).
@@ -1375,7 +1375,7 @@ unit switch.
 
 The pin move's step 3 (every patch's red case and the KL arms on the new
 base) was done in 0.8.1 (`contrib/llama.cpp/README.md`, "Moving the pin").
-Upstream's open work that meets the series (`docs/campaigns/research-upstream-llama-2026-10.md` (on the `qfndev` branch)):
+Upstream's open work that meets the series (`docs/campaigns/research-upstream-llama-2026-10.md` (on tag `qfndev-history`)):
 the OpenCL backend split into per-op files (#29354, the natural shape for
 upstreaming), #30345 (supersedes 0010), #26631 (MUL_MAT_ID id -1), #30539
 (OpenCL declining tensors above the device's largest allocation: check
@@ -1429,7 +1429,7 @@ too, so the row count alone does not explain the 0/10; where the verifies
 fall in the text differs between the drafters. Not attributed further
 (open). Opt-in: the agent unit keeps MTP 5 at 245,760 tokens (operator,
 2026-10-16). The legs are `tests/dflash/legs.sh`
-(`docs/campaigns/dflash2-agent.md`, on the `qfndev` branch).
+(`docs/campaigns/dflash2-agent.md`, on tag `qfndev-history`).
 
 **What 1.9.6 adds, and what it leaves open.** The drafter now reads the
 target's layer inputs where the target produced them: the target keeps its

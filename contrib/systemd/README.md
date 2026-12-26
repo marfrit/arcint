@@ -16,5 +16,7 @@ Units sharing a card list each other in `Conflicts=` and `After=` so only one mo
 | `arcint-vlm.service` | `arcint` | Qwen2.5-VL-7B Q4_K_M + Q8_0 mmproj | 8083 | B60 on demand, 32,768 ctx, `image_url` |
 | `arcint-tts.service` | `arcint` | Qwen3-TTS-12Hz-1.7B Q8_0 + `codeheadf16` mmproj | 8084 | B60 on demand, `--tts --tts-gen-device cpu`, enrolled voices |
 | `arcint-stt.service` | `arcint-whisper` | Whisper large-v3-turbo (`.bin`) | 8091 | B60 on demand, `/v1/audio/transcriptions` |
+| `arcint-dory2.service` | `arcint` | Dory 2.0 4B BF16 (template, TQ #465) | 8092 | B60, dynamic loops 1-4 (`--llama-dory-loops/-kv`); quantized arms via `tools/quantize_dory2.sh`; measured numbers TBD until the card window |
+| `arcint-neutrino2.service` | `arcint` | Neutrino-2-FV51 (template, TQ #465) | 8093 | B70, FV51 trellis quant; EAGLE-3 drafter flags TBD until TQ #459; measured numbers TBD until the card window |
 
 For the minimal package template installed by `.deb`, see `contrib/packaging/arcint/`.

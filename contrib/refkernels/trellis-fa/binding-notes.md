@@ -13,7 +13,7 @@ initial `(m, l)`, f32 out `[Lq, Hq, D]`, D=128 only.
 Ours is `ggml_flash_attn_ext`, at our pin `src[0..3]` = q, k, v, mask,
 `src[4]` = sinks, `op_params[0]` scale, `[1]` max_bias, `[2]` softcap; the
 indexed-bias port adds the table and the per-pair bins (`code`,
-`docs/campaigns/inkling2-fa-bias-design.md` §3, on `qfndev`).
+`docs/campaigns/inkling2-fa-bias-design.md` §3, on tag `qfndev-history`).
 
 Surface: 1 integer handful of scalars per launch, 3 pointer-buffer conversions,
 2 layout conversions, 1 dtype conversion, 1 shape conversion, and the mask
@@ -190,5 +190,5 @@ card:
    a call into runs when the rows are not one. That is a host-side
    `build_attn_mha` change, not a kernel change.
 3. Then the arm here runs the same shapes and the answer-level KL gate
-   (`docs/campaigns/inkling2-mini-b60.md`, on `qfndev`) decides.
+   (`docs/campaigns/inkling2-mini-b60.md`, on tag `qfndev-history`) decides.
 4. `--dry` on the card first: build + kernel names only. Then the enqueue.

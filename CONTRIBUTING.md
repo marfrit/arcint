@@ -1,21 +1,28 @@
 # Contributing to arcint
 
-## The three branches
+## The two branches
 
 | Branch | What it holds | How work arrives |
 |---|---|---|
 | `main` | Tested, released code. Every release tag is on `main`. | `development` -> `main`, only after the full release gate and an outside review. |
 | `development` | Features that are finished and card-proven but have not passed a release gate. | Clean, curated commits, one per feature. Each commit names its card evidence, in the message or in the CHANGELOG's "Unreleased" section. |
-| `qfndev` | The commit collector: raw work, working notes, experiments and the campaign documents (`docs/campaigns`). | Directly, as work happens. |
 
-`development` starts from the latest release tag. A feature moves from `qfndev` to `development` only when all of these hold:
+`development` starts from the latest release tag. A feature reaches
+`development` only when all of these hold:
 
 - it is measured on the cards it serves on, not just on a CPU host. The CPU cannot run the OpenCL kernels, so a CPU-only pass does not count;
 - it meets the answer-level bar (right facts, needle and task battery; mean KL to the CPU reference at most 0.03 nats worse than the baseline; argmax agreement at most 1 point lower), including at micro-batch 1 where the change touches a decode path;
 - its tests can fail: a red case was run, and it failed;
 - the patch builds with the recipe from the pinned llama.cpp plus the series, and the unit tests pass.
 
-Working notes, campaign documents and experiments stay on `qfndev`. A `development` commit refers to a campaign document as "(on the `qfndev` branch)".
+The commit collector `qfndev` — raw work, working notes, experiments and the
+campaign documents (`docs/campaigns`) — was retired at 2.0.0 (TQ #465); the
+branch model is the two above. Its record is archived at the git tag
+`qfndev-history` (`docs/history.md`); a citation of a campaign document,
+a design note, a milestone or window record in this tree names a file at
+that tag. The living record of the tree is `CHANGELOG.md`, `DESIGN.md`,
+`docs/` and the commit messages; open work and its gates are tracked in the
+fleet task queue (`tq`).
 
 ## Releases
 

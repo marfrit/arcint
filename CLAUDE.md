@@ -2,8 +2,12 @@
 
 Source of truth: README.md (scope), DESIGN.md (architecture, invariants,
 the current measured state), llm.txt (machine summary); the dated record
-behind DESIGN.md is on the `qfndev` branch. Read DESIGN.md before touching
-anything; the invariants in §3.4/§3.8 and the gates in §5 are not negotiable.
+behind DESIGN.md — the campaign documents, design notes, milestone and
+window records — was kept on the `qfndev` branch, retired at 2.0.0, and is
+archived at the git tag `qfndev-history` (`docs/history.md`); the living
+record is `CHANGELOG.md`, `DESIGN.md`, `docs/` and the commit messages.
+Read DESIGN.md before touching anything; the invariants in §3.4/§3.8 and
+the gates in §5 are not negotiable.
 
 ## RTFM MANDATE — first, every turn
 
@@ -11,14 +15,17 @@ anything; the invariants in §3.4/§3.8 and the gates in §5 are not negotiable.
 Claude Code identically. Before the first substantive tool call of any turn
 that touches a design decision, a mechanism, a milestone or a campaign:
 
-1. Read `docs/campaigns/README.md` (on `qfndev`), and the campaign document covering the
-   work. Each is written to be sufficient on its own. (The campaign, design,
-   milestone and window documents live on the `qfndev` branch only, not on
-   `development` or `main`; `git show origin/qfndev:<path>` reads them from any
-   checkout. AGENTS.md says how; its mandate section is what the session hook
-   injects every turn.)
-2. Check `docs/campaigns/research-*.md` — the prior art may already be
-   surveyed.
+1. Read the record that covers the work. For a campaign-era defect or
+   lever: `docs/campaigns/README.md` at the tag `qfndev-history`, and the
+   campaign document covering the work. Each is written to be sufficient on
+   its own. (`qfndev`, the commit collector that carried them, was retired
+   at 2.0.0; `git show qfndev-history:<path>` reads the archived record from
+   any checkout — `git fetch origin tag qfndev-history` first if the tag is
+   not local. AGENTS.md says how; its mandate section is what the session
+   hook injects every turn.) For the current tree state: `DESIGN.md` and the
+   `CHANGELOG.md` entry the tree stands at.
+2. Check the archived `docs/campaigns/research-*.md` — the prior art may
+   already be surveyed.
 3. If the task cites an external project, read its SOURCE, not only its
    paper (`~/src/Strata-ref`, `~/src/FreeToken-ref`, `~/src/ninfer` are checked out). Where
    paper and code disagree, the code wins.
@@ -32,7 +39,7 @@ that touches a design decision, a mechanism, a milestone or a campaign:
    zombie sweep by pid.
 
 The cost of ignoring this is on the record in `AGENTS.md` and in
-`docs/research-freetoken-code.md` (on `qfndev`): a 0.5.1 serving route measured at 7.06x
+`docs/research-freetoken-code.md` (at tag `qfndev-history`): a 0.5.1 serving route measured at 7.06x
 the device residency per layer and 623x the warm forward, whose root cause
 sat in `docs/campaigns/` for ten days before it was built.
 
