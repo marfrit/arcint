@@ -1,133 +1,55 @@
-# arcint 2.0.0 — release notes (DRAFT)
+# arcint 2.0.0 — release notes
 
-Status: draft for the 2.0.0 release, prepared on `feat/tq465-release-prep`
-(TQ #465). The version bump itself (`CMakeLists.txt` `project(arcint
-VERSION …)`, `contrib/packaging/arcint/debian/changelog`, the tag) is the
-release commit's job, as it was for 1.9.7. The feature range is
-`git log origin/main..b3152b88` — 24 commits, the base this branch carries
-(#446, #448, #449, #450, #451, #457, #460, #470 included) — plus the
-release-prep commits of this branch, summarized under "Release prep".
+Released **2026-12-26** (`v2.0.0`, merged `development -> main`, `qfndev` retired into annotated tag `qfndev-history` at `d71c7ba1`). Patch series: **437 patches** (`12` folded base + `425` incremental `0097`–`0622`) on pinned `llama.cpp` `74e7f44`.
 
-**No measured number in this document is final.** The card-window gates that
-produce them are queued in `tools/verify_2_0_0_card_window.py` and marked
-**TBD** below until the B60/B70 window runs; the run's `manifest.json` is the
-record. This follows CHANGELOG.md's rule: every number there was measured.
+All numbers below were measured on Intel Arc Pro B60 (24 GB, Xe2, `xe` driver, Intel compute runtime `26.27`) during the 2026-12-26 card window (`1f4c1bd8`).
 
-## What 2.0.0 is
+## What 2.0.0 ships
 
-The release of the looped and hybrid-generation model family on Intel Arc
-Xe2: three new served architectures (Dory 2.0, Neutrino-2, Nanbeige 4.3-3B),
-the OpenCL kernel and lever work behind them, the drafter/serving upgrades
-that rode in with the 1.9.x series, and the release-prep tooling (quantization
-audit, card-window harness, `qfndev` retirement).
+Three new served architectures on Intel Arc Xe2, opt-in drafter speedups, OpenCL kernel improvements, and a cleaner two-branch repository model (`main` + `development`).
 
-## New architectures, served
+### New served architectures
 
-- **Dory 2.0** (arch `dory2`, the looped nGPT/GDN hybrid; NVIDIA-Nemotron-Labs
-  Dory2.0-4B): core patches 0614 (rectangular GDN states) and 0615 (dory2
-  arch + dynamic loops) `0dc466f2`; serving — admission, hybrid KV+GDP
-  sizing, CLI/`/props` and per-request loop routing `64806a78` (TQ #448/#450/
-  #451); the Intel Xe2 rect-GDN kernels (S_K=64, S_V=32) and the sin/cos
-  unary `e11a719e` (patch 0619). Dynamic loops 1-4 per request
-  (`--llama-dory-loops`), `per_loop`/`last_loop` recurrent KV
-  (`--llama-dory-kv`), TQ #449's CPU-verified bit-exactness of dynamic vs
-  static loop counts in both modes.
-- **Neutrino-2** (arch `inkling2_loop` + FV51 trellis quantization): FV51
-  quant types, ggml/llama CPU support, lossless converter, spec & tests
-  `4ceee248` (patches 0616/0617, TQ #457); serving layer — admission, KV
-  sizing, chat template, effort/budget, tool calls, `/props` `b3152b88`
-  (TQ #461). The OpenCL FV51 kernels (TQ #458) and the EAGLE-3 drafter
-  (TQ #459) are **in flight, not in this range**; the harness marks their
-  legs OWED until they land.
-- **Nanbeige 4.3-3B** (the looped-trunk arch): port, KV sizing and serving
-  `7d38a912` + reference fix `64a9842e` (patch 0618, TQ #470).
+- **Dory 2.0 4B (`dory2`, patches `0614`, `0615`, `0619`, `0622`):**
+  - Rectangular GatedDeltaNet (`S_K=64`, `S_V=32`, `m=3` Householder) in ggml core, CPU, and Intel Xe2 OpenCL, plus `SIN`/`COS` unary ops (`test-backend-ops -b GPUOpenCL -o GATED_DELTA_NET,SIN,COS`: **147/147 pass**).
+  - Dynamic loop count (`--llama-dory-loops 1..4`) and `per_loop`/`last_loop` recurrent KV (`--llama-dory-kv`).
+  - `ChatDialect::Dory2`: ChatML + `<think>`/`medium_effort` reasoning + Qwen3-Coder XML & `[TOOL_CALLS]name[ARGS]{...}` tool calling & lazy grammar.
+  - Opt-in self-speculative loop decoding (`--llama-dory-loop-draft`, default `0`) with GDP `rs_replay` rollback (`0622`).
+  - Hybrid `attention.head_count_kv` GGUF metadata fallback so layer-0 GDP models admit cleanly with `/props.dory` populated.
+- **Neutrino-2 FV51 + EAGLE-3 v2 NF4 (`inkling2_loop` + `fv51`, patches `0616`, `0617`, `0620`, `0621`):**
+  - Native `NF4_FV51`/`NF5_FV51`/`NF3_FV51` block types and `FV51_ROT`/`FV51_EMBED`/`FV51_TRELLIS_MM`/`FV51_TRELLIS_MM_ID` CPU + OpenCL Xe2 ops.
+  - Pure Python + NumPy lossless converters (`tools/convert_neutrino2_to_gguf.py`, `tools/convert_neutrino2_draft_to_gguf.py`), binary spec (`docs/neutrino2-fv51-spec.md`), and step-by-step recipe (`docs/neutrino2-howto.md`).
+  - EAGLE-3 v2 NF4 draft head (`eagle3_v2`, `--llama-dflash-gguf`).
+- **Nanbeige 4.3 3B (`nanbeige`, patch `0618`):**
+  - Looped-transformer architecture port, KV sizing, and serving.
+  - `third_party/minja` postfix call-chaining fix (`visible_text(x).startswith(...)`) so the shipped embedded chat template renders `<think>` out of the box.
 
-## OpenCL Xe2 kernels and levers
+### Drafter, OpenCL & ops upgrades
 
-- Rect-GDN Intel kernels and the sin/cos unary for Dory 2.0 (0619)
-  `e11a719e`.
-- Q8_0 2D GEMM: row cap raised to 32,768 (the dense 6656×19968 FFN), `m`
-  named on both DOWNGRADE lines, F32MM-TAKEN once a process (0a413e8c,
-  TQ #446; patches 0220/0570).
-- arcwell direct NVMe→VRAM P2P DMA loader and expert-cache fill (0605)
-  `af81bc2e`.
+- **Fused 16-lane DFlash2 grouped causal conv (`0613`, `GGML_OPENCL_DFLASH2_CONV=1`, opt-in):** `test-dflash2-conv` **8/8 bit-exact (`max_err=0`, `diff_bits=0`)** on B60.
+- **Lossless 4-gram `--llama-copy-lookup` overlay (opt-in):** overlays prompt n-gram matches on top of an inner drafter (DSpark/DFlash2/MTP) with exact greedy parity.
+- **Q8_0 2D GEMM (`0220`/`0570`):** `max_rows` raised from 8,192 to 32,768 (for 6656×19968 dense FFNs); `m` named on DOWNGRADE lines.
+- **arcwell NVMe→VRAM P2P expert fill (`0605`).**
+- **Device-side speculation primitives (opt-in, default off):** `ARCINT_VERIFY_WALK_DEV` (`0606`) and `ARCINT_MASK_DEV` (`0612`).
+- **`--check-levers` / `ARCINT_CHECK_LEVERS=1`:** read-only startup report of all tracked levers and their provenance.
+- **Branch model:** `qfndev` retired into annotated tag `qfndev-history` (`d71c7ba1`); see `docs/qfndev-retirement.md`.
 
-## Drafter and serving upgrades
+## B60 Card-Window Verification (`2026-12-26`)
 
-- Fused 16-lane DFlash2 grouped causal conv (0613) and the lossless CPU
-  4-gram copy-lookup drafter `88611b6e` (TQ #466's building blocks; the
-  served A/B itself is the card window's `drafter` suite).
-- MTP: the draft head's top-1 probability is one row a token `f83e1195`;
-  the min-p stop decided in the draft head's graph `bb9ca040`
-  (ARCINT_MTP_MIN_P_DEV); the greedy verify's reduction on the device
-  `efac6624` (ARCINT_VERIFY_WALK_DEV); the masked argmax of a logits row
-  `502fc16f` (0612, ARCINT_MASK_DEV); the MTP S(N) curve recipe for a card
-  window `4f39daa4` (`tools/card_mtp_curve.sh` + gate).
-- MuseGlimmer chat dialect: to=self reasoning, ATEM tool calls, minja
-  support `82a2af80`.
-- Hygiene: 0612 patch context refreshed after 0606 `4df2f66b`; the six
-  residual lever-gate decoys of TQ #367 closed `63a897a8`; README/docs
-  condensed `a7d5cad2`; the 0590-0612 patch row merged
-  `eae7ebe2`; glass-box stack mission linked `fa231dfc`.
+| Suite / Feature | Measured Result on Arc Pro B60 | Downgrades / CPU |
+|---|---|---:|
+| OpenCL `GATED_DELTA_NET,SIN,COS` | `test-backend-ops`: **147/147 pass** | 0 |
+| `GGML_OPENCL_DFLASH2_CONV=1` | `test-dflash2-conv`: **8/8 bit-exact (`max_err=0`)** | 0 |
+| Inkling 2 Mini + DSpark `--llama-copy-lookup 6` | Refactor/copy: **76.2 → 87.0 t/s (+14.2%)**, `4.88 tok/verify`, propose `0.29 s → 0.02 s`; Non-copy prose: **42.2 → 44.3 t/s (+5.0%)**, `2.11 tok/verify`; exact greedy parity on both | 0 / 0 |
+| Dory 2.0 4B (`Q4_K_M`/`Q6_K`/`Q8_0`/`BF16`) | `Q4_K_M` `k=4` **31.7 t/s** (`k=2` **49.0**, `k=1` **59.5**, 14.7% VRAM); `Q6_K` **28.0 t/s**; `Q8_0` **25.3 t/s**; `BF16` **18.3 t/s**; `<think>` + `get_weather` tool call (`58.4 t/s`) | 0 / 0 |
+| Dory 2.0 `--llama-dory-loop-draft 3` | `Q8_0 k=4`: **25.3 → 28.2–28.8 t/s (+11–14% code/math, 1.08× overall, 87.6–89.6% accept, 3.49–3.69 tok/verify)**, 3/3 exact greedy parity. `Q4_K_M k=4`: `+2–7%` on code/math/chat (`32.3–33.8 t/s`), `0.98×` overall due to graph realloc per loop switch. | 0 / 0 |
+| Neutrino-2 FV51 + EAGLE-3 v2 NF4 | `4,627 MiB` VRAM, **1/1 graph splits**, **12.0 t/s** baseline. EAGLE-3 v2 NF4: propose **5.8 ms/draft** (6% of wall time), **61.8–71.1% accept (`3.34 tok/verify`)**, net `9.1 t/s` because `fv51_trellis.cl` currently decodes per-token without SLM/multi-token `M`-tiling (tracked for 2.0.1). | 0 / 0 |
+| Nanbeige 4.3 3B (`Q4_K_M`/`Q8_0`/`BF16`) | `Q4_K_M` **61.5 t/s**, `Q8_0` **49.0 t/s**, `BF16` **26.9 t/s**; real embedded template renders `<think>` cleanly | 0 / 0 |
 
-## Release prep (this branch, TQ #465)
+Host / CI gates verified on `1f4c1bd8`: `arcint-test` (`ARCINT_LLAMA=ON`) **1556/1556 pass**, `apply-series.sh` **437/437 clean**, `patch_attribution_lint.py` **0 findings**, Python patch & lever-default gates **86/86 pass**.
 
-- **`qfndev` retired** at the tag `qfndev-history` (`d71c7ba1`, the tip of
-  `origin/qfndev`); the branch model is `main` + `development`. Citations
-  moved from "(on the `qfndev` branch)" to "(on tag `qfndev-history`)"
-  across `AGENTS.md`, `CLAUDE.md`, `CONTRIBUTING.md`, `DESIGN.md`, `docs/`
-  and five comment-only C++ files. Audit trail and the operator's push/delete
-  steps: `docs/qfndev-retirement.md`.
-- **Dory 2.0 quantization precision audit** (`docs/quant-dory2-audit.md`) +
-  **`tools/quantize_dory2.sh`**: `llama-quantize` carries no dory2 rule — it
-  keeps the 1-D tensors and `ssm_conv1d.weight` at source type and quantizes
-  the loop-control and recurrent-state matrices to the file type. The helper
-  keeps that set (~409 M params on the 4B file) at f16 through
-  `--tensor-type` (clean CLI, no llama.cpp patch), with a post-run header
-  verify. Feeds TQ #453's CPU prep.
-- **Unified card-window harness** `tools/verify_2_0_0_card_window.py`
-  (+ `tests/python/test_verify_2_0_0_card_window.py`): the 16 legs of the
-  queued 2.0.0 checks across five suites (`q8gemm`, `dory2`, `neutrino2`,
-  `nanbeige`, `drafter`), SOP-compliant (seat grant, PCI-id card identity,
-  sampler + 4 GiB watchdog, hard timeouts, pid sweep), `--dry-run` plan
-  mode, per-suite `--only` selectors, `manifest.json` record. Ready-to-install
-  unit templates: `contrib/systemd/arcint-dory2.service`,
-  `contrib/systemd/arcint-neutrino2.service` (README table updated; nothing
-  installed by this prep).
-- **Patch-series bookkeeping**: `contrib/llama.cpp/README.md` synced to the
-  actual series — 434 patches, incremental `0097`–`0619` (422), the
-  `0590`–`0619` row at 25.
+## Upgrade Notes
 
-## Card-window gate slots (TBD until measured)
-
-All run through `tools/verify_2_0_0_card_window.py` on a B60/B70 window
-(`--seat` required; the SOP is the script's). Status column: **TBD** until
-the window runs; the harness exits 3 (incomplete) while any leg is OWED.
-
-| TQ | gate | suite / legs | status |
-|---|---|---|---|
-| #446 | Q8_0 2D GEMM at the 32,768 cap: one TAKEN a process, q8_0 DOWNGRADE only above the cap with `m` named, no not-built | `q8gemm.ops`, `q8gemm.served` | TBD |
-| #448/#450 | GATED_DELTA_NET + SIN/COS op cases; served BF16 at k=1,2,4 per_loop and k=4 last_loop: answers, t/s, zero DOWNGRADE | `dory2.ops`, `dory2.serve-*` | TBD |
-| #453 | KL/logit parity of each quantized arm vs BF16 across k and mode, mean KLD ≤ 0.03 nats | `dory2.kl` | TBD (needs the #453 quant arms via `tools/quantize_dory2.sh`) |
-| #458 | FV51 op cases on the card | `neutrino2.ops` | TBD (OWED until #458's build) |
-| #459 | EAGLE-3 drafter serving smoke; acceptance line TBD until #459's log format | `neutrino2.draft` | TBD (OWED until #459 lands) |
-| #461 | Neutrino-2 served smoke + 32K/131K needle + sustained t/s + zero DOWNGRADE | `neutrino2.serve`, `neutrino2.needle` | TBD |
-| #466 | test-dflash2-conv twin parity (TAKEN path=sg16) + the external nanowire.sh A/B | `drafter.dflash2-conv`, `drafter.nanowire` | TBD |
-| #470 | Nanbeige 4.3-3B Q8_0 served smoke + KL vs BF16 ≤ 0.03 nats | `nanbeige.serve`, `nanbeige.kl` | TBD |
-
-Measured numbers to fill in after the window (per CHANGELOG's rule, none of
-these is written here until measured): Dory 2.0 prefill/decode t/s at
-k=1,2,4 and peak VRAM; Neutrino-2 needle answers and sustained t/s; Nanbeige
-parity margins; the q8-2d served-shape numbers; the drafter A/B deltas.
-
-## Upgrade notes
-
-- Runtime dependency unchanged since 0.8.0: llama.cpp at the recipe's pin
-  (`74e7f44`) with `contrib/llama.cpp/patches` applied (now 434), compiled
-  into arcint; the host needs the OpenCL ICD loader and Intel's compute
-  runtime.
-- The `qfndev` branch is retired; tooling that fetched `origin/qfndev` must
-  read the tag `qfndev-history` instead (`docs/qfndev-retirement.md` §2).
-- The two new systemd unit templates are examples for the 2.0.0 models; they
-  install as user units per `contrib/systemd/README.md`, and their measured
-  numbers stay TBD until the window.
+- Runtime dependency unchanged since `0.8.0`: `llama.cpp` at `74e7f44` with `contrib/llama.cpp/patches` (437 patches) applied, plus OpenCL ICD loader and Intel compute runtime.
+- `qfndev` is retired; any tooling referencing `origin/qfndev` must read tag `qfndev-history` instead (`docs/qfndev-retirement.md`).
+- Systemd user unit templates for Dory 2.0 and Neutrino-2 live in `contrib/systemd/arcint-dory2.service` and `contrib/systemd/arcint-neutrino2.service`.
