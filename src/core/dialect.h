@@ -23,6 +23,12 @@ namespace lgc {
 //                (`to=self` for reasoning, `to=commentary`/`to=user` for text,
 //                `to=<tool>` for calls) delimited by a content marker and a
 //                message closer, with ATEM XML tool-call blocks.
+//   Dory2        Dory 2.0's ChatML framing: the plain Qwen think pair, the
+//                template's enable_thinking/medium_effort switches (core/chat.cpp
+//                maps reasoning_effort onto both), the template's Qwen3-Coder XML
+//                call form (`<tool_call><function=...>`) AND the bracketed
+//                `kDory2ToolCalls/kDory2Args{...}` form the vocabulary carries
+//                (`kDory2ToolCalls` is one special token, id 9).
 //   Neutral      the "runs" tier's default: think blocks are split only by the
 //                vocabulary's single-token tag ids (no text scan), no tool-call
 //                parsing. The Qwen dialect replaces it only when the template
@@ -31,7 +37,7 @@ namespace lgc {
 // The constructor from bool (true = Extended, false = Qwen) is explicit: a
 // bool is not a dialect by accident.
 struct ChatDialect {
-    enum Kind : unsigned char { Qwen, Extended, Gemma4, Inkling, Harmony, MuseGlimmer, Neutral };
+    enum Kind : unsigned char { Qwen, Extended, Gemma4, Inkling, Harmony, MuseGlimmer, Dory2, Neutral };
     Kind kind = Qwen;
 
     constexpr ChatDialect() = default;
@@ -43,6 +49,7 @@ struct ChatDialect {
     constexpr bool inkling() const { return kind == Inkling; }
     constexpr bool harmony() const { return kind == Harmony; }
     constexpr bool muse_glimmer() const { return kind == MuseGlimmer; }
+    constexpr bool dory2() const { return kind == Dory2; }
     constexpr bool neutral() const { return kind == Neutral; }
     // Assistant tool calls are replayed into the template with their arguments as
     // an object, whatever the template's capability probe says. Gemma 4's template
@@ -66,8 +73,10 @@ struct ChatDialect {
     // reports requires_object_arguments false, and the backend's OR leaves the
     // answer at the probe's, so adding it here would be a guess. Muse Glimmer's
     // template explicitly raises unless tool_call.function.arguments is a mapping.
+    // Dory 2.0's template iterates `tool_call.arguments|items`, so the arguments
+    // must reach it as a mapping even if the probe did not see the branch.
     constexpr bool replays_arguments_as_object() const {
-        return kind == Gemma4 || kind == Inkling || kind == MuseGlimmer;
+        return kind == Gemma4 || kind == Inkling || kind == MuseGlimmer || kind == Dory2;
     }
     // A tool result is rendered with its function's name from our side: Inkling's template
     // looks a nameless result's tool_call_id up over ALL messages and appends every match

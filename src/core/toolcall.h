@@ -15,13 +15,15 @@
 //
 //   <tool_call>{"name": "f", "arguments": {"a": 1}}</tool_call>   (Qwen chat)
 //
-//   <tool_call>                                                   (Qwen coder)
+//   <tool_call>                                                   (Qwen coder, Dory 2.0)
 //   <function=f>
 //   <parameter=a>
 //   1
 //   </parameter>
 //   </function>
 //   </tool_call>
+//
+//   kDory2ToolCalls/kDory2Args{"a": 1}                                 (Dory 2.0 bracketed form)
 //
 //   to=functions.NAME[ <|constrain|>json]<|message|>{"a": 1}<|end|>   (Harmony)
 //
@@ -118,6 +120,19 @@ ToolCallParse parse_qwen_tool_calls(std::string_view text, const ToolSchemas* sc
 ToolCallParse parse_tool_calls(std::string_view text, ChatDialect dialect, const ToolSchemas* schemas = nullptr,
                                ParseEnd end = ParseEnd::text);
 
+// Dory 2.0's call forms (ChatDialect::Dory2): the template's Qwen3-Coder XML
+// (`<tool_call><function=NAME><parameter=K>V</parameter></function></tool_call>`,
+// and the Qwen JSON body) plus the vocabulary's bracketed alternative
+// `kDory2ToolCalls/kDory2Args{...}` (core/markers.h: kDory2ToolCalls/kDory2Args;
+// `kDory2ToolCalls` is one special token in the file's vocabulary, id 9). A turn
+// may mix both; blocks are read in text order, the bracket call's arguments are
+// the JSON object after kDory2Args. Bracketed blocks have no wrapper closer: the
+// object's closing brace is the call's end, and a turn stop or budget cut
+// inside the object emits the call incomplete (ParseEnd) or the block as raw
+// content (ParseEnd::text), per the rule in parse_tool_calls.
+ToolCallParse parse_dory2_tool_calls(std::string_view text, const ToolSchemas* schemas = nullptr,
+                                     ParseEnd end = ParseEnd::text);
+
 // Tool call ids unique across turns. A template may look a tool result's
 // function name up by its tool_call_id over the whole history (Inkling 2 Mini's
 // does, and concatenates every match): two turns that both minted call_0 then
@@ -159,6 +174,11 @@ std::size_t tool_call_hold_point(std::string_view text, std::size_t scan_from, C
 // stream that never writes a call header holds nothing extra.
 std::size_t tool_call_partial_hold(std::string_view text, ChatDialect dialect,
                                    std::string_view opener);
+// How many bytes of an already-streamed tail the caller must re-scan: the
+// longest opener marker this dialect holds back, minus one (the overlap of a
+// marker straddling the boundary). Dory 2.0 has two (the template's
+// `<tool_call>` and the vocabulary's `kDory2ToolCalls`, the longer one).
+std::size_t tool_call_scan_overlap(ChatDialect dialect, std::string_view opener);
 
 // The coder's call tags, written once here so the parser and the grammar
 // (clean-turns step 2) cannot drift. The open/close are single special tokens

@@ -1,0 +1,13 @@
+chat_template.jinja: the `tokenizer.chat_template` metadata of
+nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16 (also byte-identical to Dory1.0-4B's
+chat_template.jinja), extracted from the GGUF unchanged. sha256
+82753bef5cedc4932c1ed509b5c9a12be680fd86d1adb65bc3f7398d11c8eebc, 10,152 bytes.
+Licence: OpenMDW License Agreement, version 1.1,
+https://openmdw.ai/license/1-1/
+Used by tests/test_chat_render.cpp (Dory 2.0 template cases).
+
+The artifact is NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16's chat template, as shipped:
+ChatML turn framing, a think pair, the template's enable_thinking switch,
+medium_effort suffix for the last user turn, truncate_history_thinking history
+rule, tools block and Qwen3-Coder XML call form (the template iterates
+tool_call.arguments|items, so arguments must be a mapping).

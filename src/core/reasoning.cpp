@@ -40,6 +40,8 @@ TagRange tag_range(ChatDialect d) {
         case ChatDialect::Harmony: return {5, 1};
         // Muse Glimmer's own slice: only its to=self reasoning block and message closer.
         case ChatDialect::MuseGlimmer: return {6, 1};
+        // Dory 2.0 (and Dory1.0's identical template): the plain Qwen think pair.
+        case ChatDialect::Dory2: return {0, 1};
         // Neutral: the Qwen pair's ids decide a block where the vocabulary holds them as one
         // token each; the text rule is absent (a "runs" model's tags are not guessed at).
         case ChatDialect::Neutral: return {0, 0};
@@ -153,6 +155,7 @@ const std::vector<std::pair<std::string, std::string>>& think_tag_pairs(ChatDial
         case ChatDialect::Inkling: return inkling;
         case ChatDialect::Harmony: return harmony;
         case ChatDialect::MuseGlimmer: return muse_glimmer;
+        case ChatDialect::Dory2: return qwen;
         case ChatDialect::Neutral: return neutral;
         default: return qwen;
     }

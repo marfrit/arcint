@@ -120,5 +120,17 @@ inline constexpr std::string_view kAtemParamClose  = "</atem:para" "meter>";
 inline constexpr std::string_view kTurnStart = "<" "|im_" "start" "|>";
 inline constexpr std::string_view kTurnEnd   = "<" "|im_" "end" "|>";
 
+// Dory 2.0's ChatML framing and its bracketed alternative call form. The turn
+// markers are nTurnStart / kTurnEnd; the same file teaches Qwen3-Coder's XML
+// call (kOpen/kClose above, from core/toolcall.cpp's table) and its own
+// `kDory2ToolCalls` / `kDory2Args` form (the Mistral family's spelling, which the
+// vocabulary carries as one special token each: `kDory2ToolCalls` is id 9 of the
+// 131,072 tokens read out of Dory2.0-4B-BF16.gguf; `kDory2Args` is ordinary text
+// there, not one token). Built from parts like the rest of this table.
+inline constexpr std::string_view kDory2ToolCalls = "[" "TOOL_" "CALLS]";
+inline constexpr std::string_view kDory2Args      = "[" "ARGS" "]";
+inline constexpr std::string_view kDory2ToolResponseOpen  = "<" "tool_" "response>";
+inline constexpr std::string_view kDory2ToolResponseClose = "</" "tool_" "response>";
+
 }  // namespace markers
 }  // namespace lgc

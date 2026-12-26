@@ -30,6 +30,13 @@ at boot, before the backend. Read-only: the report changes no lever default, wri
 model and no card. The registry's values are held against the lever cell's pins in both directions by
 `tests/python/test_lever_check_mode.py`, the resolver by `tests/test_lever_report.cpp`; no lever default changed
 (`test_lever_defaults.py`, `patch_attribution_lint.py` and `test_patch_series_order.py` stay as they were).
+NEW (serving, Dory 2.0, TQ #452): the Dory2 chat dialect (`src/core/dialect.h`, `ChatDialect::Dory2`): its
+template's ChatML framing and think pair, the `medium_effort`/`truncate_history_thinking` switches mapped from
+`reasoning_effort` (`off` -> thinking off; `minimal`/`low`/`medium` -> thinking on + `medium_effort=true`, the last
+user turn carrying `{reasoning effort: efficient}`; `high`/`xhigh` -> thinking on, regular), `preserve_thinking` as the
+inverse, and tool calls in both the template's Qwen3-Coder XML form and the vocabulary's bracketed
+`[TOOL_CALLS]name[ARGS]{...}` form (parser, streaming hold-back at either opener, lazy grammar `generate_dory2_tool_grammar`).
+No default moves: `--tool-grammar` stays off and refused on the runs tier, and Dory 2.0 stays at tier runs until TQ #453.
 NEW (speculation, opt-in): a greedy verify round's decision can come from the card instead of its 1 + K logits rows
 (0606, `ARCINT_VERIFY_WALK_DEV`): a work-group a row kernel takes the first-index argmax of every row, the first row
 where an argmax differs from the draft is the boundary, and the compact answer - the row ids, the accepted count, the

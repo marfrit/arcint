@@ -1747,9 +1747,11 @@ public:
             material_failed_.store(true, std::memory_order_relaxed);
             log::warn("load", "renderer material will not be built: the 'runs' tier parses no tool calls "
                               "with this dialect; token mode is off on this unit");
-        } else if (dialect_.gemma4() || dialect_.inkling() || dialect_.muse_glimmer()) {
+        } else if (dialect_.gemma4() || dialect_.inkling() || dialect_.muse_glimmer() || dialect_.dory2()) {
             // The gateway's renderer material carries the Qwen parser rows only
             // ("qwen3-coder/1"); advertising them for this model would be wrong.
+            // Dory 2.0 has its bracketed kDory2ToolCalls/kDory2Args form on top of the
+            // template's XML form, which a qwen3-coder gateway parser does not read.
             material_failed_.store(true, std::memory_order_relaxed);
             log::warn("load", "renderer material will not be built: the gateway parser knows the Qwen tool-call "
                               "form only, not this model's; token mode is off on this unit");
@@ -2401,6 +2403,7 @@ public:
             case ChatDialect::Inkling: return think_ids_inkling_;
             case ChatDialect::Harmony: return think_ids_harmony_;
             case ChatDialect::MuseGlimmer: return think_ids_muse_glimmer_;
+            case ChatDialect::Dory2: return think_ids_qwen_;
             case ChatDialect::Neutral: return think_ids_neutral_;
             default: return think_ids_qwen_;
         }
@@ -2456,7 +2459,10 @@ public:
                     // Not the same fact: the template reads the preserve_thinking
                     // variable (the coder template's own switch), whether or not
                     // it renders reasoning_content at all.
-                    {"supports_preserve_thinking", template_src_.find("preserve_thinking") != std::string::npos},
+                    // The template reads preserve_thinking, or Dory 2.0's inverse
+                    // truncate_history_thinking which template_context translates from it.
+                    {"supports_preserve_thinking", template_src_.find("preserve_thinking") != std::string::npos ||
+                                                        is_dory2_template(template_src_)};
                     // The reasoning_effort levels the template takes (the ones it
                     // quotes), from the scan the render maps a client's level with;
                     // empty for a template that does not read the variable.

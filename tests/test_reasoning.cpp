@@ -270,3 +270,43 @@ TEST(reasoning_harmony_leaves_another_dialects_block_as_content) {
     CHECK(s.reasoning.empty());
     CHECK_EQ(s.content, raw);
 }
+
+// Dory 2.0-4B's think pair is the plain Qwen pair (core/dialect.h, ChatDialect::Dory2):
+// the template opens the block (the opener, a newline, as its generation prompt), or closes the bare pair
+// with no layout when enable_thinking=false. The split and the streamer must agree.
+TEST(reasoning_dory2_dialect_uses_the_plain_think_pair) {
+    const ChatDialect d = ChatDialect(ChatDialect::Dory2);
+    CHECK_EQ(think_tag_pairs(d).size(), size_t(1));
+    if (!think_tag_pairs(d).empty()) {
+        CHECK_EQ(think_tag_pairs(d)[0].first, std::string(markers::kThinkOpen));
+        CHECK_EQ(think_tag_pairs(d)[0].second, std::string(markers::kThinkClose));
+    }
+    // template opened: reasoning before the closer, content after (layout dropped)
+    const auto open = split_reasoning("the user wants the capital" + qwen_close() + "\n\nParis.", true, d);
+    CHECK(open.closed);
+    CHECK_EQ(open.reasoning, std::string("the user wants the capital"));
+    CHECK_EQ(open.content, std::string("Paris."));
+    // the template's thinking-off prompt ends after the bare pair: the answer is content,
+    // and a closer the model repeats at the lead is dropped with its layout (Dory's form)
+    const auto off = split_reasoning(qwen_close() + "Paris.", true, d);
+    CHECK(off.closed);
+    CHECK(off.reasoning.empty());
+    CHECK_EQ(off.content, std::string("Paris."));
+    // an undecided start still honours a block the model opens itself
+    const auto self = split_reasoning(qwen_open() + "hmm" + qwen_close() + "answer", false, d);
+    CHECK_EQ(self.reasoning, std::string("hmm"));
+    CHECK_EQ(self.content, std::string("answer"));
+    // Streaming agrees on the straddling closer
+    ReasoningStreamer st(true, d);
+    std::string r, c;
+    for (std::string_view p : {"the plan", "</thi", "nk>\n\nParis", "."}) {
+        const auto step = st.push(p);
+        r += step.reasoning;
+        c += step.content;
+    }
+    const auto tail = st.flush();
+    r += tail.reasoning;
+    c += tail.content;
+    CHECK_EQ(r, std::string("the plan"));
+    CHECK_EQ(c, std::string("Paris."));
+}

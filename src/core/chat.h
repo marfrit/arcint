@@ -232,6 +232,10 @@ bool is_harmony_template(std::string_view template_src);
 // Muse Glimmer's framing: the templates that write the turn header marker, the
 // content marker, the message closer and the ATEM function-call wrapper.
 bool is_muse_glimmer_template(std::string_view template_src);
+// Dory 2.0 (and Dory1.0-4B, whose template is byte-identical): ChatML framing,
+// the plain think pair, and the template's own medium_effort /
+// truncate_history_thinking switches (both templates carry them).
+bool is_dory2_template(std::string_view template_src);
 ChatDialect dialect_from_template(std::string_view template_src, ChatDialect fallback);
 
 // The `extra_context` a request produces: the typed switches
@@ -252,6 +256,12 @@ ChatDialect dialect_from_template(std::string_view template_src, ChatDialect fal
 // set's nearest level instead, for the kwarg too (map_reasoning_effort_to_set), no
 // level beside enable_thinking=false, and off with enable_thinking=false.
 // Enforced by test_chat.cpp's and test_chat_render.cpp's reasoning_effort_* cases.
+// The template maps `medium_effort` for Dory 2.0/Dory1.0 (is_dory2_template):
+// reasoning_effort off/none -> enable_thinking=false + medium_effort=false;
+// minimal/low/medium -> thinking on + medium_effort=true (the template appends
+// "\n\n{reasoning effort: efficient}" to the last user message); high/xhigh ->
+// thinking on + medium_effort=false. Explicit chat_template_kwargs win; and
+// preserve_thinking translates to truncate_history_thinking=!preserve_thinking.
 nlohmann::json template_context(const ChatRequest& req, std::string& error,
                                 std::string_view template_src = {});
 

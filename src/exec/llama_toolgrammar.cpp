@@ -27,10 +27,13 @@ std::string regex_escape(const std::string& s) {
 LlamaToolGrammar::LlamaToolGrammar(const llama_vocab* vocab, const std::vector<ToolSpec>& tools, bool parallel,
                                    ChatDialect dialect) {
     const bool inkling = dialect.inkling();
+    const bool dory2   = dialect.dory2();
     vocab_             = vocab;
     inkling_           = inkling;
     try {
-        gbnf_ = inkling ? generate_inkling_tool_grammar(tools, parallel) : generate_tool_grammar(tools, parallel);
+        gbnf_ = inkling ? generate_inkling_tool_grammar(tools, parallel)
+                 : dory2 ? generate_dory2_tool_grammar(tools, parallel)
+                         : generate_tool_grammar(tools, parallel);
     } catch (const std::invalid_argument& e) {
         // the client's schema: a 400, before any token (handlers.cpp guarded())
         throw InputError(std::string("tool_grammar: ") + e.what());
@@ -45,16 +48,21 @@ LlamaToolGrammar::LlamaToolGrammar(const llama_vocab* vocab, const std::vector<T
         // pattern, never a token
         patterns.push_back(inkling_tool_grammar_trigger_pattern());
     } else {
-        const std::string opener = tool_grammar_trigger();
-        std::vector<llama_token> ids(opener.size() + 4);
-        const int n = llama_tokenize(vocab, opener.c_str(), static_cast<int32_t>(opener.size()), ids.data(),
-                                     static_cast<int32_t>(ids.size()), /*add_special*/ false, /*parse_special*/ true);
-        if (n == 1) {
-            trigger_tokens.push_back(ids[0]);
-            trigger_is_token_ = true;
-        } else {
-            patterns.push_back(regex_escape(opener));
+        // Dory 2.0 has two opener words (the template's `<tool_call>` and the
+        // vocabulary's `kDory2ToolCalls`); every other dialect one.
+        const std::vector<std::string> openers = dory2 ? dory2_tool_grammar_triggers()
+                                                       : std::vector<std::string>{ tool_grammar_trigger() };
+        for (const std::string& opener : openers) {
+            std::vector<llama_token> ids(opener.size() + 4);
+            const int n = llama_tokenize(vocab, opener.c_str(), static_cast<int32_t>(opener.size()), ids.data(),
+                                         static_cast<int32_t>(ids.size()), /*add_special*/ false, /*parse_special*/ true);
+            if (n == 1) {
+                trigger_tokens.push_back(ids[0]);
+            } else {
+                patterns.push_back(regex_escape(opener));
+            }
         }
+        trigger_is_token_ = !trigger_tokens.empty() && patterns.empty();
     }
     std::vector<const char*> patterns_c;
     for (const std::string& p : patterns) patterns_c.push_back(p.c_str());

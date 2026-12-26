@@ -277,6 +277,14 @@ TEST(admission_dialects_and_the_runs_neutral_default) {
     CHECK(dialect_of(AdmittedModel::Dory1_0_4B) == ChatDialect::Qwen);
     CHECK(dialect_of(AdmittedModel::Dory1_0_4B).thinks_by_default());
     CHECK(!dialect_of(AdmittedModel::Dory1_0_4B).replays_arguments_as_object());
+    // Dory 2.0's own dialect: the same think pair, a template that reads medium_effort and
+    // a bracketed kDory2ToolCalls/kDory2Args form next to the template's Qwen3-Coder XML one
+    CHECK(dialect_of(AdmittedModel::Dory2_0_4B) == ChatDialect::Dory2);
+    CHECK(dialect_of(AdmittedModel::Dory2_0_4B).dory2());
+    CHECK(dialect_of(AdmittedModel::Dory2_0_4B).thinks_by_default());
+    CHECK(dialect_of(AdmittedModel::Dory2_0_4B).replays_arguments_as_object());
+    CHECK(!dialect_of(AdmittedModel::Dory2_0_4B).names_tool_results());
+    CHECK(!dialect_of(AdmittedModel::Dory2_0_4B).replays_reasoning_as_thinking());
     CHECK(dialect_of(AdmittedModel::Qwen35) == ChatDialect::Qwen);
     CHECK(dialect_of(AdmittedModel::Qwen35Moe) == ChatDialect::Qwen);
     CHECK(dialect_of(AdmittedModel::Qwen4Exp) == ChatDialect::Qwen);
@@ -312,6 +320,7 @@ TEST(runs_builds_no_renderer_material_and_no_token_mode) {
     CHECK(!runs_builds_renderer(AdmissionTier::Runs, ChatDialect(ChatDialect::Extended)));
     CHECK(!runs_builds_renderer(AdmissionTier::Runs, ChatDialect(ChatDialect::Gemma4)));
     CHECK(!runs_builds_renderer(AdmissionTier::Runs, ChatDialect(ChatDialect::Inkling)));
+    CHECK(!runs_builds_renderer(AdmissionTier::Runs, ChatDialect(ChatDialect::Dory2)));
     // Above the tier the dialect does not decide anything: every dialect builds.
     CHECK(runs_builds_renderer(AdmissionTier::Verified, ChatDialect(ChatDialect::Harmony)));
     CHECK(runs_builds_renderer(AdmissionTier::Optimized, ChatDialect(ChatDialect::Neutral)));

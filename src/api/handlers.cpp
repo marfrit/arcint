@@ -2189,8 +2189,8 @@ void stream_chat(const Context& ctx, const PreparedChat& prep, int slot,
             // Scan only the unexamined tail plus enough overlap for a marker
             // that straddles the boundary. Rescanning from zero on every token
             // is quadratic, and this path runs at 262k context.
-            const size_t scan_from =
-                streamed >= kToolOpen.size() ? streamed - kToolOpen.size() + 1 : 0;
+            const size_t overlap  = tool_call_scan_overlap(prep.dialect, kToolOpen);
+            const size_t scan_from = streamed >= overlap + 1 ? streamed - overlap : 0;
             const size_t marker   = tool_call_hold_point(accumulated, scan_from, prep.dialect,
                                                          kToolOpen);
             const size_t hold     = tool_call_partial_hold(accumulated, prep.dialect, kToolOpen);

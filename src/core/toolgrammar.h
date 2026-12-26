@@ -72,6 +72,24 @@ std::string generate_tool_grammar(const std::vector<ToolSpec>& tools, bool paral
 // pattern, as llama.cpp's common_sampling_add_grammar_triggers does.
 std::string tool_grammar_trigger();
 
+// Dory 2.0's call forms (ChatDialect::Dory2): the template teaches the
+// Qwen3-Coder XML form (`<tool_call><function=NAME><parameter=K>V</parameter>...
+// </function></tool_call>`), and the file's vocabulary also carries the
+// bracketed alternative `kDory2ToolCalls/kDory2Args{...}` (`kDory2ToolCalls` is one
+// special token, id 9; `kDory2Args` is text). The grammar accepts either form, the
+// bracket call's arguments constrained to the declared schema with the
+// vendored schema closure (llama.cpp's common/parsers/ministral3.cpp peg for
+// `kDory2ToolCalls/kDory2Args`, plus the Qwen3-Coder block the template itself
+// teaches), parallel calls following the request as in generate_tool_grammar.
+// Throws std::invalid_argument for a schema that cannot be constrained (not an
+// object, or one the closure refuses). Empty when no tools are declared.
+std::string generate_dory2_tool_grammar(const std::vector<ToolSpec>& tools, bool parallel = true);
+
+// The trigger words of that grammar, in order: the template's `<tool_call>`
+// and the vocabulary's `kDory2ToolCalls`. The caller makes each a trigger TOKEN
+// where the vocabulary holds it as one, else a regex-escaped pattern.
+std::vector<std::string> dory2_tool_grammar_triggers();
+
 // Inkling 2 Mini's call form (ChatDialect::Inkling), modelled on mainline
 // llama.cpp's common/parsers/inkling.cpp (commit 690b87d8, 2026-11-21:
 // common_chat_params_init_inkling, `open` / `args` / the lazy trigger). One

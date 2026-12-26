@@ -202,9 +202,11 @@ ChatDialect dialect_of(AdmittedModel m) {
         // block when thinking is on, the template's default) and the Qwen coder's function/parameter
         // call form (`code`: the GGUF's template text; tests/test_chat_render.cpp, test_toolcall.cpp)
         case AdmittedModel::Dory1_0_4B: return ChatDialect::Qwen;
-        // Dory 2.0-4B speaks the same ChatML framing and Qwen coder call form as Dory1.0 (`code`: the
-        // GGUF's template text)
-        case AdmittedModel::Dory2_0_4B: return ChatDialect::Qwen;
+        // Dory 2.0-4B (Dory1.0-4B's template is byte-identical): ChatML framing, the plain think
+        // pair, the template's enable_thinking/medium_effort switches, the Qwen coder call form
+        // and the bracketed `kDory2ToolCalls/kDory2Args{...}` form (`code`: the GGUF's template and
+        // token table; core/dialect.h, tests/test_chat_render.cpp)
+        case AdmittedModel::Dory2_0_4B: return ChatDialect::Dory2;
         // Nanbeige 4.3 3B: the tree's default dialect for a family without its own (Qwen); the runs
         // tier parses no tool calls, and the file's template probe wins where it disagrees.
         case AdmittedModel::Nanbeige43_3B: return ChatDialect::Qwen;

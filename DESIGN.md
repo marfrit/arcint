@@ -446,6 +446,35 @@ measured on 2026-11-07.
   and the dory2 `effort_loops` map (`code`, `tests/test_dory2.cpp`, `tests/test_props.cpp`;
   card rows owed, TQ #453).
 
+  **Chat template, reasoning and tool calls** (TQ #452). `code`: the GGUF's
+  template byte for byte (10,152 bytes, sha256 82753bef…, the same text Dory1.0-4B
+  ships; vendored under `third_party/model-templates/dory2-4b/`) and its token
+  table: ChatML framing (the turn markers of `core/markers.h`), the plain think
+  pair (the same pair; see `core/markers.h`) with the generation prompt opening the block when thinking is on and the
+  bare pair with no layout when off, the template's `enable_thinking`,
+  `medium_effort` (last user turn gets `\n\n{reasoning effort: efficient}`) and
+  `truncate_history_thinking` switches, and a tools block in `<tools>`. The model
+  speaks `ChatDialect::Dory2` (`src/core/dialect.h`, admitted as Dory2_0_4B at tier
+  `runs` until TQ #453; `dialect_from_template` reads the template's own
+  signature, so Dory1.0's identical template gets it too). `template_context`
+  maps `reasoning_effort` onto the template's three modes: off/none ->
+  `enable_thinking=false` + `medium_effort=false`; minimal/low/medium -> thinking on
+  with `medium_effort=true`; high/xhigh -> thinking on, `medium_effort=false`;
+  explicit chat_template_kwargs win, and `preserve_thinking` translates to
+  `truncate_history_thinking=!preserve_thinking`. Tool calls parse the template's
+  Qwen3-Coder XML form (the `tool_call_tags()` tags) and the vocabulary's
+  bracketed `kDory2ToolCalls` NAME `kDory2Args` `{json}` form (the markers of
+  `core/markers.h`, kDory2ToolCalls is one special token, id 9), both
+  in one turn in text order, with streaming hold-back at either opener
+  (`parse_dory2_tool_calls`, `tests/test_toolcall.cpp`) and a lazy tool-call
+  grammar covering both (`generate_dory2_tool_grammar`, `LlamaToolGrammar`; the
+  `--tool-grammar` lever stays off and refused on the runs tier). Renderer
+  material and gateway token mode stay off for this dialect (the gateway parser
+  knows the Qwen form only, as for Gemma 4/Inkling/Muse Glimmer). Cell-level
+  evidence: `tests/test_chat_render.cpp` (goldens rendered from the template file),
+  `tests/test_reasoning.cpp`, `tests/test_toolcall.cpp`, `tests/test_toolgrammar.cpp`,
+  `tests/test_admission.cpp`, `tests/test_dory2.cpp`; no card row.
+
 - **Nanbeige 4.3-3B** (`nanbeige`, Nanbeige4.3-3B, admitted 2026-12-26 at tier `runs`
   until the card gate TQ #470; contrib/llama.cpp patch 0618; `src/core/nanbeige.h`).
   `code`, read from the GGUF's metadata: 22 physical blocks, 3072 wide, 48 query heads over

@@ -887,6 +887,19 @@ bool is_muse_glimmer_template(std::string_view template_src) {
            template_src.find(markers::kAtemCallsOpen) != std::string_view::npos;
 }
 
+bool is_dory2_template(std::string_view template_src) {
+    // Dory 2.0-4B's template (and Dory1.0-4B's, byte-identical): ChatML framing,
+    // the plain think pair, and both of the template's own switches. The two
+    // switch names together are the family's signature (Qwen's coder template
+    // reads preserve_thinking; no other template in this tree reads both).
+    return template_src.find(markers::kTurnStart) != std::string_view::npos &&
+           template_src.find(markers::kTurnEnd) != std::string_view::npos &&
+           template_src.find(markers::kThinkOpen) != std::string_view::npos &&
+           template_src.find(markers::kThinkClose) != std::string_view::npos &&
+           template_src.find("medium_effort") != std::string_view::npos &&
+           template_src.find("truncate_history_thinking") != std::string_view::npos;
+}
+
 std::string chat_template_text(const char* embedded) { return embedded ? embedded : ""; }
 
 ChatDialect dialect_from_template(std::string_view template_src, ChatDialect fallback) {
@@ -896,6 +909,10 @@ ChatDialect dialect_from_template(std::string_view template_src, ChatDialect fal
     // speaks it; the table's answer is only the fallback.
     if (is_harmony_template(template_src)) return ChatDialect(ChatDialect::Harmony);
     if (is_muse_glimmer_template(template_src)) return ChatDialect(ChatDialect::MuseGlimmer);
+    // Dory 2.0-4B's template (Dory1.0-4B's too: byte-identical): its own dialect,
+    // which adds the medium_effort mapping and the bracketed call form on top of
+    // the Qwen think pair and XML form the template itself teaches.
+    if (is_dory2_template(template_src)) return ChatDialect(ChatDialect::Dory2);
     // The "runs" tier's neutral default becomes Qwen only when the template carries the
     // Qwen call form; a family whose identity is Qwen keeps it (an unmeasured size).
     if (fallback.neutral() &&
@@ -1279,6 +1296,36 @@ nlohmann::json template_context(const ChatRequest& req, std::string& error,
             extra["reasoning_effort"] = "low";
         if (!extra.contains("reasoning_effort") && req.has_enable_thinking && !req.enable_thinking)
             extra["reasoning_effort"] = "low";
+    }
+    // Dory 2.0/Dory1.0's template reads enable_thinking and medium_effort (never
+    // reasoning_effort). Map the effective level onto the template's three modes:
+    // off -> enable_thinking=false, medium_effort=false; minimal/low/medium ->
+    // thinking on with medium_effort=true (the template's own efficient suffix
+    // "\n\n{reasoning effort: efficient}" on the last user turn); high/xhigh ->
+    // thinking on, medium_effort=false. An explicit chat_template_kwargs value
+    // wins over the map; preserve_thinking is the inverse of the template's
+    // truncate_history_thinking.
+    if (is_dory2_template(template_src)) {
+        if (req.has_preserve_thinking && !extra.contains("truncate_history_thinking"))
+            extra["truncate_history_thinking"] = !req.preserve_thinking;
+        const EffectiveEffort eff = effective_reasoning_effort(req);
+        if (eff.present && eff.is_string) {
+            const std::string lvl = effort_lower(eff.level);
+            if (reasoning_effort_off_alias(lvl)) {
+                if (!client_enable_thinking_true(req) && !extra.contains("enable_thinking"))
+                    extra["enable_thinking"] = false;
+                if (!extra.contains("medium_effort")) extra["medium_effort"] = false;
+            } else if (reasoning_effort_rank(lvl) >= 0) {
+                if (!(req.has_enable_thinking && !req.enable_thinking) && !extra.contains("enable_thinking"))
+                    extra["enable_thinking"] = true;
+                if (!extra.contains("medium_effort"))
+                    extra["medium_effort"] =
+                        !(req.has_enable_thinking && !req.enable_thinking) &&
+                        (lvl == "minimal" || lvl == "low" || lvl == "medium");
+            }
+        } else if (req.has_enable_thinking && !req.enable_thinking && !extra.contains("medium_effort")) {
+            extra["medium_effort"] = false;
+        }
     }
     return extra;
 }

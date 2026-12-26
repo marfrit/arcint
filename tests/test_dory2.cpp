@@ -43,10 +43,14 @@ TEST(dory2_admission_identity_and_geometry) {
     const ModelGeometry g = dory2_4b();
     const Admission a = admit("dory2", g);
     CHECK(a.model == AdmittedModel::Dory2_0_4B);
-    // newly admitted with no measured card row yet: runs, so no promise is made and the dialect
-    // is the one the table names (Qwen) until the card gate passes (see TQ #453)
+    // newly admitted with no measured card row yet: runs, so no promise is made; the table names
+    // the Dory 2.0 dialect (ChatML framing, Qwen think pair, medium_effort mapping, the template's
+    // XML call form and the bracketed kDory2ToolCalls/kDory2Args form) until the card gate passes (TQ #453)
     CHECK(a.tier == AdmissionTier::Runs);
-    CHECK(dialect_of(a.model) == ChatDialect::Qwen);
+    CHECK(dialect_of(a.model) == ChatDialect::Dory2);
+    CHECK(dialect_of(a.model).dory2());
+    CHECK(dialect_of(a.model).thinks_by_default());
+    CHECK(dialect_of(a.model).replays_arguments_as_object());
     // near misses: physical count, width, heads, KV heads, head_dim and vocab are all part of the
     // identity. The executed count (76 at k=2, 124 at k=4) is not the physical count and is refused
     // with no identity (runs, neutral dialect)

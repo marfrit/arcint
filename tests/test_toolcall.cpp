@@ -724,3 +724,181 @@ TEST(toolcut_harmony_a_closer_prefix_at_the_end_is_cut_markup) {
             }
         }
 }
+
+// ---- Dory 2.0 tool calls: the bracketed kDory2ToolCalls name kDory2Args form ----
+//
+// The template teaches the Qwen3-Coder XML form (above, parsed the same way under
+// ChatDialect::Dory2); the vocabulary also carries kDory2ToolCalls as one special
+// token (id 9), so a model may call in the bracketed form
+// kDory2ToolCallsNAMEkDory2Args{...}. Both forms are parsed under Dory2, in text
+// order, and a turn may mix them. Markers come from core/markers.h.
+namespace {
+
+ChatDialect dory2_d() { return ChatDialect(ChatDialect::Dory2); }
+std::string d2_open() { return std::string(markers::kDory2ToolCalls); }
+std::string d2_args() { return std::string(markers::kDory2Args); }
+
+}  // namespace
+
+TEST(toolcall_dory2_bracketed_single_call) {
+    const std::string text =
+        "I will look it up.\n" + d2_open() + "get_weather" + d2_args() + "{\"city\": \"Kassel\"}";
+    const auto r = parse_tool_calls(text, dory2_d());
+    CHECK_EQ(r.calls.size(), 1u);
+    if (r.calls.size() != 1u) return;
+    CHECK_EQ(r.calls[0].name, std::string("get_weather"));
+    CHECK_EQ(r.calls[0].id, std::string("call_0"));
+    CHECK_EQ(json::parse(r.calls[0].arguments)["city"].get<std::string>(), std::string("Kassel"));
+    CHECK_EQ(r.content, std::string("I will look it up.\n"));
+    CHECK(!r.truncated);
+    // spaces around the name and before the object are layout, not the name
+    const auto sp = parse_tool_calls(d2_open() + "  run_query \n" + d2_args() + "  {\"sql\":\"x\"}\n", dory2_d());
+    CHECK_EQ(sp.calls.size(), 1u);
+    if (sp.calls.size() == 1u) {
+        CHECK_EQ(sp.calls[0].name, std::string("run_query"));
+        CHECK_EQ(json::parse(sp.calls[0].arguments)["sql"].get<std::string>(), std::string("x"));
+    }
+}
+
+TEST(toolcall_dory2_bracketed_multi_calls_and_mixed_xml) {
+    // two bracketed calls back to back, no separator; then a bracketed and an XML
+    const std::string multi =
+        d2_open() + "f" + d2_args() + "{\"a\":1}" +
+        d2_open() + "g" + d2_args() + "{\"b\":2}";
+    const auto r = parse_tool_calls(multi, dory2_d());
+    CHECK_EQ(r.calls.size(), 2u);
+    if (r.calls.size() == 2u) {
+        CHECK_EQ(r.calls[0].id, std::string("call_0"));
+        CHECK_EQ(r.calls[1].id, std::string("call_1"));
+        CHECK_EQ(r.calls[0].name, std::string("f"));
+        CHECK_EQ(r.calls[1].name, std::string("g"));
+    }
+    CHECK_EQ(r.content, std::string(""));
+
+    const std::string xml = std::string(tool_call_tags().open) + "\n<function=h>\n</function>\n" +
+                            std::string(tool_call_tags().close);
+    const std::string mixed = "pre " + d2_open() + "f" + d2_args() + "{\"a\":1}" + " mid " + xml + " post";
+    const auto m = parse_tool_calls(mixed, dory2_d());
+    CHECK_EQ(m.calls.size(), 2u);
+    if (m.calls.size() == 2u) {
+        CHECK_EQ(m.calls[0].name, std::string("f"));
+        CHECK_EQ(m.calls[1].name, std::string("h"));
+    }
+    CHECK_EQ(m.content, std::string("pre  mid  post"));
+}
+
+TEST(toolcall_dory2_bracketed_malformed_blocks_stay_content) {
+    // no args marker at all: truncated, the raw block back in the content
+    {
+        const std::string text = "hi " + d2_open() + "get_weather";
+        const auto r = parse_tool_calls(text, dory2_d());
+        CHECK(r.truncated);
+        CHECK(r.calls.empty());
+        CHECK_EQ(r.content, text);
+        CHECK(!r.reject_reason.empty());
+    }
+    // no name
+    {
+        const std::string text = d2_open() + d2_args() + "{\"a\":1}";
+        const auto r = parse_tool_calls(text, dory2_d());
+        CHECK(r.truncated);
+        CHECK(r.calls.empty());
+        CHECK_EQ(r.content, text);
+        CHECK(r.reject_reason.find("names no function") != std::string::npos);
+    }
+    // arguments not an object (array)
+    {
+        const std::string text = d2_open() + "f" + d2_args() + "[1,2]";
+        const auto r = parse_tool_calls(text, dory2_d());
+        CHECK(r.truncated);
+        CHECK(r.calls.empty());
+        CHECK_EQ(r.content, text);
+        CHECK(r.reject_reason.find("open with no '{'") != std::string::npos);
+    }
+    // a second opener before the first one's args marker does not lend its args to it
+    {
+        const std::string text = d2_open() + "bad" + d2_open() + "f" + d2_args() + "{\"a\":1}";
+        const auto r = parse_tool_calls(text, dory2_d());
+        CHECK(r.truncated);
+        CHECK(r.calls.empty());
+        CHECK_EQ(r.content, text);
+    }
+    // malformed JSON: the offset names the failing byte (a raw TAB inside a string)
+    {
+        const std::string head = d2_open() + "f" + d2_args() + "{\"a\":\"";
+        const std::string text = head + "\t" + "\"}";
+        const auto r = parse_tool_calls(text, dory2_d());
+        CHECK(r.truncated);
+        CHECK(r.calls.empty());
+        CHECK(r.reject_reason.rfind("JSON parse error: ", 0) == 0);
+        CHECK(r.reject_offset != std::string::npos && r.reject_offset < text.size() && text[r.reject_offset] == '\t');
+    }
+    // an unclosed object in text mode is raw content with the reason; in item mode
+    // the call is minted incomplete with the generated prefix
+    {
+        const std::string text = d2_open() + "f" + d2_args() + "{\"city\":\"Kas";
+        const auto raw = parse_tool_calls(text, dory2_d(), nullptr, ParseEnd::text);
+        CHECK(raw.truncated);
+        CHECK(raw.calls.empty());
+        CHECK_EQ(raw.content, text);
+        CHECK(raw.reject_reason.find("never closes") != std::string::npos);
+        const auto cut = parse_tool_calls(text, dory2_d(), nullptr, ParseEnd::cut_call);
+        CHECK(cut.truncated);
+        CHECK_EQ(cut.calls.size(), 1u);
+        if (cut.calls.size() == 1u) {
+            CHECK(cut.calls[0].incomplete);
+            CHECK_EQ(cut.calls[0].name, std::string("f"));
+            CHECK_EQ(cut.calls[0].arguments, std::string("{\"city\":\"Kas"));
+        }
+        CHECK_EQ(cut.content, std::string(""));
+    }
+    // a turn stop right after a complete object is a whole call, never incomplete
+    {
+        const std::string text = d2_open() + "f" + d2_args() + "{\"a\":1}";
+        const auto stop = parse_tool_calls(text, dory2_d(), nullptr, ParseEnd::cut_call_stop);
+        CHECK(!stop.truncated);
+        CHECK_EQ(stop.calls.size(), 1u);
+        if (stop.calls.size() == 1u) CHECK(!stop.calls[0].incomplete);
+    }
+    // cut before the args marker: name complete (partial args marker at the tail
+    // is markup being generated), call minted incomplete
+    {
+        const std::string text = d2_open() + "get_we" + d2_args().substr(0, 4);
+        const auto cut = parse_tool_calls(text, dory2_d(), nullptr, ParseEnd::cut_call);
+        CHECK(cut.truncated);
+        CHECK_EQ(cut.calls.size(), 1u);
+        if (cut.calls.size() == 1u) {
+            CHECK(cut.calls[0].incomplete);
+            CHECK_EQ(cut.calls[0].name, std::string("get_we"));
+            CHECK(cut.calls[0].arguments.empty());
+        }
+        // with no name at all it stays content
+        const std::string empty = d2_open() + d2_args().substr(0, 4);
+        const auto none = parse_tool_calls(empty, dory2_d(), nullptr, ParseEnd::cut_call);
+        CHECK(none.calls.empty());
+        CHECK_EQ(none.content, empty);
+    }
+}
+
+TEST(toolcall_dory2_bracketed_streaming_hold_points) {
+    // the streaming hold-back must stop at the bracketed opener too: a client must
+    // not see the call's framing in content deltas, and a split opener is held
+    const std::string open = std::string(tool_call_open(dory2_d()));
+    CHECK_EQ(open, std::string(tool_call_tags().open));
+    CHECK_EQ(std::string(tool_call_close(dory2_d())), std::string(tool_call_tags().close));
+    CHECK_EQ(tool_call_scan_overlap(dory2_d(), open), std::size_t(11));   // max(11,12) - 1
+    const std::string before = "answer text then " + d2_open() + "f" + d2_args() + "{\"a\":1}";
+    const size_t h = tool_call_hold_point(before, 0, dory2_d(), open);
+    CHECK_EQ(h, before.find(d2_open()));
+    // earliest of the two markers wins
+    const std::string xmlfirst = std::string(tool_call_tags().open) + "\n<function=f>";
+    CHECK_EQ(tool_call_hold_point(xmlfirst, 0, dory2_d(), open), size_t(0));
+    const std::string bracketfirst = d2_open() + "f" + d2_args() + "{}" + std::string(tool_call_tags().open);
+    CHECK_EQ(tool_call_hold_point(bracketfirst, 0, dory2_d(), open), size_t(0));
+    // partial tails of either marker are held; ordinary text is not
+    CHECK_EQ(tool_call_partial_hold("hello " + d2_open().substr(0, 5), dory2_d(), open), size_t(5));
+    CHECK_EQ(tool_call_partial_hold("hello " + open.substr(0, 4), dory2_d(), open), size_t(4));
+    CHECK_EQ(tool_call_partial_hold("ordinary answer", dory2_d(), open), size_t(0));
+    // an HTML tag that is not a marker tail is sent as it is
+    CHECK_EQ(tool_call_partial_hold("use <b>bold</b>", dory2_d(), open), size_t(0));
+}
