@@ -43,3 +43,17 @@ TEST(minja_in_test_none_member_reads_as_absent_field) {
                     "{%- endfor -%}"),
              std::string("hi"));
 }
+
+// Chained method calls and subscripts on the result of a macro or function call
+// (e.g. `visible_text(message.content).startswith('<tool_response>')` in
+// Nanbeige 4.3 3B's embedded chat_template).
+TEST(minja_postfix_chaining_after_call_expr) {
+    CHECK_EQ(render("{%- macro visible_text(s) -%}{{ s }}{%- endmacro -%}"
+                    "{%- if not(visible_text('<tool_response>ok</tool_response>').startswith('<tool_response>') "
+                    "and visible_text('<tool_response>ok</tool_response>').endswith('</tool_response>')) -%}"
+                    "no{%- else -%}yes{%- endif -%}"),
+             std::string("yes"));
+    CHECK_EQ(render("{%- macro visible_text(s) -%}{{ s }}{%- endmacro -%}"
+                    "{{ visible_text('hello')[0:2] }}"),
+             std::string("he"));
+}

@@ -138,7 +138,7 @@ index c2cc515..0b8a1b1 100644
      // 0296: Inkling 2 Mini's conv sites in the direct layout (conv_direct.cl): the plain, the dynamic-tap and the
      // stream kernel of one program, built on the first direct node supports_op is asked about, once a context
      cl_kernel kernel_conv_direct_f32_4        = nullptr;
-@@ -25083,6 +25107,134 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+@@ -25083,6 +25107,154 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
      switch (op->op) {
          case GGML_OP_NONE:
              return true;
@@ -147,6 +147,14 @@ index c2cc515..0b8a1b1 100644
 +            // sg and Q f32, the Q square, C = sg's length and a multiple of nb,
 +            // and the local memory's maxima (C <= 3072). A refused call leaves a
 +            // DOWNGRADE line with its reason, once a key.
++            // llama-model-loader weight_buft_supported probes with src[0]=w, src[1]=nullptr.
++            if (op->src[0] && !op->src[1]) {
++                return ggml_cl_fv51_build(backend_ctx, 0, 0);
++            }
++            if (!op->src[0] || !op->src[1] || !op->src[2]) {
++                ggml_cl_downgrade("op=FV51_ROT path=cpu reason=missing-src");
++                return false;
++            }
 +            if (op->src[0]->type != GGML_TYPE_F32 || op->src[1]->type != GGML_TYPE_F32 ||
 +                op->src[2]->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
 +                ggml_cl_downgrade("op=FV51_ROT path=cpu reason=type");
@@ -179,6 +187,10 @@ index c2cc515..0b8a1b1 100644
 +            const ggml_tensor * lut_t   = op->src[8];
 +            const ggml_tensor * sg_t    = op->src[9];
 +            const ggml_tensor * Q_t     = op->src[10];
++            // llama-model-loader weight_buft_supported probes with src[0]=w, src[1]=nullptr.
++            if (tokens && !tier_t) {
++                return ggml_cl_fv51_build(backend_ctx, 0, 0);
++            }
 +            if (!tokens || !tier_t || !row_t || !q4 || !q3 || !tail_p || !tail_al || !t0 || !lut_t || !sg_t || !Q_t) {
 +                ggml_cl_downgrade("op=FV51_EMBED path=cpu reason=missing-src");
 +                return false;
@@ -194,7 +206,7 @@ index c2cc515..0b8a1b1 100644
 +            if (C <= 0 || C > 3072 || Q_t->ne[0] != Q_t->ne[1] || Q_t->ne[0] <= 0 || C % Q_t->ne[0] != 0 ||
 +                C % 576 != 0 || C % 128 != 0 || sg_t->ne[0] != C || lut_t->ne[0] != 4 || lut_t->ne[1] != 1024 ||
 +                q4->ne[0] != C || q3->ne[0] != C || t0->ne[0] != C ||
-+                tier_t->ne[0] != tokens->ne[0] || row_t->ne[0] != tokens->ne[0]) {
++                tier_t->ne[0] <= 0 || row_t->ne[0] != tier_t->ne[0]) {
 +                ggml_cl_downgrade("op=FV51_EMBED path=cpu reason=shape");
 +                return false;
 +            }
@@ -214,6 +226,10 @@ index c2cc515..0b8a1b1 100644
 +            const ggml_tensor * x_t   = op->src[3];
 +            const int rate   = ggml_get_op_params_i32(op, 0);
 +            const int n_cols = ggml_get_op_params_i32(op, 1);
++            // llama-model-loader weight_buft_supported probes with src[0]=w, src[1]=nullptr.
++            if (pay && !al) {
++                return ggml_cl_fv51_build(backend_ctx, 1, 0);
++            }
 +            if (!pay || !al || !lut_t || !x_t) {
 +                ggml_cl_downgrade("op=FV51_TRELLIS_MM path=cpu reason=missing-src");
 +                return false;
@@ -245,6 +261,10 @@ index c2cc515..0b8a1b1 100644
 +            const ggml_tensor * lut_t = op->src[3];
 +            const ggml_tensor * x_t   = op->src[4];
 +            const ggml_tensor * ids   = op->src[5];
++            // llama-model-loader weight_buft_supported probes with src[0]=w, src[1]=nullptr.
++            if (pay && !al) {
++                return ggml_cl_fv51_build(backend_ctx, 1, 0);
++            }
 +            if (!pay || !al || !meta || !lut_t || !x_t || !ids) {
 +                ggml_cl_downgrade("op=FV51_TRELLIS_MM_ID path=cpu reason=missing-src");
 +                return false;

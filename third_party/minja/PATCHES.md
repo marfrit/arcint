@@ -162,3 +162,13 @@ recognizes `name="argument_needle"` (ATEM XML parameter attributes) so
 `supports_tool_calls`, `requires_object_arguments`, `supports_parallel_tool_calls`,
 and `supports_tool_responses` report accurately on Muse Glimmer templates.
 Tests: `tests/test_muse_glimmer.cpp`.
+
+## Postfix chaining after call expressions (2026-12-26)
+
+`minja.hpp`, `Parser::parseItem`: the postfix loop handled `[...]` and `.attr`/`.method(...)`,
+and only after the loop parsed a single trailing `(...)` as `CallExpr`. Any attribute access,
+method call, or subscript chained onto the result of a function or macro call — such as
+`visible_text(message.content).startswith('<tool_response>')` in Nanbeige 4.3 3B's embedded
+`chat_template` — left `.startswith(...)` unparsed and threw `Expected comma in tuple` at
+model load. Moving `(` into the postfix loop lets `.attr`, `.method(...)`, `[idx]`, and `(...)`
+chain in any order after calls, matching Jinja2. Tests: `tests/test_minja_in.cpp`.

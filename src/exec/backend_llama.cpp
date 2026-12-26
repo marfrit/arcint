@@ -950,6 +950,14 @@ public:
         geometry.n_embd    = llama_model_n_embd(model_);
         geometry.n_head    = llama_model_n_head(model_);
         geometry.n_head_kv = llama_model_n_head_kv(model_);
+        if (geometry.n_head_kv == 0) {
+            // Hybrid models whose layer 0 is non-attention (e.g. Dory 2.0 GDP 'M') report
+            // n_head_kv(0) == 0; read attention.head_count_kv from GGUF metadata as for head_dim.
+            char hkv[16] = {};
+            if (llama_model_meta_val_str(model_, (a + ".attention.head_count_kv").c_str(), hkv, sizeof(hkv)) >= 0) {
+                geometry.n_head_kv = std::atoi(hkv);
+            }
+        }
         geometry.n_vocab   = llama_vocab_n_tokens(vocab_);
         {
             char head_dim[16] = {};
