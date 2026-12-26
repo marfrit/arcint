@@ -689,6 +689,14 @@ std::optional<std::string> parse_chat_request(const nlohmann::ordered_json& wire
                     return "chat_template_kwargs.preserve_thinking must be a boolean";
                 req.preserve_thinking     = it.value().get<bool>();
                 req.has_preserve_thinking = true;
+            } else if (it.key() == "num_loops") {
+                // Dory 2.0 per-request explicit loop override; a null reads as absent. Only a JSON
+                // integer is a count here (a bool, string or float is refused at prepare, not a
+                // silent fallback). The range is validated against the unit's max_loops there.
+                if (it.value().is_null()) continue;
+                req.has_num_loops    = true;
+                req.num_loops_is_int = it.value().is_number_integer() && !it.value().is_boolean();
+                if (req.num_loops_is_int) req.num_loops_value = it.value().get<int64_t>();
             }
         }
         json passthrough = json::object();
@@ -707,6 +715,20 @@ std::optional<std::string> parse_chat_request(const nlohmann::ordered_json& wire
         std::string ctx_error;
         (void)template_context(req, ctx_error);
         if (!ctx_error.empty()) return ctx_error;
+    }
+    // Dory 2.0 per-request loop override: vLLM's extra_body spelling lands as the body's
+    // vllm_xargs {num_loops: N}; chat_template_kwargs.num_loops also carries it. The
+    // template kwargs value was read above; the top-level vllm_xargs object is read here,
+    // and a non-null num_loops wins only when chat_template_kwargs did not name one.
+    if (!req.has_num_loops && body.contains("vllm_xargs") && !body["vllm_xargs"].is_null()) {
+        const json& xa = body["vllm_xargs"];
+        if (!xa.is_object()) return "vllm_xargs must be an object";
+        const auto it = xa.find("num_loops");
+        if (it != xa.end() && !it->is_null()) {
+            req.has_num_loops    = true;
+            req.num_loops_is_int = it->is_number_integer() && !it->is_boolean();
+            if (req.num_loops_is_int) req.num_loops_value = it->get<int64_t>();
+        }
     }
 
     out = std::move(req);

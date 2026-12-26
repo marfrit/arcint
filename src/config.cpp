@@ -465,25 +465,31 @@ std::string usage_text() {
         "                            layer on the second (contrib/llama.cpp 0023)\n"
         "  --llama-mtp-card N        two cards: the card running the --llama-mtp-gguf\n"
         "                            model (default 0, the first)\n"
-        "  --llama-dory-loops N      a Dory model (looped nGPT): run the 40 recurrent blocks\n"
-        "                            N times, 1 to 4 (default: the GGUF's own, 4; the\n"
+        "  --llama-dory-loops N      a Dory model (dory 1.0 looped nGPT: the 40 recurrent\n"
+        "                            blocks; dory2 2.0 hybrid GDP: the 24 recurrent blocks):\n"
+        "                            run them N times, 1 to 4 (default: the GGUF's own; the\n"
         "                            value and its source are in the load log and /props)\n"
         "  --llama-dory-kv MODE      a Dory model: per_loop (a KV a loop and layer) or\n"
         "                            last_loop (one a layer, each loop overwriting the\n"
-        "                            last; default: the GGUF's own, per_loop)\n"
+        "                            last; default: the GGUF's own, per_loop). On dory2 the\n"
+        "                            GDP state stays per-loop in both modes\n"
         "  --llama-dory-max-loops N  a Dory model: let a request choose 1 to N loops by its\n"
-        "                            reasoning effort (none/off/minimal/low 1, medium 2,\n"
-        "                            high/xhigh 4, capped at N; exact lower-case names, any\n"
-        "                            other effort is a 400; an empty typed effort or a\n"
-        "                            null kwarg reads as unset, no effort named). A request\n"
-        "                            without an effort\n"
-        "                            runs the count of this unit's --chat-template-kwarg\n"
-        "                            reasoning_effort default when one is set, else\n"
-        "                            --llama-dory-loops; /v1/completions has no effort and\n"
-        "                            runs --llama-dory-loops. Needs the last_loop recurrent\n"
-        "                            KV (--llama-dory-kv, or the file's own) and N >=\n"
-        "                            --llama-dory-loops; a change of count re-prefills the\n"
-        "                            slot. Default 0, off (contrib/llama.cpp 0118)\n"
+        "                            reasoning effort (dory1: none/off/minimal/low 1,\n"
+        "                            medium 2, high/xhigh 4; dory2: low is 2 when the\n"
+        "                            unit's count >= 2, else 1; capped at N; exact lower-\n"
+        "                            case names, any other effort is a 400; an empty typed\n"
+        "                            effort or a null kwarg reads as unset). dory2 also takes\n"
+        "                            an explicit vllm_xargs.num_loops or\n"
+        "                            chat_template_kwargs.num_loops (1..N, wins over effort).\n"
+        "                            A request without an effort runs the count of this\n"
+        "                            unit's --chat-template-kwarg reasoning_effort default\n"
+        "                            when one is set, else --llama-dory-loops;\n"
+        "                            /v1/completions has no effort and runs\n"
+        "                            --llama-dory-loops. Needs the last_loop recurrent KV\n"
+        "                            on dory1 (--llama-dory-kv, or the file's own; dory2\n"
+        "                            serves per_loop too) and N >= --llama-dory-loops; a\n"
+        "                            change of count re-prefills the slot. Default 0, off\n"
+        "                            (contrib/llama.cpp 0118)\n"
         "  --llama-qwen35-loop-passes N\n"
         "                            a looped 27B (architecture 'qwen35_loop'): run the\n"
         "                            trunk's core blocks N times per token, 1 to 4 (the artifact's own\n"
@@ -1268,12 +1274,10 @@ ArgParse parse_args(int argc, char** argv, Config& cfg) {
     // unit's count. That the library has the symbol, that the model is a 'dory' one and that
     // the tables took the count are checked at the load (exec/backend_llama.cpp).
     if (cfg.llama_dory_max_loops > 0) {
-        // the mode that decides is the resolved one: --llama-dory-kv, else the file's own, which is read
-        // at the load (dory_resolve refuses a file whose mode is per_loop). Only a given per_loop is
-        // known here.
-        if (!cfg.llama_dory_kv.empty() && cfg.llama_dory_kv != "last_loop")
-            return fail("--llama-dory-max-loops needs the last_loop recurrent KV (with per_loop a request at another "
-                        "count would read cache layers that no earlier request wrote)");
+        // dory1 needs the last_loop recurrent KV (with per_loop a request at another count would read
+        // cache layers no earlier request wrote); dory2 serves per_loop too (its GDP state is per-loop
+        // in both modes). The architecture is known only at the load, so dory1's per_loop refusal is
+        // dory_resolve's; here only what is never valid for either.
         if (cfg.llama_dory_loops > cfg.llama_dory_max_loops)
             return fail("--llama-dory-max-loops " + std::to_string(cfg.llama_dory_max_loops) +
                         " is below --llama-dory-loops " + std::to_string(cfg.llama_dory_loops));

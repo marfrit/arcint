@@ -811,7 +811,7 @@ public:
                 throw std::runtime_error("--llama-dory-max-loops: this build's llama.cpp lacks contrib/llama.cpp patch 0118");
 #endif
             }
-            if (arch_pre == "dory" && dory_opt.any()) {
+            if (dory_arch(arch_pre) && dory_opt.any()) {
                 auto put = [&](const char* key, llama_model_kv_override_type tag) {
                     llama_model_kv_override o{};
                     o.tag = tag;
@@ -820,9 +820,10 @@ public:
                     return &kv_overrides_.back();
                 };
                 kv_overrides_.reserve(3);
-                if (dory_opt.loops > 0) put("dory.num_loops", LLAMA_KV_OVERRIDE_TYPE_INT)->val_i64 = dory_opt.loops;
+                const std::string a_pre(arch_pre);
+                if (dory_opt.loops > 0) put((a_pre + ".num_loops").c_str(), LLAMA_KV_OVERRIDE_TYPE_INT)->val_i64 = dory_opt.loops;
                 if (!dory_opt.kv_mode.empty())
-                    std::snprintf(put("dory.recurrent_kv_cache_mode", LLAMA_KV_OVERRIDE_TYPE_STR)->val_str,
+                    std::snprintf(put((a_pre + ".recurrent_kv_cache_mode").c_str(), LLAMA_KV_OVERRIDE_TYPE_STR)->val_str,
                                   sizeof(kv_overrides_.back().val_str), "%s", dory_opt.kv_mode.c_str());
                 kv_overrides_.push_back(llama_model_kv_override{});   // the terminator: an empty key
                 mp.kv_overrides = kv_overrides_.data();
@@ -937,7 +938,7 @@ public:
         // the looped 27B it is the cache-slot space the reserve sizes (176 at 8 passes of a 16-block
         // core): admission matches the physical blocks, the file's block_count (contrib/llama.cpp 0108)
 #ifdef ARCINT_LLAMA_DORY
-        geometry.n_layer = (a == "dory" || a == "inkling2_loop" || a == "qwen35_loop")
+        geometry.n_layer = (a == "dory" || dory2_arch(a) || a == "inkling2_loop" || a == "qwen35_loop")
                                ? llama_model_n_layer_physical(model_)
                                : llama_model_n_layer(model_);
 #else
@@ -970,7 +971,8 @@ public:
         llama2_7b_ = admitted.model == AdmittedModel::Llama2_7B;
         dialect_   = dialect_of(admitted.model);
 #ifdef ARCINT_LLAMA_DORY
-        if (admitted.model == AdmittedModel::Dory1_0_4B) {
+        if (admitted.model == AdmittedModel::Dory1_0_4B || admitted.model == AdmittedModel::Dory2_0_4B) {
+            const bool d2 = admitted.model == AdmittedModel::Dory2_0_4B;
             // the effective loop count and KV mode: the flag, else the file's value read back from
             // the loaded model's metadata (an override is not shown there), else libllama's default
             auto meta_str = [&](const std::string& key) {
@@ -979,10 +981,12 @@ public:
             };
             auto meta_int = [&](const std::string& key) { return std::atoi(meta_str(key).c_str()); };
             DoryGguf dg;
+            dg.arch        = d2 ? "dory2" : "dory";
             dg.n_input     = meta_int(a + ".input_layer_count");
             dg.n_recurrent = meta_int(a + ".recurrent_layer_count");
             dg.n_output    = meta_int(a + ".output_layer_count");
             dg.loops       = meta_int(a + ".num_loops");
+            dg.max_loops   = d2 ? meta_int(a + ".loop_conditioning.max_loops") : 0;
             dg.kv_mode     = meta_str(a + ".recurrent_kv_cache_mode");
             dg.pattern     = meta_str(a + ".layer_pattern");
             DoryServed ds;
@@ -1008,13 +1012,13 @@ public:
             // the same prompt in another ubatch split). A checkpoint resume puts
             // the continuation on other boundaries, so the window cache cannot be
             // held to the probe's equivalence there: refused, per_loop serves.
-            if (swa_window_dory_refused(cfg.llama_swa_window_state, ds.kv_mode == "last_loop"))
+            if (!d2 && swa_window_dory_refused(cfg.llama_swa_window_state, ds.kv_mode == "last_loop"))
                 throw std::runtime_error("--llama-swa-window with a last_loop Dory KV: that mode's prefill is chunk-boundary "
                                          "dependent by design, so a checkpoint resume cannot be held to the same logits; "
                                          "serve --llama-dory-kv per_loop or start without --llama-swa-window");
         }
 #else
-        if (admitted.model == AdmittedModel::Dory1_0_4B)
+        if (admitted.model == AdmittedModel::Dory1_0_4B || admitted.model == AdmittedModel::Dory2_0_4B)
             throw std::runtime_error("a dory model: this build's llama.cpp lacks contrib/llama.cpp patch 0108");
 #endif
         // GDN rollback by replay is a list of arches. The qwen looped arches are on it: a pass is a
@@ -1262,19 +1266,32 @@ public:
             // otherwise (libllama's n_ctx_seq), and --llama-reserve-cells caps it (the buffer stays at the
             // reserve and deeper batches take smaller micro-batches). dory_start_forecast composes all of it
             const std::uint64_t wcard = dory_card_weight_bytes(model_buffer_lines);
-            const DoryStartForecast st =
-                dory_start_forecast(wcard > 0 ? wcard : llama_model_size(model_), status_.dory.kv_layers, cfg.llama_kv_k,
-                                    cfg.llama_kv_v, pool, lanes_, cp.kv_unified, cfg.llama_reserve_cells,
-                                    static_cast<int>(cp.n_ubatch));
-            // the card's OpenCL figure; a CPU start has no card, and the forecast
-            // and its warning both take 0 as "no figure to compare against"
+            const std::uint64_t wfig = wcard > 0 ? wcard : llama_model_size(model_);
             const std::uint64_t card_bytes = cards.empty() ? 0 : cards[0].mem_bytes;
-            log::info("load", "%s",
-                      dory_forecast_line(st.card, card_bytes, static_cast<int>(cp.n_ubatch), wcard > 0).c_str());
-            if (const std::string w = dory_fit_warning(st.card, card_bytes, st.cells, status_.dory.kv_layers,
-                                                       cfg.llama_kv_k, cfg.llama_kv_v);
-                !w.empty())
-                log::warn("load", "%s", w.c_str());
+            if (status_.dory.arch == "dory2") {
+                const Dory2StartForecast st2 =
+                    dory2_start_forecast(wfig, status_.dory.kv_layers, status_.dory.gdp_state_layers,
+                                         static_cast<int>(cp.n_seq_max), cfg.llama_kv_k, cfg.llama_kv_v, pool, lanes_,
+                                         cp.kv_unified, cfg.llama_reserve_cells, static_cast<int>(cp.n_ubatch));
+                log::info("load", "%s",
+                          dory2_forecast_line(st2.card, card_bytes, static_cast<int>(cp.n_ubatch), wcard > 0).c_str());
+                if (const std::string w = dory2_fit_warning(st2.card, card_bytes, st2.cells, status_.dory.kv_layers,
+                                                             status_.dory.gdp_state_layers,
+                                                             static_cast<int>(cp.n_seq_max), cfg.llama_kv_k, cfg.llama_kv_v);
+                    !w.empty())
+                    log::warn("load", "%s", w.c_str());
+            } else {
+                const DoryStartForecast st =
+                    dory_start_forecast(wfig, status_.dory.kv_layers, cfg.llama_kv_k,
+                                        cfg.llama_kv_v, pool, lanes_, cp.kv_unified, cfg.llama_reserve_cells,
+                                        static_cast<int>(cp.n_ubatch));
+                log::info("load", "%s",
+                          dory_forecast_line(st.card, card_bytes, static_cast<int>(cp.n_ubatch), wcard > 0).c_str());
+                if (const std::string w = dory_fit_warning(st.card, card_bytes, st.cells, status_.dory.kv_layers,
+                                                           cfg.llama_kv_k, cfg.llama_kv_v);
+                    !w.empty())
+                    log::warn("load", "%s", w.c_str());
+            }
         }
 #endif
         ctx_               = llama_init_from_model(model_, cp);
@@ -1303,7 +1320,8 @@ public:
             }
             llama_free(tctx);
             if (const std::string no = dory_check_kv(status_.dory, built); !no.empty()) throw std::runtime_error(no);
-            log::info("load", "%s", dory_boot_line(status_.dory).c_str());
+            log::info("load", "%s", status_.dory.arch == "dory2" ? dory2_boot_line(status_.dory).c_str()
+                                                                   : dory_boot_line(status_.dory).c_str());
         }
 #endif
         // llama.cpp pads the context to 256 (llama-context.cpp:291); the caps

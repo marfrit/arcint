@@ -1077,8 +1077,12 @@ TEST(config_llama_dory_max_loops) {
         CHECK_EQ(cfg.llama_dory_max_loops, 4);
         CHECK(cfg.llama_dory_kv.empty());
     }
-    // a given per_loop is refused here (a file whose own mode is per_loop is refused at the load)
-    CHECK(rejected({"--gguf", "/m/d.gguf", "--llama-dory-kv", "per_loop", "--llama-dory-max-loops", "4"}));
+    // a given per_loop is accepted at parse (dory2 serves it; dory1's refusal is dory_resolve's)
+    {
+        Config cfg;   // per_loop accepted at parse; dory1's refusal is dory_resolve's, dory2 serves it
+        CHECK(run({"--gguf", "/m/d.gguf", "--llama-dory-kv", "per_loop", "--llama-dory-max-loops", "4"}, cfg).ok);
+        CHECK_EQ(cfg.llama_dory_kv, std::string("per_loop"));
+    }
     // N below the unit's own count
     CHECK(rejected({"--gguf", "/m/d.gguf", "--llama-dory-kv", "last_loop", "--llama-dory-loops", "3",
                     "--llama-dory-max-loops", "2"}));

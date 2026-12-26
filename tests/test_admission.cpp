@@ -173,7 +173,7 @@ TEST(the_backend_admits_a_looped_file_on_physical_blocks) {
     std::string nows;
     for (char c : ss.str())
         if (c != ' ' && c != '\t' && c != '\n' && c != '\r') nows += c;
-    CHECK(nows.find("(a==\"dory\"||a==\"inkling2_loop\"||a==\"qwen35_loop\")?llama_model_n_layer_physical(model_)") !=
+    CHECK(nows.find("(a==\"dory\"||dory2_arch(a)||a==\"inkling2_loop\"||a==\"qwen35_loop\")?llama_model_n_layer_physical(model_)") !=
           std::string::npos);
 }
 

@@ -241,13 +241,14 @@ struct Config {
     // 0023). Two cards need K: there is no automatic split.
     std::vector<std::string> llama_devices;
     int llama_layer_split = 0;
-    // Dory (a looped nGPT, architecture 'dory'; core/dory.h): --llama-dory-loops N
+    // Dory (looped nGPT 'dory' and hybrid GDP 'dory2'; core/dory.h): --llama-dory-loops N
     // runs the recurrent blocks N times (1 to 4) and --llama-dory-kv per_loop|last_loop
     // picks the recurrent blocks' KV layout. 0 and empty serve the GGUF's own values;
     // either one is reported at load and in /props with where it came from.
     int         llama_dory_loops = 0;
     std::string llama_dory_kv;
-    // --llama-dory-max-loops N (contrib/llama.cpp 0118): a request may run 1 to N loops, chosen by its
+    // --llama-dory-max-loops N (contrib/llama.cpp 0118, extended to dory2 by 0615): a request may run
+    // 1 to N loops, chosen by its
     // reasoning effort (core/dory.h dory_loops_for_effort); --llama-dory-loops stays the count of a request
     // that names none (or the unit's default effort's). 0: off, every request runs the unit's
     // count. Needs the last_loop recurrent KV (--llama-dory-kv, or the file's own).

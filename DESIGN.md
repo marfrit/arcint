@@ -418,6 +418,34 @@ measured on 2026-11-07.
   for a control that moves every layer's output by one ulp: this model's rounding
   floor, the same as the A770's 0.0091 against the CPU. On the cards (`measured-here`, 2026-11-07, served, a 5.9k-token prompt and a 400-token greedy decode, base = the build without the fold, 2 loops q8_0:q4_0): decode 28.6 -> 39.1 t/s on the B60 and 19.1 -> 28.5 on the A770; KL against the CPU running the PR graph is unchanged within 0.0004 nats at 2 loops f16 (B60 0.00787 -> 0.00787, A770 0.00796 -> 0.00792; `contrib/llama.cpp/README.md`, sections 0113 and 0114).
 
+- **Dory 2.0-4B** (`dory2`, NVIDIA-Nemotron-Labs-Dory2.0-4B, admitted 2026-12-25 at tier `runs`
+  until the card gate TQ #453; contrib/llama.cpp patches 0614 and 0615; `src/core/dory.h`).
+  `code`, read from the GGUF's metadata: 52 physical blocks (14 input, 24 recurrent, 14 output),
+  pattern `M*-` (M = GDP, `*` = NoPE attention, `-` = ReLU^2 MLP), 3072 wide, 24 query heads over
+  8 KV heads, key length 128, vocabulary 131,072, `dory2.loop_conditioning.max_loops` 4, and the
+  24 recurrent blocks run `dory2.num_loops` times over the same weights. `llama_model_n_layer`
+  reports the executed count (52/76/100/124 at 1..4 loops), so admission matches the physical 52
+  (`llama_model_n_layer_physical`) and an executed count is refused with no identity. The same
+  `--llama-dory-loops`, `--llama-dory-kv` and `--llama-dory-max-loops` flags serve it, reaching
+  libllama as the metadata overrides `dory2.num_loops` and `dory2.recurrent_kv_cache_mode`. Refused
+  at start as for Dory1.0: `--llama-mtp`, `--llama-dflash-gguf`, `--llama-layer-split`, the dory
+  flags on any other architecture, and `--mmproj`/`--tts` with the per-request flag. Unlike
+  Dory1.0, `--llama-dory-max-loops` accepts `per_loop` too: the attention KV layers are 6
+  (`last_loop`) or 2 + 3k + 1 = 6/9/12/15 (`per_loop`), while the GDP recurrent+conv state layers
+  stay per-loop in both modes at 6 + 11k + 6 = 23/34/45/56 (~900 KiB a layer a slot at f32, `code`:
+  `dory2_gdp_state_bytes`; `measured-here` from libllama's RS buffer lines on the BF16 file:
+  49.22 MiB at 56 layers, 20.21 MiB at 23). Per-request loop control on dory2: the effort map
+  (none/off/minimal 1; low is 2 when the unit's count >= 2 else 1; medium 2; high/xhigh 4, capped
+  at max_loops) AND an explicit `num_loops` override from `extra_body.vllm_xargs.num_loops` or
+  `chat_template_kwargs.num_loops` (JSON integer only, 1..max_loops, wins over effort), with the
+  same per-lane loop tracking and automatic re-prefill on a count change (`dory_prepare_locked`).
+  The memory forecast adds the GDP state term (`dory2_start_forecast`, `dory2_forecast_line`,
+  `dory2_fit_warning`) and `dory2_boot_line` names both cache layer counts. `/props` `dory` carries
+  `arch` (`dory2`), `loops`/`loops_source`, `max_loops`, `recurrent_kv`/`recurrent_kv_source`,
+  `physical_layers` (52), `executed_layers` (14+24k+14), `kv_cache_layers`, `gdp_state_layers`
+  and the dory2 `effort_loops` map (`code`, `tests/test_dory2.cpp`, `tests/test_props.cpp`;
+  card rows owed, TQ #453).
+
 | service | model | architecture | served file | card |
 |---|---|---|---|---|
 | agent | Qwen3.8-27B | `qwen35`, 64 layers (48 GDN + 16 attention), dense, MTP layer | Q4_K_M GGUF | B60, production |

@@ -370,6 +370,46 @@ TEST(props_reports_the_looped_27b_and_what_its_reserve_costs) {
 
 // --llama-dory-max-loops: /props names the largest count a request may run and, with it on, the
 // effort -> loops map. Off: max_loops 0 and effort_loops null, nothing else moves.
+// A Dory 2.0 model: /props reports arch=dory2, the loop count and KV source, physical block count
+// (52) against the executed layers (14+24*loops+14), the attention KV cache layers and the per-loop
+// GDP state layers, plus the dory2 effort map (low is 2 when the unit's count is 2 or more).
+TEST(props_reports_the_dory2_extension) {
+    Config      cfg;
+    FakeBackend backend;
+    backend.st.loaded                  = true;
+    backend.st.arch                    = "dory2";
+    backend.st.n_layer                 = 52;   // the weights' physical blocks
+    backend.st.dory_present            = true;
+    backend.st.dory.arch               = "dory2";
+    backend.st.dory.loops              = 2;
+    backend.st.dory.kv_mode            = "last_loop";
+    backend.st.dory.loops_source       = "flag";
+    backend.st.dory.kv_source          = "flag";
+    backend.st.dory.physical_layers    = 52;
+    backend.st.dory.executed_layers    = 14 + 24 * 2 + 14;
+    backend.st.dory.table_layers       = 14 + 24 * 4 + 14;
+    backend.st.dory.kv_layers          = 6;    // last_loop shares attention KV: 6
+    backend.st.dory.gdp_state_layers   = 34;   // 6 + 11*2 + 6
+    backend.st.dory.max_loops          = 4;
+    SlotPool slots(1);
+    Context  ctx{&cfg, &backend, &slots};
+    const nlohmann::json j = lgc::api::props(ctx);
+    const auto&          d = j.at("dory");
+    CHECK_EQ(d.at("arch").get<std::string>(), std::string("dory2"));
+    CHECK_EQ(d.at("loops").get<int>(), 2);
+    CHECK_EQ(d.at("recurrent_kv").get<std::string>(), std::string("last_loop"));
+    CHECK_EQ(d.at("physical_layers").get<int>(), 52);
+    CHECK_EQ(d.at("executed_layers").get<int>(), 76);
+    CHECK_EQ(d.at("kv_cache_layers").get<int>(), 6);
+    CHECK_EQ(d.at("gdp_state_layers").get<int>(), 34);
+    const auto& m = d.at("effort_loops");
+    CHECK_EQ(m.at("unset").get<int>(), 2);
+    CHECK_EQ(m.at("none").get<int>(), 1);
+    CHECK_EQ(m.at("low").get<int>(), 2);     // dory2: low is 2 when unit_loops >= 2
+    CHECK_EQ(m.at("medium").get<int>(), 2);
+    CHECK_EQ(m.at("high").get<int>(), 4);
+}
+
 TEST(props_reports_the_dory_max_loops_and_the_effort_map) {
     auto dory_backend = [](FakeBackend& b, int loops, int max_loops) {
         b.st.loaded                  = true;

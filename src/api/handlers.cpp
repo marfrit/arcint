@@ -604,34 +604,43 @@ json props(const Context& ctx) {
         // Null on every other model.
         {"dory", [&]() {
              if (!st.dory_present) return json(nullptr);
-             return json{{"loops", st.dory.loops},
-                         {"loops_source", st.dory.loops_source},
-                         {"recurrent_kv", st.dory.kv_mode},
-                         {"recurrent_kv_source", st.dory.kv_source},
-                         {"physical_layers", st.dory.physical_layers},
-                         {"executed_layers", st.dory.executed_layers},
-                         // the KV cache layers libllama built, counted from its graph at load
-                         {"kv_cache_layers", st.dory.kv_layers},
-                         // --llama-dory-max-loops: the most loops a request may run (0: off, every request
-                         // runs "loops"); with it on, the effort -> loops map ("unset" is a request
-                         // that names no effort: the unit's default effort's count, else "loops").
-                         // "executed_layers" stays what a request at the unit's own count executes.
-                         // /v1/completions has no effort: it runs the unit's count.
-                         {"max_loops", st.dory.max_loops},
-                         {"effort_loops", [&]() {
-                              if (st.dory.max_loops <= 0) return json(nullptr);
-                              json m = json::object();
-                              // "unset": the unit's default effort's count when --chat-template-kwarg
-                              // reasoning_effort=... is set, else --llama-dory-loops
-                              std::string unit_effort;
-                              for (const auto& [k, text] : cfg.chat_template_kwarg_defaults) {
-                                  if (k != "reasoning_effort") continue;
-                                  const json v = json::parse(text, nullptr, /*allow_exceptions=*/false);
-                                  if (v.is_string()) unit_effort = v.get<std::string>();
-                              }
-                              for (const auto& [e, n] : dory_effort_map(st.dory.loops, st.dory.max_loops, unit_effort)) m[e] = n;
-                              return m;
-                          }()}};
+             const bool d2 = st.dory.arch == "dory2";
+             const std::string arch_out = d2 ? "dory2" : (st.arch.empty() ? "dory" : st.arch);
+             json j = json{{"arch", arch_out},
+                           {"loops", st.dory.loops},
+                           {"loops_source", st.dory.loops_source},
+                           {"recurrent_kv", st.dory.kv_mode},
+                           {"recurrent_kv_source", st.dory.kv_source},
+                           {"physical_layers", st.dory.physical_layers},
+                           {"executed_layers", st.dory.executed_layers},
+                           // the KV cache layers libllama built, counted from its graph at load
+                           {"kv_cache_layers", st.dory.kv_layers},
+                           // --llama-dory-max-loops: the most loops a request may run (0: off, every request
+                           // runs "loops"); with it on, the effort -> loops map ("unset" is a request
+                           // that names no effort: the unit's default effort's count, else "loops").
+                           // "executed_layers" stays what a request at the unit's own count executes.
+                           // /v1/completions has no effort: it runs the unit's count.
+                           {"max_loops", st.dory.max_loops},
+                           // dory2 only: GDP recurrent+conv state layers per loop (23/34/45/56).
+                           // null on dory1.
+                           {"gdp_state_layers", d2 ? json(st.dory.gdp_state_layers) : json(nullptr)},
+                           {"effort_loops", [&]() {
+                                if (st.dory.max_loops <= 0) return json(nullptr);
+                                json m = json::object();
+                                // "unset": the unit's default effort's count when --chat-template-kwarg
+                                // reasoning_effort=... is set, else --llama-dory-loops
+                                std::string unit_effort;
+                                for (const auto& [k, text] : cfg.chat_template_kwarg_defaults) {
+                                    if (k != "reasoning_effort") continue;
+                                    const json v = json::parse(text, nullptr, /*allow_exceptions=*/false);
+                                    if (v.is_string()) unit_effort = v.get<std::string>();
+                                }
+                                const auto& map = d2 ? dory2_effort_map(st.dory.loops, st.dory.max_loops, unit_effort)
+                                                     : dory_effort_map(st.dory.loops, st.dory.max_loops, unit_effort);
+                                for (const auto& [e, n] : map) m[e] = n;
+                                return m;
+                            }()}};
+             return j;
          }()},
         // The looped 27B (arch qwen35_loop, contrib/llama.cpp 0414-0422): the pass count the context
         // runs, what the file allows (loop.max_passes), what its cache rows cover and what it was
@@ -1079,12 +1088,32 @@ std::optional<HttpResult> prepare_from_chat(const Context& ctx, ChatRequest req,
     if (const ModelStatus& dst = ctx.backend->status(); dst.dory_present && dst.dory.max_loops > 0) {
         const EffectiveEffort eff = effective_reasoning_effort(prep.req);
         int                   loops = 0;
-        if (const std::string no = dory_request_loops(eff.present, eff.is_string, eff.level, dst.dory.loops,
-                                                      dst.dory.max_loops, loops);
-            !no.empty())
-            return HttpResult{400, invalid_request(no, eff.present && prep.req.chat_template_kwargs.contains("reasoning_effort")
-                                                           ? "chat_template_kwargs.reasoning_effort"
-                                                           : "reasoning_effort")};
+        if (dst.dory.arch == "dory2") {
+            // dory2: explicit num_loops override wins over the effort map; both validated here.
+            DoryLoopOverride ov;
+            ov.present = prep.req.has_num_loops;
+            ov.is_int  = prep.req.num_loops_is_int;
+            ov.value   = prep.req.num_loops_value;
+            if (const std::string no = dory2_request_loops(ov, eff.present, eff.is_string, eff.level, dst.dory.loops,
+                                                           dst.dory.max_loops, loops);
+                !no.empty()) {
+                const char* param = ov.present
+                                        ? (prep.req.chat_template_kwargs.is_object() && prep.req.chat_template_kwargs.contains("num_loops")
+                                               ? "chat_template_kwargs.num_loops"
+                                               : "vllm_xargs.num_loops")
+                                        : (eff.present && prep.req.chat_template_kwargs.contains("reasoning_effort")
+                                               ? "chat_template_kwargs.reasoning_effort"
+                                               : "reasoning_effort");
+                return HttpResult{400, invalid_request(no, param)};
+            }
+        } else {
+            if (const std::string no = dory_request_loops(eff.present, eff.is_string, eff.level, dst.dory.loops,
+                                                          dst.dory.max_loops, loops);
+                !no.empty())
+                return HttpResult{400, invalid_request(no, eff.present && prep.req.chat_template_kwargs.contains("reasoning_effort")
+                                                               ? "chat_template_kwargs.reasoning_effort"
+                                                               : "reasoning_effort")};
+        }
         prep.input.dory_loops = loops;
     }
     // A template that guards reasoning_effort with a closed set (Qwen4's: xhigh, high, low, off)

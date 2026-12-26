@@ -98,6 +98,14 @@ struct ChatRequest {
     // extra_context unchanged. Empty for a request that sent none, which keeps
     // the render byte-identical to before this field existed.
     nlohmann::json chat_template_kwargs = nlohmann::json::object();
+    // --llama-dory-max-loops on dory2: per-request explicit loop override from
+    // `extra_body.vllm_xargs.num_loops` (OpenAI client's extra_body lands as
+    // the body's vllm_xargs: {num_loops: N}; the README documents the vLLM
+    // extra_body spelling) or `chat_template_kwargs.num_loops`. JSON integer
+    // only; the range is validated against the unit's max_loops in prepare.
+    bool          has_num_loops      = false;
+    bool          num_loops_is_int   = false;
+    long long     num_loops_value    = 0;
 
     SamplerOverrides sampler;
 };

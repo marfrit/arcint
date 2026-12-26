@@ -42,6 +42,17 @@ bool is_dory_4b(std::string_view arch, const ModelGeometry& g) {
            g.head_dim == 256 && g.n_vocab == 131072;
 }
 
+// Dory 2.0 4B ('dory2', NVIDIA's looped hybrid GDP + NoPE attention + ReLU2 model): 52 PHYSICAL
+// blocks (14 input, 24 recurrent, 14 output), pattern M*- (M GDP, * attention, - MLP), 3072 wide,
+// 24 query heads over 8 KV heads, key length 128, 131,072 tokens (`code`: the GGUF's metadata).
+// `llama_model_n_layer` reports the executed count (52 at 1 loop, 76 at 2, 100 at 3, 124 at 4), so
+// the backend passes llama_model_n_layer_physical here. The loop count is not part of the identity:
+// 1 to 4 run over the same weights (core/dory.h; contrib/llama.cpp patch 0615).
+bool is_dory2_4b(std::string_view arch, const ModelGeometry& g) {
+    return arch == "dory2" && g.n_layer == 52 && g.n_embd == 3072 && g.n_head == 24 && g.n_head_kv == 8 &&
+           g.head_dim == 128 && g.n_vocab == 131072;
+}
+
 // Inkling 2 Mini (Thinking Machines, `inkling2_loop`): 24 PHYSICAL blocks, 2304 wide, 24 query heads
 // over 8 KV heads, key length 128, 200,058 tokens (`code`: the GGUF's metadata; the vocabulary is the
 // unpadded count llama_vocab_n_tokens reports, the file pads its embedding rows to 201,024). The core
@@ -122,6 +133,7 @@ Admission admit_model(std::string_view arch, const ModelGeometry& g, bool tts) {
     if (is_gemma4_e4b(arch, g)) return {AdmittedModel::Gemma4E4B, AdmissionTier::Runs};
     if (is_granite_8b(arch, g)) return {AdmittedModel::Granite8B, AdmissionTier::Runs};
     if (is_dory_4b(arch, g)) return {AdmittedModel::Dory1_0_4B, AdmissionTier::Verified};
+    if (is_dory2_4b(arch, g)) return {AdmittedModel::Dory2_0_4B, AdmissionTier::Runs};
     if (is_inkling2_mini(arch, g)) return {AdmittedModel::Inkling2Mini, AdmissionTier::Optimized};
     // GPT-OSS: the architecture alone names it. No measured size, so no geometry row and the
     // "runs" tier: the Harmony dialect is set, token mode and --tool-grammar stay off.
@@ -155,6 +167,9 @@ ChatDialect dialect_of(AdmittedModel m) {
         // block when thinking is on, the template's default) and the Qwen coder's function/parameter
         // call form (`code`: the GGUF's template text; tests/test_chat_render.cpp, test_toolcall.cpp)
         case AdmittedModel::Dory1_0_4B: return ChatDialect::Qwen;
+        // Dory 2.0-4B speaks the same ChatML framing and Qwen coder call form as Dory1.0 (`code`: the
+        // GGUF's template text)
+        case AdmittedModel::Dory2_0_4B: return ChatDialect::Qwen;
         // Inkling 2 Mini: its own message-block framing and JSON calls (core/dialect.h)
         case AdmittedModel::Inkling2Mini: return ChatDialect::Inkling;
         // GPT-OSS: Harmony's framing; the template probe agrees and wins where it disagrees
