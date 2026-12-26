@@ -446,6 +446,27 @@ measured on 2026-11-07.
   and the dory2 `effort_loops` map (`code`, `tests/test_dory2.cpp`, `tests/test_props.cpp`;
   card rows owed, TQ #453).
 
+- **Nanbeige 4.3-3B** (`nanbeige`, Nanbeige4.3-3B, admitted 2026-12-26 at tier `runs`
+  until the card gate TQ #470; contrib/llama.cpp patch 0616; `src/core/nanbeige.h`).
+  `code`, read from the GGUF's metadata: 22 physical blocks, 3072 wide, 48 query heads over
+  8 KV heads, key length 128, vocabulary 166,144, and the 22 blocks run `nanbeige.num_loops`
+  (2 in the shipped file) passes over the same weights, each pass with its own KV slot
+  (`cache_layer_idx = loop_idx * block_count + layer_idx`, `code`: the pin's
+  `src/models/nanbeige.cpp` against the model's `modeling_nanbeige.py`). The engine expands
+  `n_layer_all = block_count * num_loops` before it allocates, so `llama_model_n_layer` reports
+  the executed count (44 at 2 loops) and admission matches the physical 22
+  (`llama_model_n_layer_physical`, patch 0616's override), as for dory2 and inkling2_loop; a load
+  whose built layers are not `block_count` / `block_count * num_loops` is refused
+  (`nanbeige_check_loaded`, never a quiet unlooped serve at half the KV). `output_norm` lands at
+  the end of every loop when `nanbeige.skip_loop_final_norm` is false or absent, and once after
+  the last loop when true; `tests/test_nanbeige.cpp` checks both routes, the multi-step KV decode
+  and the tied output against a reference implementation of the same graph on synthetic
+  all-f32 fixtures (`tools/nanbeige-fixture.py`). `/props` `nanbeige` carries `loops`,
+  `physical_blocks`, `kv_cache_layers` and `skip_loop_final_norm` (`code`,
+  `tests/test_nanbeige.cpp`, `tests/test_props.cpp`, `tests/test_admission.cpp`; card rows owed,
+  TQ #470; the BF16/Q4_K_M/Q6_K/Q8_0 files are on data at
+  `/rpool/models/gguf/nanbeige4.3-3b/`).
+
 | service | model | architecture | served file | card |
 |---|---|---|---|---|
 | agent | Qwen3.8-27B | `qwen35`, 64 layers (48 GDN + 16 attention), dense, MTP layer | Q4_K_M GGUF | B60, production |

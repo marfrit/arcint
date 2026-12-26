@@ -659,6 +659,17 @@ json props(const Context& ctx) {
                          {"state_rows", st.loop_state_rows},
                          {"switch", cfg.llama_qwen35_loop_passes}};
          }()},
+        // Nanbeige 4.3 3B (arch 'nanbeige', the pin's looped trunk, contrib/llama.cpp 0616): the
+        // loops the file declares, the physical blocks, the KV layers they imply (block_count *
+        // loops, one slot per execution layer) and the norm flag the graph runs. Null for every
+        // other model.
+        {"nanbeige", [&]() {
+             if (!st.nanbeige_present) return json(nullptr);
+             return json{{"loops", st.nanbeige_loops},
+                         {"physical_blocks", st.nanbeige_block_count},
+                         {"kv_cache_layers", st.nanbeige_kv_layers},
+                         {"skip_loop_final_norm", st.nanbeige_skip_norm}};
+         }()},
         // The unit's --chat-template-kwarg defaults, next to the sampler's: the
         // typed enable_thinking and every generic key, as the value a request
         // that does not carry the key gets. An empty object when none was given.

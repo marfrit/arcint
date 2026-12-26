@@ -23,8 +23,10 @@ public:
         : ctx_tgt_(ctx_tgt), n_draft_(n_draft), min_hit_(std::max(1, min_hit)) {
         lanes_.reserve(static_cast<size_t>(std::max(1, n_seq)));
         for (int i = 0; i < std::max(1, n_seq); ++i) lanes_.emplace_back(ngram);
-        const uint32_t cap = std::max<uint32_t>(1, llama_n_batch(ctx_tgt_));
-        bt_                = llama_batch_ext_init(static_cast<int32_t>(cap), 0, std::max(1, n_seq));
+        // The pin's batch API is context-based (include/llama.h): the batch's capacity is the
+        // context's n_batch, and there is no sized init - the three-argument call this replaced
+        // matches no declaration in the series (found by TQ #470's build gate, commit 88611b6e).
+        bt_ = llama_batch_ext_init(ctx_tgt_);
     }
 
     ~LlamaCopyLookup() override {

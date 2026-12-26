@@ -235,6 +235,16 @@ struct ModelStatus {
     int    loop_passes = 0, loop_passes_max = 0, loop_passes_reserved = 0, loop_passes_file = 0;
     int    loop_state_rows     = 0;
 
+    // Nanbeige 4.3 3B (arch 'nanbeige', the pin's looped trunk, contrib/llama.cpp 0616): the loop
+    // count and block count the file declares, the KV layers they imply (core/nanbeige.h: one
+    // slot per execution layer) and the norm flag the graph runs. present is false for every
+    // other model and for the stub, which /props prints as null.
+    bool nanbeige_present     = false;
+    int  nanbeige_loops       = 0;
+    int  nanbeige_block_count = 0;
+    int  nanbeige_kv_layers   = 0;
+    bool nanbeige_skip_norm   = false;
+
     // The KV precision actually served, as --llama-kv set it ("f16", "q8_0",
     // "q8_0:q4_0"; config.h's llama_kv_dtype): /props reads this instead of
     // guessing from cfg. Empty when nothing is loaded (the stub backend),

@@ -21,6 +21,8 @@ ModelGeometry llama2_7b() { return {32, 4096, 32, 32, 0, 32000}; }
 ModelGeometry dory_4b() { return {72, 2560, 16, 4, 256, 131072}; }
 // Inkling 2 Mini: the PHYSICAL block count (24), not the cache slots its three loop passes execute
 ModelGeometry inkling2_mini() { return {24, 2304, 24, 8, 128, 200058}; }
+// Nanbeige 4.3 3B: the PHYSICAL block count (22), not the 44 cache slots its two loop passes execute
+ModelGeometry nanbeige_43_3b() { return {22, 3072, 48, 8, 128, 166144}; }
 // the measured qwen sizes (`code`: files' metadata)
 ModelGeometry qwen35_agent() { return {64, 5120, 24, 4, 256, 248320}; }
 // as libllama reports the file: 41 blocks minus the MTP layer
@@ -163,8 +165,28 @@ TEST(admission_a_looped_file_is_not_matched_on_its_slot_space) {
     }
 }
 
+// Nanbeige 4.3 3B (`nanbeige`, the pin's looped trunk, contrib/llama.cpp 0616): 22 physical
+// blocks at 2 loops; the backend hands admission llama_model_n_layer_physical (22), the same
+// choice dory, inkling2_loop and qwen35_loop make - the executed count (44) is the KV space,
+// not the identity (core/nanbeige.h). No card row yet: the tier is not upgraded (TQ #470).
+TEST(admission_nanbeige_43_3b_is_named_at_runs) {
+    const ModelGeometry g = nanbeige_43_3b();   // 22 physical blocks, the shipped file
+    CHECK(a("nanbeige", g).model == AdmittedModel::Nanbeige43_3B);
+    CHECK(a("nanbeige", g).tier == AdmissionTier::Runs);
+    CHECK(dialect_of(a("nanbeige", g).model) == ChatDialect::Qwen);
+    // the executed count is not the identity: a geometry on the slot space (44) is not this file
+    ModelGeometry slot_space = nanbeige_43_3b();
+    slot_space.n_layer = 44;
+    CHECK(a("nanbeige", slot_space).model != AdmittedModel::Nanbeige43_3B);
+    // and a near miss is not admitted on the arch string alone
+    ModelGeometry wrong = nanbeige_43_3b();
+    wrong.n_embd = 2560;
+    CHECK(a("nanbeige", wrong).model != AdmittedModel::Nanbeige43_3B);
+}
+
 // The accessor is the fix: a call site that reads the plain count silently serves the shipped file
-// as an unknown size, so the branch has to name the looped arch next to dory and inkling2_loop.
+// as an unknown size, so the branch has to name the looped arch next to dory and inkling2_loop
+// (and nanbeige, TQ #470: its 44 executed layers are the KV space, the 22 blocks the weights).
 TEST(the_backend_admits_a_looped_file_on_physical_blocks) {
     std::ifstream in(std::string(ARCINT_SOURCE_DIR) + "/src/exec/backend_llama.cpp");
     CHECK(in.good());
@@ -173,7 +195,7 @@ TEST(the_backend_admits_a_looped_file_on_physical_blocks) {
     std::string nows;
     for (char c : ss.str())
         if (c != ' ' && c != '\t' && c != '\n' && c != '\r') nows += c;
-    CHECK(nows.find("(a==\"dory\"||dory2_arch(a)||a==\"inkling2_loop\"||a==\"qwen35_loop\")?llama_model_n_layer_physical(model_)") !=
+    CHECK(nows.find("(a==\"dory\"||dory2_arch(a)||a==\"inkling2_loop\"||a==\"qwen35_loop\"||a==\"nanbeige\")?llama_model_n_layer_physical(model_)") !=
           std::string::npos);
 }
 

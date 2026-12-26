@@ -19,6 +19,7 @@
 #include "core/dory.h"
 #include "core/prefix_reuse.h"
 #include "core/qwen35_loop.h"
+#include "core/nanbeige.h"
 #include "core/swa_window.h"
 #include "exec/kv_prefix.h"
 #include "exec/spec_watchdog.h"   // the drafter watchdog rule (exec/spec_watchdog.h)
@@ -938,7 +939,7 @@ public:
         // the looped 27B it is the cache-slot space the reserve sizes (176 at 8 passes of a 16-block
         // core): admission matches the physical blocks, the file's block_count (contrib/llama.cpp 0108)
 #ifdef ARCINT_LLAMA_DORY
-        geometry.n_layer = (a == "dory" || dory2_arch(a) || a == "inkling2_loop" || a == "qwen35_loop")
+        geometry.n_layer = (a == "dory" || dory2_arch(a) || a == "inkling2_loop" || a == "qwen35_loop" || a == "nanbeige")
                                ? llama_model_n_layer_physical(model_)
                                : llama_model_n_layer(model_);
 #else
@@ -1020,6 +1021,40 @@ public:
 #else
         if (admitted.model == AdmittedModel::Dory1_0_4B || admitted.model == AdmittedModel::Dory2_0_4B)
             throw std::runtime_error("a dory model: this build's llama.cpp lacks contrib/llama.cpp patch 0108");
+#endif
+        // Nanbeige 4.3 3B (arch 'nanbeige', the pin's looped trunk, contrib/llama.cpp 0616): the
+        // layers libllama built must be the ones the file's loop count implies - the KV cache
+        // carries block_count * num_loops slots (44 for the shipped file's 22 blocks at 2 loops)
+        // and the weights the block_count physical blocks - or the start is refused, never served
+        // unlooped at half the KV (the same rule as Dory's, core/nanbeige.h). The spill guard's
+        // context term reads the breakdown libllama allocated for exactly those slots; the numbers
+        // go to the load log and /props.
+#ifdef ARCINT_LLAMA_DORY
+        if (a == "nanbeige") {
+            auto nb_meta_str = [&](const std::string& key) {
+                char buf[64] = {};
+                return llama_model_meta_val_str(model_, key.c_str(), buf, sizeof(buf)) >= 0 ? std::string(buf) : std::string();
+            };
+            const int blocks = std::atoi(nb_meta_str(a + ".block_count").c_str());
+            // 0 when the key is absent: the engine's own default is one pass (the bare file)
+            const int loops  = std::atoi(nb_meta_str(a + ".num_loops").c_str());
+            if (const std::string no = nanbeige_check_loaded(blocks, loops,
+                                                             llama_model_n_layer(model_), llama_model_n_layer_physical(model_));
+                !no.empty())
+                throw std::runtime_error(no);
+            status_.nanbeige_present     = true;
+            status_.nanbeige_loops       = loops < 1 ? 1 : loops;
+            status_.nanbeige_block_count = blocks;
+            status_.nanbeige_kv_layers   = nanbeige_kv_layers(blocks, loops);
+            status_.nanbeige_skip_norm   = nb_meta_str(a + ".skip_loop_final_norm") == "true";
+            log::info("load", "nanbeige: %d physical blocks x %d loops = %d KV layers (skip_loop_final_norm=%s)",
+                      blocks, status_.nanbeige_loops, status_.nanbeige_kv_layers,
+                      status_.nanbeige_skip_norm ? "true" : "false");
+        }
+#else
+        if (a == "nanbeige")
+            throw std::runtime_error("a nanbeige model: this build's llama.cpp lacks contrib/llama.cpp patch 0108 "
+                                     "(llama_model_n_layer_physical); the looped trunk's KV sizing cannot be checked without it");
 #endif
         // GDN rollback by replay is a list of arches. The qwen looped arches are on it: a pass is a
         // cache slot of its trunk block and its state is that slot's base row, which is the row the
@@ -1667,7 +1702,8 @@ public:
 #ifdef ARCINT_LLAMA_DORY
         status_.n_layer =
             status_.dory_present ? status_.dory.physical_layers
-                                 : (status_.loop_present ? llama_model_n_layer_physical(model_) : llama_model_n_layer(model_));
+                                 : ((status_.loop_present || status_.nanbeige_present) ? llama_model_n_layer_physical(model_)
+                                                                                       : llama_model_n_layer(model_));
 #else
         status_.n_layer     = status_.dory_present ? status_.dory.physical_layers : llama_model_n_layer(model_);
 #endif

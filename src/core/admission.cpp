@@ -62,6 +62,18 @@ bool is_inkling2_mini(std::string_view arch, const ModelGeometry& g) {
            g.head_dim == 128 && g.n_vocab == 200058;
 }
 
+// Nanbeige 4.3 3B ('nanbeige', the pin's looped trunk, contrib/llama.cpp 0616): 22 PHYSICAL
+// blocks, 3072 wide, 48 query heads over 8 KV heads, key length 128, 166,144 tokens (`code`: the
+// GGUF's header). The trunk runs num_loops passes (2 in the shipped file) over the same weights,
+// one KV slot per pass, so llama_model_n_layer reports the executed count (44 at 2 loops) and the
+// backend passes llama_model_n_layer_physical (22) here, as for Dory and Inkling. The loop count
+// is not part of the identity: the passes run over the same weights (core/nanbeige.h). No card
+// row yet: the B60/B70 real-weight evaluation is owed (TQ #470, review).
+bool is_nanbeige_43_3b(std::string_view arch, const ModelGeometry& g) {
+    return arch == "nanbeige" && g.n_layer == 22 && g.n_embd == 3072 && g.n_head == 48 && g.n_head_kv == 8 &&
+           g.head_dim == 128 && g.n_vocab == 166144;
+}
+
 // The measured sizes of the families admitted at any size today (`code`: the files' metadata;
 // the tier decision 2026-11-23 keeps only these at "optimized for" or "verified", every other
 // size becomes "runs").
@@ -135,6 +147,7 @@ Admission admit_model(std::string_view arch, const ModelGeometry& g, bool tts) {
     if (is_dory_4b(arch, g)) return {AdmittedModel::Dory1_0_4B, AdmissionTier::Verified};
     if (is_dory2_4b(arch, g)) return {AdmittedModel::Dory2_0_4B, AdmissionTier::Runs};
     if (is_inkling2_mini(arch, g)) return {AdmittedModel::Inkling2Mini, AdmissionTier::Optimized};
+    if (is_nanbeige_43_3b(arch, g)) return {AdmittedModel::Nanbeige43_3B, AdmissionTier::Runs};
     // GPT-OSS: the architecture alone names it. No measured size, so no geometry row and the
     // "runs" tier: the Harmony dialect is set, token mode and --tool-grammar stay off.
     if (arch == "gpt-oss") return {AdmittedModel::GptOss, AdmissionTier::Runs};
@@ -170,6 +183,9 @@ ChatDialect dialect_of(AdmittedModel m) {
         // Dory 2.0-4B speaks the same ChatML framing and Qwen coder call form as Dory1.0 (`code`: the
         // GGUF's template text)
         case AdmittedModel::Dory2_0_4B: return ChatDialect::Qwen;
+        // Nanbeige 4.3 3B: the tree's default dialect for a family without its own (Qwen); the runs
+        // tier parses no tool calls, and the file's template probe wins where it disagrees.
+        case AdmittedModel::Nanbeige43_3B: return ChatDialect::Qwen;
         // Inkling 2 Mini: its own message-block framing and JSON calls (core/dialect.h)
         case AdmittedModel::Inkling2Mini: return ChatDialect::Inkling;
         // GPT-OSS: Harmony's framing; the template probe agrees and wins where it disagrees

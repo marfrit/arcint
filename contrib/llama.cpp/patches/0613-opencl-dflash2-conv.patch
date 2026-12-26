@@ -249,7 +249,7 @@ index ca4d96b..7335671 100644
          case GGML_OP_DYN_CONV: {
              // 0296: the direct layout's arm (the op's layout word 1, ggml_dyn_conv_direct): the mode 2
              // ("direct"), the rule the model asked before it emitted the node (types, shapes and strides only:
-@@ -37058,6 +37092,110 @@ static bool ggml_cl_dyn_conv_on() {
+@@ -37058,6 +37092,109 @@ static bool ggml_cl_dyn_conv_on() {
  // the program, built on the first node supports_op is asked about, once a context: a failed build leaves the
  // kernel null and supports_op refuses every node. GGML_OPENCL_DYN_CONV_OPTS appends build options (the red cases
  // in dyn_conv.cl's header): a test hook that changes the program silently, so it is named in one WARN a process.
@@ -311,8 +311,7 @@ index ca4d96b..7335671 100644
 +
 +    static std::once_flag taken_once;
 +    std::call_once(taken_once, [&] {
-+        GGML_LOG_WARN("TAKEN src=opencl op=DFLASH2_CONV path=%s hidden=%d group=%d kernel=%d block=%d
-+",
++        GGML_LOG_WARN("TAKEN src=opencl op=DFLASH2_CONV path=%s hidden=%d group=%d kernel=%d block=%d\n",
 +                      use_sg16 ? "sg16" : "generic", hidden_size, group_size, kernel_size, block_size);
 +    });
 +

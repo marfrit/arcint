@@ -84,6 +84,7 @@ add_library(arcint_core STATIC
   src/core/spill_guard.cpp
   src/core/dory.cpp
   src/core/qwen35_loop.cpp
+  src/core/nanbeige.cpp
   src/core/reasoning.cpp
   src/core/renderer_material.cpp
   src/core/sampler.cpp
@@ -439,6 +440,7 @@ if(ARCINT_TESTS)
     tests/test_dory.cpp
     tests/test_dory2.cpp
     tests/test_qwen35_loop.cpp
+    tests/test_nanbeige.cpp
     tests/test_dory_request.cpp
     tests/test_gemma4.cpp
     tests/test_inkling.cpp
@@ -865,6 +867,31 @@ if(ARCINT_TESTS)
   # fails the package build instead of a skipped skip.
   if(ARCINT_LLAMA)
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    # Nanbeige 4.3 3B's test fixtures (tests/test_nanbeige.cpp): tiny all-f32 'nanbeige' files -
+    # 2 physical blocks, 2 loops, the vocabulary's first three rows, gpt-2 bytes 0..255 - in the
+    # shapes the trunk's loader reads. Generate-at-configure (like the selftest corpus): a
+    # deterministic stdlib writer, byte-reproducible, never a committed binary.
+    set(ARCINT_NANBEIGE_FIXTURES_DIR "${CMAKE_CURRENT_BINARY_DIR}/arcint-test-nanbeige")
+    add_custom_command(
+      OUTPUT  "${ARCINT_NANBEIGE_FIXTURES_DIR}/loops2.gguf" "${ARCINT_NANBEIGE_FIXTURES_DIR}/loops3.gguf"
+              "${ARCINT_NANBEIGE_FIXTURES_DIR}/skip.gguf" "${ARCINT_NANBEIGE_FIXTURES_DIR}/bare.gguf"
+      COMMAND ${CMAKE_COMMAND} -E make_directory "${ARCINT_NANBEIGE_FIXTURES_DIR}"
+      COMMAND Python3::Interpreter "${PROJECT_SOURCE_DIR}/tools/nanbeige-fixture.py"
+              --out "${ARCINT_NANBEIGE_FIXTURES_DIR}/loops2.gguf" --loops 2 --skip-norm false
+      COMMAND Python3::Interpreter "${PROJECT_SOURCE_DIR}/tools/nanbeige-fixture.py"
+              --out "${ARCINT_NANBEIGE_FIXTURES_DIR}/loops3.gguf" --loops 3
+      COMMAND Python3::Interpreter "${PROJECT_SOURCE_DIR}/tools/nanbeige-fixture.py"
+              --out "${ARCINT_NANBEIGE_FIXTURES_DIR}/skip.gguf" --loops 2 --skip-norm true
+      COMMAND Python3::Interpreter "${PROJECT_SOURCE_DIR}/tools/nanbeige-fixture.py"
+              --out "${ARCINT_NANBEIGE_FIXTURES_DIR}/bare.gguf" --bare
+      DEPENDS "${PROJECT_SOURCE_DIR}/tools/nanbeige-fixture.py"
+      COMMENT "nanbeige test fixtures"
+      VERBATIM)
+    add_custom_target(arcint-test-nanbeige-fixtures DEPENDS
+      "${ARCINT_NANBEIGE_FIXTURES_DIR}/loops2.gguf" "${ARCINT_NANBEIGE_FIXTURES_DIR}/loops3.gguf"
+      "${ARCINT_NANBEIGE_FIXTURES_DIR}/skip.gguf" "${ARCINT_NANBEIGE_FIXTURES_DIR}/bare.gguf")
+    add_dependencies(arcint-test arcint-test-nanbeige-fixtures)
+    target_compile_definitions(arcint-test PRIVATE ARCINT_NANBEIGE_FIXTURES_DIR="${ARCINT_NANBEIGE_FIXTURES_DIR}")
     # patch 0074's device-free terms cell: the fused q/k norm + IMRoPE kernel's
     # arithmetic and the dispatch's switch/order, read out of the patched tree
     # (LLAMA_SRC). The numerics stay a card arm (test-backend-ops RMS_NORM_MUL_ROPE).

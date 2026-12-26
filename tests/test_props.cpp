@@ -330,6 +330,40 @@ TEST(props_reports_the_dory_loops_and_kv_mode) {
     }
 }
 
+// Nanbeige 4.3 3B (contrib/llama.cpp 0616): the loops the file declares, the physical blocks,
+// the KV layers they imply (block_count * loops, one slot per execution layer) and the norm flag
+// the graph runs - and null for every other model.
+TEST(props_reports_the_nanbeige_loops_and_kv) {
+    {
+        Config cfg;
+        FakeBackend backend;
+        backend.st.loaded                = true;
+        backend.st.arch                  = "nanbeige";
+        backend.st.n_layer               = 22;   // the physical blocks, as the weights count
+        backend.st.nanbeige_present      = true;
+        backend.st.nanbeige_loops        = 2;
+        backend.st.nanbeige_block_count  = 22;
+        backend.st.nanbeige_kv_layers    = 44;
+        backend.st.nanbeige_skip_norm    = false;
+        SlotPool    slots(1);
+        Context     ctx{&cfg, &backend, &slots};
+        const nlohmann::json j = lgc::api::props(ctx);
+        const auto&   nb = j.at("nanbeige");
+        CHECK_EQ(nb.at("loops").get<int>(), 2);
+        CHECK_EQ(nb.at("physical_blocks").get<int>(), 22);
+        CHECK_EQ(nb.at("kv_cache_layers").get<int>(), 44);
+        CHECK_EQ(nb.at("skip_loop_final_norm").get<bool>(), false);
+        CHECK_EQ(j.at("model").at("n_layer").get<int>(), 22);   // the weights' count, not the executed one
+    }
+    {
+        Config cfg;
+        FakeBackend backend;   // any other model
+        SlotPool    slots(1);
+        Context     ctx{&cfg, &backend, &slots};
+        CHECK(lgc::api::props(ctx).at("nanbeige").is_null());
+    }
+}
+
 // The looped 27B (contrib/llama.cpp 0414-0422): what a served loop must say out loud - the
 // count the context runs, the file's ceiling, the reserve's rows - and null for every other model.
 TEST(props_reports_the_looped_27b_and_what_its_reserve_costs) {
