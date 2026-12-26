@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(arcint VERSION 1.9.7 LANGUAGES CXX)
+project(arcint VERSION 2.0.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -77,6 +77,7 @@ add_library(arcint_core STATIC
   src/config.cpp
   src/util/log.cpp
   src/util/canonical_json.cpp
+  src/util/lever_report.cpp
   src/util/sha256.cpp
   src/util/utf8.cpp
   src/util/text.cpp
@@ -84,6 +85,8 @@ add_library(arcint_core STATIC
   src/core/spill_guard.cpp
   src/core/dory.cpp
   src/core/qwen35_loop.cpp
+  src/core/nanbeige.cpp
+  src/core/neutrino2.cpp
   src/core/reasoning.cpp
   src/core/renderer_material.cpp
   src/core/sampler.cpp
@@ -195,7 +198,9 @@ if(ARCINT_LLAMA)
   add_subdirectory("${ARCINT_LLAMA_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/llama.cpp" EXCLUDE_FROM_ALL)
   find_package(OpenCL REQUIRED)
   target_sources(arcint_core PRIVATE src/exec/backend_llama.cpp src/exec/llama_spec.cpp src/exec/llama_dflash.cpp
-                                     src/exec/llama_dspark.cpp src/exec/llama_toolgrammar.cpp)
+                                     src/exec/llama_dspark.cpp src/exec/llama_eagle3_v2.cpp
+                                     src/exec/llama_dory_loop_draft.cpp
+                                     src/exec/llama_copy_lookup.cpp src/exec/llama_toolgrammar.cpp)
   # The DFlash2 drafter's red cases (tests/dflash/legs.sh): a build with a
   # mutant compiled in, which says so at load. 0 is the served build; the
   # cases are listed in src/exec/llama_dflash.cpp and tests/dflash/legs.sh
@@ -403,6 +408,7 @@ if(ARCINT_TESTS)
     tests/test_chat_render.cpp
     tests/test_text.cpp
     tests/test_config.cpp
+    tests/test_lever_report.cpp
     tests/test_swa_window.cpp
     tests/test_prefix_reuse.cpp
     tests/test_verify_walk.cpp
@@ -411,10 +417,14 @@ if(ARCINT_TESTS)
     tests/test_mtp_capture.cpp
     tests/test_draft_policy.cpp
     tests/test_dflash_walk.cpp
+    tests/test_copy_lookup.cpp
+    tests/test_draft_stop.cpp
     tests/test_dflash_plan.cpp
     tests/test_spec_watchdog.cpp
     tests/test_dflash_mask.cpp
     tests/test_dspark.cpp
+    tests/test_eagle3_v2.cpp
+    tests/test_dory_loop_draft.cpp
     tests/test_spec_state.cpp
     tests/test_bytes.cpp
     tests/test_token_ids.cpp
@@ -435,17 +445,22 @@ if(ARCINT_TESTS)
     tests/test_admission.cpp
     tests/test_spill_guard.cpp
     tests/test_dory.cpp
+    tests/test_dory2.cpp
     tests/test_qwen35_loop.cpp
+    tests/test_nanbeige.cpp
+    tests/test_neutrino2.cpp
     tests/test_dory_request.cpp
     tests/test_gemma4.cpp
     tests/test_inkling.cpp
     tests/test_harmony.cpp
+    tests/test_muse_glimmer.cpp
     tests/test_qwen4_template.cpp
     tests/test_markers.cpp
     tests/test_stream_utf8.cpp
     tests/test_stop_think_ids.cpp
     tests/test_decode_stats.cpp
     tests/test_logits_argmax_scope.cpp
+    tests/test_mask_dev.cpp
     tests/test_slot_loan.cpp
     tests/test_loan_book.cpp
     tests/test_toolgrammar.cpp
@@ -779,10 +794,29 @@ if(ARCINT_TESTS)
            COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_new_switch_defaults.py")
   set_tests_properties(new-switch-defaults PROPERTIES LABELS unit)
+
+  # TQ #302's lever check mode: the registry in src/util/lever_report.cpp against
+  # the lever cell's pins (tests/python/test_lever_defaults.py), the wiring, and
+  # the built binary's --check-levers output. Device-free: the report reads the
+  # environment and its own registry, no card, no model, and the flag answers
+  # before the engine loads, so the stub binary runs it too.
+  add_test(NAME lever-check-mode
+           COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_lever_check_mode.py"
+                   "--arcint" "$<TARGET_FILE:arcint>")
+  set_tests_properties(lever-check-mode PROPERTIES LABELS unit)
+
   add_test(NAME drafts-index
            COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_drafts_index.py")
   set_tests_properties(drafts-index PROPERTIES LABELS unit)
+
+  # tools/card_mtp_curve.sh's card-window recipe for the MTP S(N) curve, and the gate that reads
+  # its log directory: device-free (a fixture log dir, and the recipe's --dry-run argv table).
+  add_test(NAME card-mtp-curve
+           COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_card_mtp_curve_gate.py")
+  set_tests_properties(card-mtp-curve PROPERTIES LABELS unit)
 
   add_test(NAME patch-series-order
            COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
@@ -853,6 +887,31 @@ if(ARCINT_TESTS)
   # fails the package build instead of a skipped skip.
   if(ARCINT_LLAMA)
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    # Nanbeige 4.3 3B's test fixtures (tests/test_nanbeige.cpp): tiny all-f32 'nanbeige' files -
+    # 2 physical blocks, 2 loops, the vocabulary's first three rows, gpt-2 bytes 0..255 - in the
+    # shapes the trunk's loader reads. Generate-at-configure (like the selftest corpus): a
+    # deterministic stdlib writer, byte-reproducible, never a committed binary.
+    set(ARCINT_NANBEIGE_FIXTURES_DIR "${CMAKE_CURRENT_BINARY_DIR}/arcint-test-nanbeige")
+    add_custom_command(
+      OUTPUT  "${ARCINT_NANBEIGE_FIXTURES_DIR}/loops2.gguf" "${ARCINT_NANBEIGE_FIXTURES_DIR}/loops3.gguf"
+              "${ARCINT_NANBEIGE_FIXTURES_DIR}/skip.gguf" "${ARCINT_NANBEIGE_FIXTURES_DIR}/bare.gguf"
+      COMMAND ${CMAKE_COMMAND} -E make_directory "${ARCINT_NANBEIGE_FIXTURES_DIR}"
+      COMMAND Python3::Interpreter "${PROJECT_SOURCE_DIR}/tools/nanbeige-fixture.py"
+              --out "${ARCINT_NANBEIGE_FIXTURES_DIR}/loops2.gguf" --loops 2 --skip-norm false
+      COMMAND Python3::Interpreter "${PROJECT_SOURCE_DIR}/tools/nanbeige-fixture.py"
+              --out "${ARCINT_NANBEIGE_FIXTURES_DIR}/loops3.gguf" --loops 3
+      COMMAND Python3::Interpreter "${PROJECT_SOURCE_DIR}/tools/nanbeige-fixture.py"
+              --out "${ARCINT_NANBEIGE_FIXTURES_DIR}/skip.gguf" --loops 2 --skip-norm true
+      COMMAND Python3::Interpreter "${PROJECT_SOURCE_DIR}/tools/nanbeige-fixture.py"
+              --out "${ARCINT_NANBEIGE_FIXTURES_DIR}/bare.gguf" --bare
+      DEPENDS "${PROJECT_SOURCE_DIR}/tools/nanbeige-fixture.py"
+      COMMENT "nanbeige test fixtures"
+      VERBATIM)
+    add_custom_target(arcint-test-nanbeige-fixtures DEPENDS
+      "${ARCINT_NANBEIGE_FIXTURES_DIR}/loops2.gguf" "${ARCINT_NANBEIGE_FIXTURES_DIR}/loops3.gguf"
+      "${ARCINT_NANBEIGE_FIXTURES_DIR}/skip.gguf" "${ARCINT_NANBEIGE_FIXTURES_DIR}/bare.gguf")
+    add_dependencies(arcint-test arcint-test-nanbeige-fixtures)
+    target_compile_definitions(arcint-test PRIVATE ARCINT_NANBEIGE_FIXTURES_DIR="${ARCINT_NANBEIGE_FIXTURES_DIR}")
     # patch 0074's device-free terms cell: the fused q/k norm + IMRoPE kernel's
     # arithmetic and the dispatch's switch/order, read out of the patched tree
     # (LLAMA_SRC). The numerics stay a card arm (test-backend-ops RMS_NORM_MUL_ROPE).
@@ -1205,6 +1264,25 @@ if(ARCINT_TESTS)
     target_compile_options(arcint-depth-mix PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME depth-mix COMMAND arcint-depth-mix)
     set_tests_properties(depth-mix PROPERTIES LABELS unit)
+    # patches 0616-0617: Neutrino-2 FV51 quant types (NF4/NF5/NF3), R51 rotations, and trellis matmul (CPU)
+    add_executable(arcint-fv51 tests/test_fv51.cpp)
+    target_link_libraries(arcint-fv51 PRIVATE arcint_core)
+    target_include_directories(arcint-fv51 PRIVATE
+        "${ARCINT_LLAMA_DIR}/ggml/include")
+    target_compile_options(arcint-fv51 PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME fv51 COMMAND arcint-fv51)
+    set_tests_properties(fv51 PROPERTIES LABELS unit)
+    # patch 0620: the FV51 OpenCL kernels' text replayed on host threads (the .cl files + the
+    # shared fv51_ops.inc text) against the CPU backend's 0616 ops, with a red build of the
+    # trellis symbol that must miss the CPU. Device-free.
+    add_executable(arcint-opencl-fv51 tests/test_opencl_fv51.cpp)
+    target_link_libraries(arcint-opencl-fv51 PRIVATE arcint_core)
+    target_include_directories(arcint-opencl-fv51 PRIVATE
+        "${ARCINT_LLAMA_DIR}/ggml/include"
+        "${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/kernels")
+    target_compile_options(arcint-opencl-fv51 PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME opencl-fv51 COMMAND arcint-opencl-fv51)
+    set_tests_properties(opencl-fv51 PROPERTIES LABELS unit)
     # patch 0211: the depth mix's TAKEN line at the FA port's level, once a process, and that
     # level one route_llama_log shows outside -v (read out of the patched tree and src/exec)
     add_test(NAME depth-mix-taken-line

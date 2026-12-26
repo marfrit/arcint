@@ -1,0 +1,50 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sat, 26 Dec 2026 07:22:00 +0100
+Subject: [PATCH] llama: 0618 - nanbeige looped trunk: physical blocks vs execution layers
+
+The pin already ships the nanbeige looped trunk (src/models/nanbeige.cpp):
+load_arch_hparams expands n_layer_all = block_count * num_loops (bounded by
+LLAMA_MAX_LAYERS), load_arch_tensors shares the physical weights across the
+passes, and the graph applies output_norm at the end of every loop when
+skip_loop_final_norm is absent or false, and once after the last loop when it
+is true. Checked line against Nanbeige4.3-3B's modeling_nanbeige.py (the loop,
+the post-layer norm and its skip flag, and cache_layer_idx =
+loop_idx * num_physical_layers + layer_idx, so total_kv_layers =
+num_loops * block_count) - evidence class `code`, the HF tree on data.
+
+The shipped file (Nanbeige4.3-3B-Q4_K_M.gguf, header read on data):
+block_count=22, num_loops=2, skip_loop_final_norm=false, standard llama
+blk.0..21 tensors, 201 tensors - 22 physical blocks, 44 execution (KV) layers.
+
+What was missing is arcint's side of the same contract: llama-ext's
+n_layer_physical (0108) and layer_physical() answer the file's default -
+n_layer_all - for nanbeige, so weight placement, --llama-layer-split fractions
+and dev_layer sized the passes (44) while arcint's split counts the GGUF's
+block_count (22). inkling2_loop, qwen35_loop and qwen4exp_loop all override
+both; this gives llama_model_nanbeige the same overrides: placement and the
+split space count the physical blocks, the graph and the KV cache the
+execution layers, and llama_model_n_layer_physical reports 22 for admission.
+
+Co-Authored-By: qwen4-35b-a3b <noreply@example.invalid>
+
+diff --git a/src/models/models.h b/src/models/models.h
+index e3b4563..328e2fb 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -585,6 +585,16 @@ struct llama_model_nanbeige : public llama_model_base {
+     void load_arch_tensors(llama_model_loader & ml) override;
+     uint32_t graph_nodes_per_tensor() const override { return 32; }
+ 
++    // The looped trunk: block_count physical blocks run num_loops passes over one set of weights,
++    // each pass with its own KV slot (il = pass * n_layer_phys + block, the layout load_arch_hparams
++    // expands and the graph walks). Weight placement counts the physical blocks, the graph and the
++    // KV cache the execution layers - the contract llama-ext's n_layer_physical answers for
++    // (contrib/llama.cpp 0108), as inkling2_loop, qwen35_loop and qwen4exp_loop do. Without it the
++    // split space and the KV space disagree: --llama-layer-split and dev_layer count the blocks,
++    // layer_physical() the passes.
++    uint32_t n_layer_physical() const override { return (uint32_t) n_layer_phys; }
++    int layer_physical(int il) const override { return n_layer_phys > 0 ? il % n_layer_phys : il; }
++
+     int  n_loops = 1;
+     int  n_layer_phys = 0;
+     bool skip_loop_final_norm = false;

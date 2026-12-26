@@ -42,6 +42,17 @@ bool is_dory_4b(std::string_view arch, const ModelGeometry& g) {
            g.head_dim == 256 && g.n_vocab == 131072;
 }
 
+// Dory 2.0 4B ('dory2', NVIDIA's looped hybrid GDP + NoPE attention + ReLU2 model): 52 PHYSICAL
+// blocks (14 input, 24 recurrent, 14 output), pattern M*- (M GDP, * attention, - MLP), 3072 wide,
+// 24 query heads over 8 KV heads, key length 128, 131,072 tokens (`code`: the GGUF's metadata).
+// `llama_model_n_layer` reports the executed count (52 at 1 loop, 76 at 2, 100 at 3, 124 at 4), so
+// the backend passes llama_model_n_layer_physical here. The loop count is not part of the identity:
+// 1 to 4 run over the same weights (core/dory.h; contrib/llama.cpp patch 0615).
+bool is_dory2_4b(std::string_view arch, const ModelGeometry& g) {
+    return arch == "dory2" && g.n_layer == 52 && g.n_embd == 3072 && g.n_head == 24 && g.n_head_kv == 8 &&
+           g.head_dim == 128 && g.n_vocab == 131072;
+}
+
 // Inkling 2 Mini (Thinking Machines, `inkling2_loop`): 24 PHYSICAL blocks, 2304 wide, 24 query heads
 // over 8 KV heads, key length 128, 200,058 tokens (`code`: the GGUF's metadata; the vocabulary is the
 // unpadded count llama_vocab_n_tokens reports, the file pads its embedding rows to 201,024). The core
@@ -49,6 +60,31 @@ bool is_dory_4b(std::string_view arch, const ModelGeometry& g) {
 bool is_inkling2_mini(std::string_view arch, const ModelGeometry& g) {
     return arch == "inkling2_loop" && g.n_layer == 24 && g.n_embd == 2304 && g.n_head == 24 && g.n_head_kv == 8 &&
            g.head_dim == 128 && g.n_vocab == 200058;
+}
+
+// Neutrino-2 (Fermion Research's compression of Inkling-2-Mini, `inkling2_loop`
+// with `inkling2_loop.fv51 = true`): the same physical geometry as Inkling 2
+// Mini - 24 blocks, 2304 wide, 24 query heads over 8 KV heads, key length 128,
+// 200,058 unpadded tokens (`code`: the GGUF's metadata) - so the fv51 flag is
+// what tells the two files apart (the converter writes it, contrib/llama.cpp
+// 0616; the pin reads it back, 0617). The backend passes
+// llama_model_n_layer_physical, as for Inkling. No card row yet: the tier is
+// "runs" until the B60 window measures it (TQ #461).
+bool is_neutrino2(std::string_view arch, const ModelGeometry& g) {
+    return arch == "inkling2_loop" && g.fv51 && g.n_layer == 24 && g.n_embd == 2304 && g.n_head == 24 &&
+           g.n_head_kv == 8 && g.head_dim == 128 && g.n_vocab == 200058;
+}
+
+// Nanbeige 4.3 3B ('nanbeige', the pin's looped trunk, contrib/llama.cpp 0618): 22 PHYSICAL
+// blocks, 3072 wide, 48 query heads over 8 KV heads, key length 128, 166,144 tokens (`code`: the
+// GGUF's header). The trunk runs num_loops passes (2 in the shipped file) over the same weights,
+// one KV slot per pass, so llama_model_n_layer reports the executed count (44 at 2 loops) and the
+// backend passes llama_model_n_layer_physical (22) here, as for Dory and Inkling. The loop count
+// is not part of the identity: the passes run over the same weights (core/nanbeige.h). No card
+// row yet: the B60/B70 real-weight evaluation is owed (TQ #470, review).
+bool is_nanbeige_43_3b(std::string_view arch, const ModelGeometry& g) {
+    return arch == "nanbeige" && g.n_layer == 22 && g.n_embd == 3072 && g.n_head == 48 && g.n_head_kv == 8 &&
+           g.head_dim == 128 && g.n_vocab == 166144;
 }
 
 // The measured sizes of the families admitted at any size today (`code`: the files' metadata;
@@ -122,10 +158,24 @@ Admission admit_model(std::string_view arch, const ModelGeometry& g, bool tts) {
     if (is_gemma4_e4b(arch, g)) return {AdmittedModel::Gemma4E4B, AdmissionTier::Runs};
     if (is_granite_8b(arch, g)) return {AdmittedModel::Granite8B, AdmissionTier::Runs};
     if (is_dory_4b(arch, g)) return {AdmittedModel::Dory1_0_4B, AdmissionTier::Verified};
+    if (is_dory2_4b(arch, g)) return {AdmittedModel::Dory2_0_4B, AdmissionTier::Runs};
+    // Neutrino-2 before Inkling 2 Mini: the fv51 flag is what separates the two
+    // files (the same physical geometry), and an fv51 file is never admitted as
+    // the uncompressed model it compresses - the FV51 path is not the one
+    // Inkling 2 Mini's "optimized for" row measured. A near-miss geometry on
+    // an fv51 file takes no identity at all: "runs", neutral, the template probe
+    // deciding the dialect.
+    if (arch == "inkling2_loop" && g.fv51)
+        return is_neutrino2(arch, g) ? Admission{AdmittedModel::Neutrino2, AdmissionTier::Runs}
+                                     : Admission{AdmittedModel::None, AdmissionTier::Runs};
     if (is_inkling2_mini(arch, g)) return {AdmittedModel::Inkling2Mini, AdmissionTier::Optimized};
+    if (is_nanbeige_43_3b(arch, g)) return {AdmittedModel::Nanbeige43_3B, AdmissionTier::Runs};
     // GPT-OSS: the architecture alone names it. No measured size, so no geometry row and the
     // "runs" tier: the Harmony dialect is set, token mode and --tool-grammar stay off.
     if (arch == "gpt-oss") return {AdmittedModel::GptOss, AdmissionTier::Runs};
+    // Muse Glimmer: the architecture alone names it at tier "runs" (no measured size row yet);
+    // the MuseGlimmer dialect handles recipient-framed reasoning and ATEM tool-call parsing.
+    if (arch == "muse-glimmer") return {AdmittedModel::MuseGlimmer, AdmissionTier::Runs};
     // Anything libllama loads that the memory guard passed: no identity, neutral dialect.
     return {AdmittedModel::None, AdmissionTier::Runs};
 }
@@ -152,10 +202,25 @@ ChatDialect dialect_of(AdmittedModel m) {
         // block when thinking is on, the template's default) and the Qwen coder's function/parameter
         // call form (`code`: the GGUF's template text; tests/test_chat_render.cpp, test_toolcall.cpp)
         case AdmittedModel::Dory1_0_4B: return ChatDialect::Qwen;
+        // Dory 2.0-4B (Dory1.0-4B's template is byte-identical): ChatML framing, the plain think
+        // pair, the template's enable_thinking/medium_effort switches, the Qwen coder call form
+        // and the bracketed `kDory2ToolCalls/kDory2Args{...}` form (`code`: the GGUF's template and
+        // token table; core/dialect.h, tests/test_chat_render.cpp)
+        case AdmittedModel::Dory2_0_4B: return ChatDialect::Dory2;
+        // Nanbeige 4.3 3B: the tree's default dialect for a family without its own (Qwen); the runs
+        // tier parses no tool calls, and the file's template probe wins where it disagrees.
+        case AdmittedModel::Nanbeige43_3B: return ChatDialect::Qwen;
         // Inkling 2 Mini: its own message-block framing and JSON calls (core/dialect.h)
         case AdmittedModel::Inkling2Mini: return ChatDialect::Inkling;
+        // Neutrino-2: the same framing and call form as Inkling 2 Mini - its
+        // bundled template writes the identical <|message_*|> / <|content_*|>
+        // markers and call shape (core/neutrino2.h) - so the same dialect, and
+        // the template probe agrees and wins where it disagrees.
+        case AdmittedModel::Neutrino2: return ChatDialect::Inkling;
         // GPT-OSS: Harmony's framing; the template probe agrees and wins where it disagrees
         case AdmittedModel::GptOss: return ChatDialect::Harmony;
+        // Muse Glimmer: recipient-framed reasoning and ATEM XML tool calls
+        case AdmittedModel::MuseGlimmer: return ChatDialect::MuseGlimmer;
         case AdmittedModel::None: return ChatDialect::Neutral;
         default: return ChatDialect::Qwen;
     }

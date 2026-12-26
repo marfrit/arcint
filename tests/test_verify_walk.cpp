@@ -107,6 +107,33 @@ Run walk_k(std::vector<float> rows, const std::vector<int>& draft, int budget, s
     return r;
 }
 
+// the same rows through the device verify walk: the per-row first-index argmax ids are what the
+// card's reduction answers, and rows_at is the caller's row read (counted, so a cell can ask
+// whether the walk ever needed a row)
+Run walk_dev(const std::vector<int32_t>& ids, const std::vector<int>& draft, int budget, int stop_tok,
+             const SamplerParams& sp, uint64_t seed, std::vector<float>& rows, size_t* row_reads) {
+    Sampler sampler(sp, seed);
+    Run     r;
+    r.w = walk_verify_dev(ids.data(), ids.size(), kVocab, draft, sampler, budget,
+                          [&](int t) { return t == stop_tok; },
+                          [&](int t, std::string&) {
+                              r.out.push_back(t);
+                              return Control::Continue;
+                          },
+                          [&](size_t i) -> float* {
+                              ++(*row_reads);
+                              return rows.data() + i * kVocab;
+                          });
+    return r;
+}
+
+// the device's ids for a row set: the per-row first-index argmax, the kernel's rule
+std::vector<int32_t> ids_of(const std::vector<float>& rows) {
+    std::vector<int32_t> ids(rows.size() / kVocab);
+    for (size_t i = 0; i < ids.size(); ++i) ids[i] = Sampler::argmax(rows.data() + i * kVocab, kVocab);
+    return ids;
+}
+
 }  // namespace
 
 // ARCINT_SPEC_TOPK's walk against the full-row one: the same rows, the same draft and the same
@@ -290,4 +317,92 @@ TEST(verify_walk_sampled_draws_what_the_plain_loop_draws) {
         CHECK_EQ(part.w.accepted, 2);
         CHECK(part.out == std::vector<int>(want.begin(), want.begin() + 3));
     }
+}
+
+// ARCINT_VERIFY_WALK_DEV's reduction against the full-row walk: the card's per-row argmax ids and
+// the first-mismatch rule answer the same accepted count and the same bonus (the draw at the break
+// row, the target's own token) the full walk keeps
+TEST(verify_walk_reduce_matches_the_full_row_walk) {
+    for (const std::vector<int> argmax : { std::vector<int>{ 5, 11, 7, 13 }, std::vector<int>{ 3, 3, 3, 3 } }) {
+        const std::vector<float> rows = rows_with_argmax(argmax);
+        const std::vector<int32_t> ids = ids_of(rows);
+        // the reduction reads n_rows - 1 drafted rows and a bonus row: only those shapes it answers
+        const std::vector<std::vector<int>> drafts = { { 5, 11, 7 }, { 5, 12, 7 }, { 60, 11, 7 } };
+        for (const std::vector<int>& draft : drafts) {
+            const Run full = walk(rows, draft, 100);
+            const VerifyWalkReduction r = verify_walk_reduce(ids.data(), static_cast<int>(ids.size()),
+                                                             draft.data(), static_cast<int>(draft.size()));
+            CHECK(!r.needs_host);
+            CHECK_EQ(r.accepted, full.w.accepted);
+            CHECK_EQ(r.bonus, full.w.last);
+        }
+    }
+}
+
+// ARCINT_VERIFY_WALK_DEV's walk against the full-row one: the same rows, the same draft and the
+// same seed give the same tokens, the same accepted count and the same ending - and a greedy hint
+// taken at every row reads no row at all
+TEST(verify_walk_dev_matches_the_full_row_walk) {
+    const std::vector<int> argmax = { 5, 11, 7, 13, 2, 9 };
+    for (int stop_tok : { -1, 7 }) {
+        for (int budget : { 1, 3, 8 }) {
+            for (uint64_t seed : { 1u, 7u }) {
+                std::vector<float> rows = rows_with_argmax(argmax);
+                const std::vector<int32_t> ids = ids_of(rows);
+                const std::vector<int> draft = { 5, 11, 7, 13, 2 };
+                const Run full = walk(rows, draft, budget, stop_tok, -1, greedy(), seed);
+                size_t reads = 0;
+                const Run dev  = walk_dev(ids, draft, budget, stop_tok, greedy(), seed, rows, &reads);
+                CHECK(dev.out == full.out);
+                CHECK_EQ(dev.w.accepted, full.w.accepted);
+                CHECK_EQ(dev.w.emitted, full.w.emitted);
+                CHECK_EQ(static_cast<int>(dev.w.done), static_cast<int>(full.w.done));
+                CHECK(dev.w.reason == full.w.reason);
+                CHECK(reads == 0);   // the hint was taken at every row: no row was read
+            }
+        }
+    }
+}
+
+// the hint not taken (a sampled row: the gate asks the sampler, and a non-greedy row is not the
+// argmax): the walk reads the rows from there on and draws exactly what the full walk draws
+TEST(verify_walk_dev_reads_the_rows_when_the_hint_is_not_taken) {
+    SamplerParams sp;
+    sp.temperature        = 0.8f;
+    sp.top_p              = 1.0f;
+    sp.top_k              = 0;
+    sp.repetition_penalty = 1.0f;
+    const std::vector<int> argmax = { 5, 11, 7, 13 };
+    std::vector<float> rows = rows_with_argmax(argmax);
+    const std::vector<int32_t> ids = ids_of(rows);
+    const std::vector<int> draft = { 5, 12 };
+    size_t reads = 0;
+    const Run dev  = walk_dev(ids, draft, 100, -1, sp, 7, rows, &reads);
+    const Run full = walk(rows, draft, 100, -1, -1, sp, 7);
+    CHECK(dev.out == full.out);
+    CHECK_EQ(dev.w.accepted, full.w.accepted);
+    CHECK(reads == argmax.size());   // the hint was not taken at row 0: every row came from the row
+}
+
+// the reduction's own rules: a tie keeps the lowest index (the serial loop's, the kernel's), and a
+// row that is not a usable greedy hint (a negative id, the caller's marker) or a shape it cannot
+// read asks for the rows
+TEST(verify_walk_reduce_ties_and_refusals) {
+    std::vector<float> row(kVocab, 0.0f);
+    row[4] = 9.0f;
+    row[9] = 9.0f;   // a tie at the maximum
+    CHECK_EQ(Sampler::argmax(row.data(), kVocab), 4);
+    const int32_t ids[3]   = { 4, 2, 9 };
+    const int32_t draft[2] = { 4, 5 };
+    const VerifyWalkReduction r = verify_walk_reduce(ids, 3, draft, 2);
+    CHECK(!r.needs_host);
+    CHECK_EQ(r.accepted, 1);
+    CHECK_EQ(r.bonus, 2);
+    // a row marked not-a-greedy-hint, and the shapes the reduction cannot read
+    const int32_t marked[3] = { 4, -1, 9 };
+    CHECK(verify_walk_reduce(marked, 3, draft, 2).needs_host);
+    CHECK(verify_walk_reduce(nullptr, 3, draft, 2).needs_host);
+    CHECK(verify_walk_reduce(ids, 0, draft, 0).needs_host);
+    CHECK(verify_walk_reduce(ids, 3, nullptr, 2).needs_host);
+    CHECK(verify_walk_reduce(ids, 3, draft, 3).needs_host);   // the draft is not the rows minus one
 }

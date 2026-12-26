@@ -689,6 +689,14 @@ std::optional<std::string> parse_chat_request(const nlohmann::ordered_json& wire
                     return "chat_template_kwargs.preserve_thinking must be a boolean";
                 req.preserve_thinking     = it.value().get<bool>();
                 req.has_preserve_thinking = true;
+            } else if (it.key() == "num_loops") {
+                // Dory 2.0 per-request explicit loop override; a null reads as absent. Only a JSON
+                // integer is a count here (a bool, string or float is refused at prepare, not a
+                // silent fallback). The range is validated against the unit's max_loops there.
+                if (it.value().is_null()) continue;
+                req.has_num_loops    = true;
+                req.num_loops_is_int = it.value().is_number_integer() && !it.value().is_boolean();
+                if (req.num_loops_is_int) req.num_loops_value = it.value().get<int64_t>();
             }
         }
         json passthrough = json::object();
@@ -707,6 +715,20 @@ std::optional<std::string> parse_chat_request(const nlohmann::ordered_json& wire
         std::string ctx_error;
         (void)template_context(req, ctx_error);
         if (!ctx_error.empty()) return ctx_error;
+    }
+    // Dory 2.0 per-request loop override: vLLM's extra_body spelling lands as the body's
+    // vllm_xargs {num_loops: N}; chat_template_kwargs.num_loops also carries it. The
+    // template kwargs value was read above; the top-level vllm_xargs object is read here,
+    // and a non-null num_loops wins only when chat_template_kwargs did not name one.
+    if (!req.has_num_loops && body.contains("vllm_xargs") && !body["vllm_xargs"].is_null()) {
+        const json& xa = body["vllm_xargs"];
+        if (!xa.is_object()) return "vllm_xargs must be an object";
+        const auto it = xa.find("num_loops");
+        if (it != xa.end() && !it->is_null()) {
+            req.has_num_loops    = true;
+            req.num_loops_is_int = it->is_number_integer() && !it->is_boolean();
+            if (req.num_loops_is_int) req.num_loops_value = it->get<int64_t>();
+        }
     }
 
     out = std::move(req);
@@ -854,6 +876,30 @@ bool is_harmony_template(std::string_view template_src) {
             template_src.find(markers::kHarmonyChannelFinal) != std::string_view::npos);
 }
 
+bool is_muse_glimmer_template(std::string_view template_src) {
+    // A Muse Glimmer template writes the turn header, content marker, message
+    // closer and ATEM tool-call wrapper. Requiring all four keeps it disjoint
+    // from Harmony (which carries a channel marker and no message closer or
+    // ATEM wrapper) and from plain text templates.
+    return template_src.find(markers::kMuseStart) != std::string_view::npos &&
+           template_src.find(markers::kMuseMessage) != std::string_view::npos &&
+           template_src.find(markers::kMuseEom) != std::string_view::npos &&
+           template_src.find(markers::kAtemCallsOpen) != std::string_view::npos;
+}
+
+bool is_dory2_template(std::string_view template_src) {
+    // Dory 2.0-4B's template (and Dory1.0-4B's, byte-identical): ChatML framing,
+    // the plain think pair, and both of the template's own switches. The two
+    // switch names together are the family's signature (Qwen's coder template
+    // reads preserve_thinking; no other template in this tree reads both).
+    return template_src.find(markers::kTurnStart) != std::string_view::npos &&
+           template_src.find(markers::kTurnEnd) != std::string_view::npos &&
+           template_src.find(markers::kThinkOpen) != std::string_view::npos &&
+           template_src.find(markers::kThinkClose) != std::string_view::npos &&
+           template_src.find("medium_effort") != std::string_view::npos &&
+           template_src.find("truncate_history_thinking") != std::string_view::npos;
+}
+
 std::string chat_template_text(const char* embedded) { return embedded ? embedded : ""; }
 
 ChatDialect dialect_from_template(std::string_view template_src, ChatDialect fallback) {
@@ -862,6 +908,11 @@ ChatDialect dialect_from_template(std::string_view template_src, ChatDialect fal
     // the admission table names, and any other unit whose template is Harmony's,
     // speaks it; the table's answer is only the fallback.
     if (is_harmony_template(template_src)) return ChatDialect(ChatDialect::Harmony);
+    if (is_muse_glimmer_template(template_src)) return ChatDialect(ChatDialect::MuseGlimmer);
+    // Dory 2.0-4B's template (Dory1.0-4B's too: byte-identical): its own dialect,
+    // which adds the medium_effort mapping and the bracketed call form on top of
+    // the Qwen think pair and XML form the template itself teaches.
+    if (is_dory2_template(template_src)) return ChatDialect(ChatDialect::Dory2);
     // The "runs" tier's neutral default becomes Qwen only when the template carries the
     // Qwen call form; a family whose identity is Qwen keeps it (an unmeasured size).
     if (fallback.neutral() &&
@@ -886,7 +937,7 @@ bool reserved_template_context_key(std::string_view key) {
         // a template that calls it throws.
         "==", "count", "default", "dictsort", "e", "equalto", "escape", "float", "in",
         "indent", "int", "items", "join", "joiner", "last", "length", "list", "lower", "map",
-        "namespace", "raise_exception", "range", "reject", "rejectattr", "safe", "select",
+        "namespace", "raise_exception", "range", "reject", "rejectattr", "replace", "safe", "select",
         "selectattr", "sort", "string", "tojson", "trim", "unique", "upper",
     };
     for (std::string_view r : kReserved)
@@ -1040,6 +1091,12 @@ int reasoning_effort_rank(std::string_view w) {
 std::vector<std::string> template_reasoning_effort_set(std::string_view src) {
     std::vector<std::string> out;
     if (is_inkling_template(src)) return out;
+    if (is_muse_glimmer_template(src) && src.find("reasoning_effort") != std::string_view::npos &&
+        src.find("raise_exception") != std::string_view::npos) {
+        for (const char* l : {"low", "medium", "high", "xhigh"})
+            if (template_quotes(src, l)) out.emplace_back(l);
+        if (!out.empty()) return out;
+    }
     static constexpr std::string_view kGuard = "reasoning_effort not in (";
     for (size_t at = src.find(kGuard); at != std::string_view::npos; at = src.find(kGuard, at + 1)) {
         // resolved_reasoning_effort (Qwen3.8's) is the template's own value after its own mapping
@@ -1229,6 +1286,47 @@ nlohmann::json template_context(const ChatRequest& req, std::string& error,
     // none is the template's lowest setting, not a guarantee of no reasoning.
     if (inkling && !extra.contains("reasoning_effort") && req.has_enable_thinking && !req.enable_thinking)
         extra["reasoning_effort"] = "none";
+    // Muse Glimmer's template also ignores enable_thinking, defaults to 'xhigh',
+    // and raises on any reasoning_effort outside {low, medium, high, xhigh}. An
+    // explicit off/none or enable_thinking=false maps to its lowest level ('low')
+    // instead of raising or falling back to xhigh.
+    if (is_muse_glimmer_template(template_src) && template_quotes(template_src, "low")) {
+        if (extra.contains("reasoning_effort") && extra["reasoning_effort"].is_string() &&
+            reasoning_effort_off_alias(extra["reasoning_effort"].get<std::string>()))
+            extra["reasoning_effort"] = "low";
+        if (!extra.contains("reasoning_effort") && req.has_enable_thinking && !req.enable_thinking)
+            extra["reasoning_effort"] = "low";
+    }
+    // Dory 2.0/Dory1.0's template reads enable_thinking and medium_effort (never
+    // reasoning_effort). Map the effective level onto the template's three modes:
+    // off -> enable_thinking=false, medium_effort=false; minimal/low/medium ->
+    // thinking on with medium_effort=true (the template's own efficient suffix
+    // "\n\n{reasoning effort: efficient}" on the last user turn); high/xhigh ->
+    // thinking on, medium_effort=false. An explicit chat_template_kwargs value
+    // wins over the map; preserve_thinking is the inverse of the template's
+    // truncate_history_thinking.
+    if (is_dory2_template(template_src)) {
+        if (req.has_preserve_thinking && !extra.contains("truncate_history_thinking"))
+            extra["truncate_history_thinking"] = !req.preserve_thinking;
+        const EffectiveEffort eff = effective_reasoning_effort(req);
+        if (eff.present && eff.is_string) {
+            const std::string lvl = effort_lower(eff.level);
+            if (reasoning_effort_off_alias(lvl)) {
+                if (!client_enable_thinking_true(req) && !extra.contains("enable_thinking"))
+                    extra["enable_thinking"] = false;
+                if (!extra.contains("medium_effort")) extra["medium_effort"] = false;
+            } else if (reasoning_effort_rank(lvl) >= 0) {
+                if (!(req.has_enable_thinking && !req.enable_thinking) && !extra.contains("enable_thinking"))
+                    extra["enable_thinking"] = true;
+                if (!extra.contains("medium_effort"))
+                    extra["medium_effort"] =
+                        !(req.has_enable_thinking && !req.enable_thinking) &&
+                        (lvl == "minimal" || lvl == "low" || lvl == "medium");
+            }
+        } else if (req.has_enable_thinking && !req.enable_thinking && !extra.contains("medium_effort")) {
+            extra["medium_effort"] = false;
+        }
+    }
     return extra;
 }
 

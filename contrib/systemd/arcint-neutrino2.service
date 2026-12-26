@@ -1,0 +1,61 @@
+# arcint-neutrino2 — Neutrino-2-FV51 (the inkling2_loop + FV51 trellis-quant
+# arch, patches 0616/0617) on the 32 GB card. TEMPLATE for the arcint 2.0.0
+# card window (TQ #465; the arch port is TQ #457/#458, the serving layer
+# TQ #461 — admission, KV sizing, chat template, effort/budget, tool calls and
+# /props, already on `development`). Nothing here is installed by the release
+# prep: review, then install as a user unit (~/.config/systemd/user/) per
+# contrib/systemd/README.md.
+#
+# The file: /models/gguf/neutrino2/Neutrino-2-FV51.gguf.
+#
+# Card identity (docs/sop-card-window.md §2): this template names GPU.1, the
+# B70 (8086:e223) in arcint's OpenCL enumeration; DRM numbering is NOT this
+# order, and the card window harness verifies the mapping from PCI ids before
+# it runs. On a B60-only host move the unit to GPU.0 and re-measure: the
+# resident size and the sustained t/s below are per-card measurements.
+#
+# Measured numbers (prefill/decode t/s, peak VRAM, the 32K/131K needle, the
+# zero-downgrade sweep): TBD until the card window runs
+# (tools/verify_2_0_0_card_window.py --only neutrino2). The FV51 op cases and
+# the EAGLE-3 drafter leg (#459, in flight) are in the same harness.
+
+[Unit]
+Description=arcint-neutrino2 — Neutrino-2-FV51 on libllama, trellis quant, GPU.1, :8093
+Documentation=https://github.com/marfrit/arcint
+After=default.target
+# One card, one resident model: name the neighbours that actually collide.
+Conflicts=arcint-coder.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/arcint \
+    --engine llama \
+    --gguf /models/gguf/neutrino2/Neutrino-2-FV51.gguf \
+    --served-model-name neutrino2 \
+    --device GPU.1 \
+    --host 0.0.0.0 \
+    --port 8093 \
+    --n-ctx 32768 \
+    --queue-timeout 30
+# --n-ctx 32768 is a starting point for the smoke shape; the needle leg of the
+# card window runs 131,072-token prompts (the harness raises the context for
+# that leg). The resident size is the card window's measurement (TBD), and a
+# prompt longer than the context is refused with HTTP 400, never truncated.
+#
+# EAGLE-3 drafting (#459, in flight): when it lands, add its drafter flags
+# here (the harness takes them as --eagle3-args until then). The acceptance
+# rate the drafter reports is TBD until #459 fixes its log format.
+
+Restart=on-failure
+RestartSec=30s
+# The FV51 load plus the OpenCL kernel build takes minutes on a cold cache.
+TimeoutStartSec=30min
+TimeoutStopSec=90s
+StandardOutput=journal
+StandardError=journal
+NoNewPrivileges=true
+PrivateTmp=false
+ProtectHome=read-only
+
+[Install]
+WantedBy=default.target

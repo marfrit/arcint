@@ -1,0 +1,599 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Tue, 23 Dec 2026 11:30:00 +0100
+Subject: [PATCH] opencl: the greedy verify's reduction on the device
+
+A verify round pulls 1 + K rows of n_vocab floats to the host to answer one
+question - which prefix the target accepts and what the bonus id is - for a
+greedy target every row's draw is its first-index argmax. The reduction now
+runs on the device:
+
+- ggml-opencl builds kernel_verify_walk_argmax and kernel_verify_walk_reduce
+  (optional program, opt-in at the caller): one work-group a row, 256
+  work-items folding the row in contiguous slices, every item from its
+  slice's first element with the strict comparison and item 0 folding the
+  group's slices in order - kernel_argmax_first_f32's tie rule (the lowest
+  index of the largest logit), one row at a time; the second kernel takes the
+  first row where the argmax differs from the draft and writes the accepted
+  count, the bonus id (the draw at that row) and a needs-host flag. Only the
+  row ids and the three decision words cross back; the rows stay on the card.
+- ggml_backend_opencl_verify_walk is exported through the backend registry's
+  get_proc_address; its scratch buffers hold the draft ids and the answer,
+  and it refuses a missing kernel, a tensor the kernel cannot read, a row
+  count the tensor cannot answer, and a draft length that is not the rows
+  minus one.
+- llama.cpp adds llama_set_verify_walk_dev (arms the reduction with the
+  step's draft, llama-ext.h) and llama_get_verify_walk_dev (the answer: the
+  row ids, the accepted count, the bonus id, the needs-host flag). A decode
+  whose every token is an output in one ubatch (a verify) runs the proc in
+  place of the rows' readback; the rows stay on the device
+  (logits_dev_t) and llama_get_logits_late reads them after all when the
+  caller's walk needs one. llama_set_verify_walk_dev_check keeps the host
+  rows beside the answer, for the compare.
+
+test-opencl-verify-walk runs the proc over a device logits tensor beside the
+host rule (all accepted, a mismatch, all rejected, a tie's lowest index, the
+draft-length and row-count refusals) and skips without a card. Host compile
+passes; the card row is owed.
+
+Co-Authored-By: pi qwen4-35b-a3b <noreply@example.invalid>
+
+diff --git a/ggml/src/ggml-opencl/CMakeLists.txt b/ggml/src/ggml-opencl/CMakeLists.txt
+--- a/ggml/src/ggml-opencl/CMakeLists.txt
++++ b/ggml/src/ggml-opencl/CMakeLists.txt
+@@ -200,6 +200,7 @@ set(GGML_OPENCL_KERNELS
+     div
+     dsv4_hc
+     dflash_walk
++    verify_walk
+     gelu
+     get_rows
+     glu
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -1409,6 +1409,8 @@ struct ggml_backend_opencl_context {
+     ggml_cl_buffer prealloc_f32_splitk;   // K slices of the skinny F32 GEMM (ggml_cl_mul_mat_f32_skinny)
+     ggml_cl_buffer prealloc_df_in;   // DFlash walk: beg + n_max arrays, int32
+     ggml_cl_buffer prealloc_df_out;  // DFlash walk: ids + counts, int32
++    ggml_cl_buffer prealloc_vw_in;    // verify walk: the draft ids, int32
++    ggml_cl_buffer prealloc_vw_out;   // verify walk: the row ids and the decision, int32
+     ggml_cl_buffer prealloc_loop_control_gp;   // 0226: the small pair's gate partials [T <= 8][2][64]
+     ggml_cl_buffer prealloc_fa_partial;   // flash-decoding partial records (split -> merge)
+     ggml_cl_buffer prealloc_kq_xd;   // per-32 scale (float)
+@@ -1566,6 +1568,7 @@ struct ggml_backend_opencl_context {
+     cl_program program_relu;
+     cl_program program_rms_norm;
+     cl_program program_dflash_walk = nullptr;
++    cl_program program_verify_walk = nullptr;
+     cl_program program_group_norm;
+     cl_program program_rope;
+     cl_program program_rope_apply_f32;
+@@ -1666,6 +1669,8 @@ struct ggml_backend_opencl_context {
+     cl_kernel kernel_norm, kernel_norm_mul_add;
+     cl_kernel kernel_rms_norm, kernel_rms_norm_mul;
+     cl_kernel kernel_dflash_walk = nullptr;
++    cl_kernel kernel_verify_walk_argmax = nullptr;   // the greedy verify's per-row first-index argmax
++    cl_kernel kernel_verify_walk_reduce = nullptr;   // the first mismatch: accepted, bonus, needs-host
+     cl_kernel kernel_rms_norm_mul_add = nullptr;   // fused rms_norm(x)*w + b (residual)
+     cl_kernel kernel_ngpt_slerp = nullptr;         // Dory's nGPT residual update, 7 nodes in one (patch 0114)
+     cl_kernel kernel_ngpt_slerp_slm = nullptr;     // the same with t in local memory (0597, opt-in)
+@@ -8390,6 +8395,34 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+         GGML_LOG_CONT(".");
+     }
+ 
++    // the greedy verify's reduction: the verify logits' per-row first-index argmax and the first
++    // mismatch, opt-in at the caller (llama_set_verify_walk_dev)
++    {
++#ifdef GGML_OPENCL_EMBED_KERNELS
++        const std::string vw_src {
++            #include "verify_walk.cl.h"
++        };
++#else
++        const std::string vw_src = read_file("verify_walk.cl");
++#endif
++        cl_program p = build_program_from_source_optional(backend_ctx, vw_src.c_str(), compile_opts);
++        if (p != nullptr) {
++            cl_int e0 = CL_SUCCESS, e1 = CL_SUCCESS;
++            cl_kernel k0 = clCreateKernel(p, "kernel_verify_walk_argmax", &e0);
++            cl_kernel k1 = clCreateKernel(p, "kernel_verify_walk_reduce", &e1);
++            if (e0 == CL_SUCCESS && e1 == CL_SUCCESS && k0 != nullptr && k1 != nullptr) {
++                backend_ctx->program_verify_walk = p;
++                backend_ctx->kernel_verify_walk_argmax = k0;
++                backend_ctx->kernel_verify_walk_reduce = k1;
++            } else {
++                if (k0 != nullptr) CL_CHECK(clReleaseKernel(k0));
++                if (k1 != nullptr) CL_CHECK(clReleaseKernel(k1));
++                CL_CHECK(clReleaseProgram(p));
++            }
++        }
++        GGML_LOG_CONT(".");
++    }
++
+     // rms_norm
+     {
+ #ifdef GGML_OPENCL_EMBED_KERNELS
+@@ -32305,6 +32335,8 @@ static void ggml_backend_opencl_get_tensors(const ggml_tensor * const * tensors,
+ static bool ggml_backend_opencl_dflash_walk(ggml_backend_t backend, const ggml_tensor * lattice,
+         int n_parts, const int32_t * beg, const int32_t * n_max, int n_rows, int top_k, float p_min,
+         int max_draft, int32_t * out_ids, int32_t * out_count);
++static bool ggml_backend_opencl_verify_walk(ggml_backend_t backend, const ggml_tensor * logits, int n_rows,
++        const int32_t * draft, int n_draft, int32_t * out);
+ static void ggml_backend_opencl_exchange_slices(ggml_tensor * a, int64_t sa, ggml_tensor * b, int64_t sb);
+ static void ggml_backend_opencl_adapt_copy(ggml_tensor * dst, int64_t di, const ggml_tensor * src, int64_t si);
+ static void ggml_backend_opencl_adapt_fence(const ggml_tensor * t);
+@@ -33009,6 +33040,9 @@ static void * ggml_backend_opencl_reg_get_proc_address(ggml_backend_reg_t reg, c
+     if (strcmp(name, "ggml_backend_opencl_dflash_walk") == 0) {
+         return (void *) ggml_backend_opencl_dflash_walk;
+     }
++    if (strcmp(name, "ggml_backend_opencl_verify_walk") == 0) {
++        return (void *) ggml_backend_opencl_verify_walk;
++    }
+     if (strcmp(name, "ggml_backend_opencl_lend_write") == 0) {
+         return (void *) ggml_backend_opencl_lend_write;
+     }
+@@ -34081,6 +34115,65 @@ static void ggml_backend_opencl_drain(void) {
+     return true;
+ }
+ 
++// The greedy verify's reduction on the device: the first-index argmax of every column of the verify
++// logits (kernel_argmax_first_f32's tie rule, one work-group a column), the first column where the
++// argmax differs from the draft, and the compact answer the caller's walk reads - the per-row ids,
++// the accepted count, the bonus id and a needs-host flag - copied back (n_rows + 3 int32). The rows
++// stay on the card. Returns false where the kernel was not built or the shape/precondition fails,
++// and the caller keeps its full-row read.
++static bool ggml_backend_opencl_verify_walk(ggml_backend_t backend, const ggml_tensor * logits, int n_rows,
++        const int32_t * draft, int n_draft, int32_t * out) {
++    if (backend == nullptr || backend->context == nullptr || logits == nullptr || logits->extra == nullptr ||
++        draft == nullptr || out == nullptr) {
++        return false;
++    }
++    ggml_backend_opencl_context * ctx = (ggml_backend_opencl_context *) backend->context;
++    if (ctx->kernel_verify_walk_argmax == nullptr || ctx->kernel_verify_walk_reduce == nullptr) {
++        return false;
++    }
++    if (logits->type != GGML_TYPE_F32 || logits->ne[0] <= 0 || logits->ne[1] <= 0 ||
++        logits->ne[2] != 1 || logits->ne[3] != 1 || logits->nb[1] != (size_t) logits->ne[0] * sizeof(float)) {
++        return false;
++    }
++    // the verify shape: the batch's rows are the anchor plus the drafts, one draft short of the rows,
++    // and the tensor carries exactly those columns
++    if (n_rows <= 1 || n_rows > 64 || n_draft != n_rows - 1 || (int64_t) n_rows != logits->ne[1]) {
++        return false;
++    }
++    ggml_tensor_extra_cl * e = (ggml_tensor_extra_cl *) logits->extra;
++    const cl_ulong off = e->offset + logits->view_offs;
++    ctx->prealloc_vw_in.allocate(ctx->context, (size_t) n_draft * sizeof(int32_t));
++    ctx->prealloc_vw_out.allocate(ctx->context, ((size_t) n_rows + 3) * sizeof(int32_t));
++    CL_CHECK(clEnqueueWriteBuffer(ctx->queue, ctx->prealloc_vw_in.buffer, CL_TRUE, 0,
++                                  (size_t) n_draft * sizeof(int32_t), draft, 0, NULL, NULL));
++    cl_mem lb = e->data_device;
++    cl_mem ib = ctx->prealloc_vw_in.buffer;
++    cl_mem ob = ctx->prealloc_vw_out.buffer;
++    const cl_ulong n_vocab = (cl_ulong) logits->ne[0];
++    const int      n_rows_a = n_rows;
++    const int      n_draft_a = n_draft;
++    cl_kernel k1 = ctx->kernel_verify_walk_argmax;
++    CL_CHECK(clSetKernelArg(k1, 0, sizeof(cl_mem),   &lb));
++    CL_CHECK(clSetKernelArg(k1, 1, sizeof(cl_ulong), &off));
++    CL_CHECK(clSetKernelArg(k1, 2, sizeof(cl_ulong), &n_vocab));
++    CL_CHECK(clSetKernelArg(k1, 3, sizeof(int),      &n_rows_a));
++    CL_CHECK(clSetKernelArg(k1, 4, sizeof(cl_mem),   &ob));
++    const size_t lws = 256, gws = lws * (size_t) n_rows;
++    CL_CHECK(clEnqueueNDRangeKernel(ctx->queue, k1, 1, NULL, &gws, &lws, 0, NULL, NULL));
++    ggml_cl_ftrace_launch(ctx, k1, nullptr);   // the argmax's own span, as every direct launch's is
++    cl_kernel k2 = ctx->kernel_verify_walk_reduce;
++    CL_CHECK(clSetKernelArg(k2, 0, sizeof(cl_mem), &ob));
++    CL_CHECK(clSetKernelArg(k2, 1, sizeof(cl_mem), &ib));
++    CL_CHECK(clSetKernelArg(k2, 2, sizeof(int),    &n_rows_a));
++    CL_CHECK(clSetKernelArg(k2, 3, sizeof(int),    &n_draft_a));
++    CL_CHECK(clSetKernelArg(k2, 4, sizeof(cl_mem), &ob));
++    const size_t gws2 = 1, lws2 = 1;
++    CL_CHECK(clEnqueueNDRangeKernel(ctx->queue, k2, 1, NULL, &gws2, &lws2, 0, NULL, NULL));
++    ggml_cl_ftrace_launch(ctx, k2, nullptr);   // the reduce's own span
++    CL_CHECK(clEnqueueReadBuffer(ctx->queue, ob, CL_TRUE, 0, ((size_t) n_rows + 3) * sizeof(int32_t), out, 0, NULL, NULL));
++    return true;
++}
++
+ static void ggml_backend_opencl_get_tensors(const ggml_tensor * const * tensors, void * const * dsts, int n) {
+     if (n <= 0) {
+         return;
+diff --git a/ggml/src/ggml-opencl/kernels/verify_walk.cl b/ggml/src/ggml-opencl/kernels/verify_walk.cl
+new file mode 100644
+--- /dev/null
++++ b/ggml/src/ggml-opencl/kernels/verify_walk.cl
+@@ -0,0 +1,70 @@
++// The greedy verify's reduction on the device (patch 0606): one work-group a row of the verify
++// logits, 256 work-items folding the row in contiguous slices. Every item folds its slice from
++// the slice's first element with the strict comparison (a tie keeps the lower index, the serial
++// loop's rule), item 0 folds the group's slices in order, and the group's first index of the
++// largest logit is the row's argmax - kernel_argmax_first_f32's rule, one row at a time. The
++// second kernel takes the first row where the argmax differs from the draft: the accepted count,
++// the bonus id (the draw at that row, the target's own token) and the needs-host flag, three
++// int32 after the row ids in the same buffer.
++__attribute__((reqd_work_group_size(256, 1, 1)))
++kernel void kernel_verify_walk_argmax(global const char * src, ulong off, ulong n_vocab, int n_rows,
++                                      global int * ids) {
++    local float ltop[256];
++    local uint  lidx[256];
++    const uint col = (uint) get_group_id(0);
++    const uint lid = get_local_id(0);
++    if (col >= (uint) n_rows) {
++        return;
++    }
++    global const float * x = (global const float *) (src + off) + (ulong) col * n_vocab;
++    const ulong chunk = (n_vocab + 255) / 256;
++    const ulong b     = (ulong) lid * chunk;
++    const ulong e     = min(b + chunk, n_vocab);
++    float top = x[0];
++    uint  idx = 0;
++    if (b < e) {
++        top = x[b];
++        idx = (uint) b;
++        for (ulong i = b + 1; i < e; ++i) {
++            const float v = x[i];
++            if (v > top) {
++                top = v;
++                idx = (uint) i;
++            }
++        }
++    }
++    ltop[lid] = top;
++    lidx[lid] = idx;
++    barrier(CLK_LOCAL_MEM_FENCE);
++    if (lid == 0) {
++        float t = ltop[0];
++        uint  best = lidx[0];
++        for (uint k = 1; k < get_local_size(0); ++k) {
++            if (ltop[k] > t) {
++                t    = ltop[k];
++                best = lidx[k];
++            }
++        }
++        ids[col] = (int) best;
++    }
++}
++
++kernel void kernel_verify_walk_reduce(global const int * ids, global const int * draft, int n_rows, int n_draft,
++                                      global int * outs) {
++    // one work-item: the first row where the argmax differs from the draft; everything before it
++    // is accepted, and the draw at that row is the bonus - the target's own token, not a draft
++    int accepted = n_draft;
++    int bonus    = -1;
++    for (int g = 0; g < n_draft; ++g) {
++        if (ids[g] != draft[g]) {
++            accepted = g;
++            break;
++        }
++    }
++    if (accepted < n_rows) {
++        bonus = ids[accepted];
++    }
++    outs[n_rows]     = accepted;
++    outs[n_rows + 1] = bonus;
++    outs[n_rows + 2] = 0;   // needs_host: the device answered
++}
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -3663,8 +3663,33 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+                     if (amax != nullptr && amax(t_logits, &logits_argmax_id)) {
+                         logits_dev_t = t_logits;
+                         sync_pending = true;
+                     }
+                 }
++                // llama_set_verify_walk_dev: the greedy verify's reduction - the per-row first-index
++                // argmax ids, the first mismatch, the accepted count and the bonus id - from the
++                // device, for a decode whose every token is an output in one ubatch (a verify). The
++                // rows stay on the card (logits_dev_t) and the read below is skipped; the CHECK arm
++                // keeps the host rows. A multi-ubatch verify, a shape the kernel cannot read or a
++                // missing kernel refuses, and the rows are read as usual.
++                if (verify_walk_dev_on && logits_dev_t == nullptr && !cparams.logits_topk &&
++                        n_outputs > 1 && n_outputs == n_outputs_all && t_logits->type == GGML_TYPE_F32 &&
++                        t_logits->buffer != nullptr &&
++                        (size_t) n_vocab * n_outputs * sizeof(float) == ggml_nbytes(t_logits)) {
++                    const ggml_backend_dev_t vw_dev = ggml_backend_get_device(backend_res);
++                    const ggml_backend_reg_t vw_reg = vw_dev != nullptr ? ggml_backend_dev_backend_reg(vw_dev) : nullptr;
++                    auto vw = vw_reg != nullptr
++                        ? (bool (*)(ggml_backend_t, const ggml_tensor *, int, const int32_t *, int, int32_t *))
++                              ggml_backend_reg_get_proc_address(vw_reg, "ggml_backend_opencl_verify_walk")
++                        : nullptr;
++                    verify_walk_out_.assign((size_t) n_outputs + 3, -1);
++                    if (vw != nullptr && vw(backend_res, t_logits, n_outputs, verify_walk_draft_.data(),
++                                            static_cast<int32_t>(verify_walk_draft_.size()), verify_walk_out_.data())) {
++                        if (!verify_walk_check_) {
++                            logits_dev_t = t_logits;   // the rows stay on the device
++                        }
++                        verify_walk_valid_ = true;
++                    }
++                }
+                 if (logits_dev_t != nullptr) {
+                     ggml_stage_mark(19, 2);
+                 } else {
+@@ -6420,7 +6445,30 @@ bool llama_context::get_logits_topk(int32_t i, float * vals, int32_t * ids) {
+     std::copy(logits_topk_ids.begin() + (size_t) row*k, logits_topk_ids.begin() + (size_t) row*k + k, ids);
+     return true;
+ }
+ 
++void llama_context::set_verify_walk_dev(const int32_t * draft, int32_t n_draft) {
++    verify_walk_dev_on = draft != nullptr && n_draft > 0;
++    verify_walk_valid_ = false;
++    verify_walk_draft_.clear();
++    verify_walk_out_.clear();
++    if (verify_walk_dev_on) {
++        verify_walk_draft_.assign(draft, draft + n_draft);
++    }
++}
++
++bool llama_context::get_verify_walk_dev(int32_t * ids, int32_t * accepted, int32_t * bonus, int32_t * needs_host) {
++    if (!verify_walk_valid_ || ids == nullptr || accepted == nullptr || bonus == nullptr || needs_host == nullptr ||
++        verify_walk_out_.size() < 3) {
++        return false;
++    }
++    const size_t n = verify_walk_out_.size() - 3;
++    std::copy(verify_walk_out_.begin(), verify_walk_out_.begin() + n, ids);
++    *accepted   = verify_walk_out_[n];
++    *bonus      = verify_walk_out_[n + 1];
++    *needs_host = verify_walk_out_[n + 2];
++    return true;
++}
++
+ void llama_set_logits_argmax_only(llama_context * ctx, bool on) {
+     ctx->set_logits_argmax_only(on);
+ }
+@@ -6491,7 +6544,18 @@ llama_token llama_get_logits_argmax(llama_context * ctx) {
+ void llama_set_logits_topk(llama_context * ctx, int32_t k) { ctx->set_logits_topk(k); }
+ void llama_set_logits_topk_check(llama_context * ctx, bool on) { ctx->set_logits_topk_check(on); }
+ bool llama_get_logits_topk(llama_context * ctx, int32_t i, float * vals, int32_t * ids) { return ctx->get_logits_topk(i, vals, ids); }
+ 
++void llama_set_verify_walk_dev(llama_context * ctx, const int32_t * draft, int32_t n_draft) {
++    ctx->set_verify_walk_dev(draft, n_draft);
++}
++
++void llama_set_verify_walk_dev_check(llama_context * ctx, bool on) { ctx->set_verify_walk_dev_check(on); }
++
++bool llama_get_verify_walk_dev(llama_context * ctx, int32_t * ids, int32_t * accepted, int32_t * bonus,
++                               int32_t * needs_host) {
++    return ctx->get_verify_walk_dev(ids, accepted, bonus, needs_host);
++}
++
+ float * llama_get_logits_late(llama_context * ctx) {
+     return ctx->get_logits_late();
+ }
+diff --git a/src/llama-context.h b/src/llama-context.h
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -131,7 +131,12 @@ struct llama_context {
+ 
+     bool dflash_walk_dev(int32_t n_parts, const int32_t * beg, const int32_t * n_max, int n_rows, int top_k,
+                          float p_min, int max_draft, int32_t * out_ids, int32_t * out_count);
+ 
++    // llama_set_verify_walk_dev and its getters (llama-ext.h)
++    void    set_verify_walk_dev(const int32_t * draft, int32_t n_draft);
++    void    set_verify_walk_dev_check(bool on) { verify_walk_check_ = on; }
++    bool    get_verify_walk_dev(int32_t * ids, int32_t * accepted, int32_t * bonus, int32_t * needs_host);
++
+     llama_token * get_sampled_tokens() const;
+     llama_token   get_sampled_token_ith(int32_t idx);
+ 
+@@ -620,7 +625,16 @@ private:
+     // the verify top-k candidate pairs of the last decode, one row's k values and k ids a row, in the
+     // order the output rows are in
+     std::vector<float>   logits_topk_val;
+     std::vector<int32_t> logits_topk_ids;
++    // llama_set_verify_walk_dev: the greedy verify's device reduction, armed for the next decode; the
++    // draft the reduction compares the rows' argmaxes against, the CHECK arm's flag, and the last
++    // decode's answer (the row ids, the accepted count, the bonus id, the needs-host flag), one
++    // int32 a row plus three
++    bool                  verify_walk_dev_on = false;
++    bool                  verify_walk_check_ = false;
++    bool                  verify_walk_valid_ = false;
++    std::vector<int32_t>  verify_walk_draft_;
++    std::vector<int32_t>  verify_walk_out_;
+     ggml_tensor * logits_dev_t       = nullptr;
+ 
+     // env: LLAMA_GRAPH_REUSE_DISABLE
+diff --git a/src/llama-ext.h b/src/llama-ext.h
+--- a/src/llama-ext.h
++++ b/src/llama-ext.h
+@@ -288,2 +288,15 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
+ LLAMA_API bool llama_dflash_walk_dev(struct llama_context * ctx, int32_t n_parts, const int32_t * beg,
+         const int32_t * n_max, int n_rows, int top_k, float p_min, int max_draft, int32_t * out_ids, int32_t * out_count);
++
++// The greedy verify's device reduction (llama_set_verify_walk_dev arms it with the step's draft):
++// the decode whose every token is an output in one ubatch (a verify) takes the per-row first-index
++// argmax ids, the first row where an argmax differs from the draft, the accepted count, the bonus id
++// and a needs-host flag on the card, and leaves the rows there; the getter copies the answer back
++// (n_rows ids plus three int32). Returns false where the reduction did not run - no kernel, a shape
++// it cannot read, a multi-ubatch verify - and the caller reads the rows as usual. The rows stay on
++// the card after it: llama_get_logits_late reads them after all when the caller's walk needs one.
++// llama_set_verify_walk_dev_check keeps the host rows beside the answer, for the compare.
++LLAMA_API void llama_set_verify_walk_dev(struct llama_context * ctx, const int32_t * draft, int32_t n_draft);
++LLAMA_API void llama_set_verify_walk_dev_check(struct llama_context * ctx, bool on);
++LLAMA_API bool llama_get_verify_walk_dev(struct llama_context * ctx, int32_t * ids, int32_t * accepted,
++                                          int32_t * bonus, int32_t * needs_host);
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -387,6 +387,15 @@ if (GGML_OPENCL AND NOT GGML_BACKEND_DL)
+     set_tests_properties(test-opencl-dflash-walk PROPERTIES LABELS unit)
+ endif()
+ 
++# the greedy verify's reduction (0606): the backend's proc over a device logits tensor against the
++# host rule (the accepted prefix, the bonus, a tie's lowest index, the refusals). Skips without a card.
++if (GGML_OPENCL AND NOT GGML_BACKEND_DL)
++    add_executable(test-opencl-verify-walk test-opencl-verify-walk.cpp)
++    target_link_libraries(test-opencl-verify-walk PRIVATE ggml ggml-base ggml-cpu)
++    add_test(NAME test-opencl-verify-walk COMMAND $<TARGET_FILE:test-opencl-verify-walk>)
++    set_tests_properties(test-opencl-verify-walk PROPERTIES LABELS unit)
++endif()
++
+ # the DPAS flash-attention prompt kernels' head-size answer (ggml-opencl-fa-dpas-route.h): the
+ # entry a call's head size takes, which entries the startup builds and which carry the FA_CARRY,
+ # quantized and GQA decode forms, the kernel's own arithmetic at head 64 and a text audit of the
+diff --git a/tests/test-opencl-verify-walk.cpp b/tests/test-opencl-verify-walk.cpp
+new file mode 100644
+--- /dev/null
++++ b/tests/test-opencl-verify-walk.cpp
+@@ -0,0 +1,161 @@
++// The OpenCL verify walk (patch 0606): the backend's proc over a device-resident logits tensor
++// against the host rule on synthetic rows - the accepted prefix, the bonus id, a tie's lowest
++// index, and the refusals (a draft length that is not the rows minus one, a row count the tensor
++// cannot answer). Skips without a card.
++#include "ggml.h"
++#include "ggml-backend.h"
++
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <vector>
++
++typedef bool (*vw_fn)(ggml_backend_t, const ggml_tensor *, int, const int32_t *, int, int32_t *);
++
++// the host rule: the first-index argmax of every column (the serial loop's, a tie keeps the lower
++// index), then the first column where the argmax differs from the draft; the accepted count and
++// the bonus id are the draw at that column
++static void reduce_ref(const float * logits, int n_vocab, int n_rows, const int32_t * draft, int n_draft,
++                       std::vector<int32_t> & ids, int32_t & accepted, int32_t & bonus) {
++    ids.assign(n_rows, -7);
++    accepted = n_draft;
++    bonus    = -7;
++    for (int g = 0; g < n_rows; ++g) {
++        const float * col = logits + (size_t) g * n_vocab;
++        int best = 0;
++        float top = col[0];
++        for (int v = 1; v < n_vocab; ++v) {
++            if (col[v] > top) {
++                top = col[v];
++                best = v;
++            }
++        }
++        ids[g] = best;
++    }
++    for (int g = 0; g < n_draft; ++g) {
++        if (ids[g] != draft[g]) {
++            accepted = g;
++            break;
++        }
++    }
++    if (accepted < n_rows) {
++        bonus = ids[accepted];
++    }
++}
++
++// a row per argmax token: a ramp (no accidental ties) with the argmax token raised; the tie form
++// raises one more index beside the argmax of column 1, so the max sits at two indices
++static std::vector<float> make_rows(int n_vocab, int n_rows, const std::vector<int> & argmax, bool tie) {
++    std::vector<float> data((size_t) n_vocab * n_rows, 0.0f);
++    for (int g = 0; g < n_rows; ++g) {
++        float * col = data.data() + (size_t) g * n_vocab;
++        for (int v = 0; v < n_vocab; ++v) col[v] = 0.5f + 0.001f * static_cast<float>(v % 7);
++        col[argmax[g]] = 9.0f;
++        if (tie && g == 1) {
++            col[(argmax[g] + 1) % n_vocab] = 9.0f;
++        }
++    }
++    return data;
++}
++
++int main(void) {
++    ggml_backend_dev_t dev = nullptr;
++    ggml_backend_reg_t reg = nullptr;
++    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
++        ggml_backend_dev_t d = ggml_backend_dev_get(i);
++        ggml_backend_reg_t r = ggml_backend_dev_backend_reg(d);
++        if (r != nullptr && ggml_backend_reg_name(r) != nullptr && std::strcmp(ggml_backend_reg_name(r), "OpenCL") == 0) {
++            dev = d;
++            reg = r;
++            break;
++        }
++    }
++    if (dev == nullptr || reg == nullptr) {
++        printf("verify-walk: no OpenCL device, skipped\n");
++        return 0;
++    }
++    vw_fn fn = (vw_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_opencl_verify_walk");
++    if (fn == nullptr) {
++        printf("verify-walk: no walk proc (kernel not built), skipped\n");
++        return 0;
++    }
++
++    const int n_vocab = 64, n_rows = 4, n_draft = n_rows - 1;
++    ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
++    if (backend == nullptr) {
++        printf("verify-walk: backend init failed\n");
++        return 1;
++    }
++    ggml_init_params params = { ggml_tensor_overhead(), nullptr, true };
++    ggml_context * gctx = ggml_init(params);
++    ggml_tensor * logits = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, n_vocab, n_rows);
++    ggml_set_name(logits, "logits");
++    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(gctx, ggml_backend_dev_buffer_type(dev));
++    if (buf == nullptr) {
++        printf("verify-walk: allocation failed\n");
++        return 1;
++    }
++
++    int   failures = 0;
++    int   checks   = 0;
++    auto  check = [&](const char * name, const std::vector<int> & argmax, const std::vector<int32_t> & draft,
++                      bool tie) {
++        const std::vector<float> lat = make_rows(n_vocab, n_rows, argmax, tie);
++        ggml_backend_tensor_set(logits, lat.data(), 0, lat.size() * sizeof(float));
++        std::vector<int32_t> out((size_t) n_rows + 3, -7);
++        ++checks;
++        if (!fn(backend, logits, n_rows, draft.data(), n_draft, out.data())) {
++            printf("verify-walk %s: the reduction was refused\n", name);
++            ++failures;
++            return;
++        }
++        std::vector<int32_t> ids;
++        int32_t accepted = -7, bonus = -7;
++        reduce_ref(lat.data(), n_vocab, n_rows, draft.data(), n_draft, ids, accepted, bonus);
++        for (int g = 0; g < n_rows; ++g) {
++            if (out[g] != ids[g]) {
++                printf("verify-walk %s: id %d = %d, expected %d\n", name, g, out[g], ids[g]);
++                ++failures;
++                return;
++            }
++        }
++        if (out[n_rows] != accepted || out[n_rows + 1] != bonus) {
++            printf("verify-walk %s: accepted %d bonus %d, expected %d %d\n", name, out[n_rows], out[n_rows + 1],
++                   accepted, bonus);
++            ++failures;
++        }
++    };
++
++    // all accepted: the draft is the rows' argmaxes; the bonus is the last row's draw
++    check("all accepted", { 5, 11, 7, 13 }, { 5, 11, 7 }, false);
++    // a mismatch at row 1: the prefix of row 0 is kept, the bonus is row 1's draw
++    check("mismatch", { 5, 11, 7, 13 }, { 5, 12, 7 }, false);
++    // all rejected: the draft is wrong at row 0, the bonus is row 0's draw
++    check("all rejected", { 5, 11, 7, 13 }, { 60, 11, 7 }, false);
++    // a tie at the maximum: the first index keeps it, on the device as in the serial loop
++    check("ties", { 5, 11, 7, 13 }, { 5, 11, 7 }, true);
++
++    // refusals: a draft length that is not the rows minus one, and a row count the tensor cannot
++    // answer (the tensor carries n_rows columns)
++    {
++        const std::vector<float> lat = make_rows(n_vocab, n_rows, { 5, 11, 7, 13 }, false);
++        ggml_backend_tensor_set(logits, lat.data(), 0, lat.size() * sizeof(float));
++        std::vector<int32_t> out((size_t) n_rows + 3, -7);
++        const std::vector<int32_t> draft(n_draft, 1);
++        ++checks;
++        if (fn(backend, logits, n_rows, draft.data(), n_draft - 1, out.data())) {
++            printf("verify-walk draft length: expected a refusal\n");
++            ++failures;
++        }
++        ++checks;
++        if (fn(backend, logits, n_rows - 1, draft.data(), n_draft - 1, out.data())) {
++            printf("verify-walk row count: expected a refusal\n");
++            ++failures;
++        }
++    }
++
++    ggml_backend_buffer_free(buf);
++    ggml_free(gctx);
++    ggml_backend_free(backend);
++    printf("verify-walk: %d checks, %d failed\n", checks, failures);
++    return failures == 0 ? 0 : 1;
++}

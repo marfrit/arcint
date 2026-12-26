@@ -566,7 +566,7 @@ static constexpr const char* kMinjaBuiltins[] = {
     "escape",   "float",  "in",        "indent",   "int",      "items",
     "join",     "joiner", "last",      "length",   "list",     "lower",
     "map",      "namespace", "raise_exception", "range", "reject", "rejectattr",
-    "safe",     "select", "selectattr", "sort",    "string",   "tojson",
+    "replace",  "safe",     "select", "selectattr", "sort",    "string",   "tojson",
     "trim",     "unique", "upper",
 };
 

@@ -8,7 +8,7 @@
 //     projections 32 x 2304) at modes 1 and 2, take nothing at mode 0, and leave the one-column
 //     lines and the head (Q6_K) alone; and it must refuse the out-of-scope variants built from
 //     a real line: K 64 and K 2880, one and 15 columns, K x columns at 2^31, a view, a weight not in the flat
-//     planes, the head's 201,024 rows as Q8_0, a batched weight, strided columns, a strided
+//     planes, the head's 201,024 rows as Q8_0, 32,769 rows, a batched weight, strided columns, a strided
 //     destination, a 32-byte base alignment. Red first, on every run: the same checks against
 //     wrong rules (K % 32 in place of % 256, no row cap, accept-all, refuse-all) must FAIL.
 //
@@ -129,7 +129,7 @@ static ggml_cl_q8_2d_in input_of(const export_line & l, int mode) {
     a.view0     = false;
     a.soa0      = a.type0 == GGML_CL_Q8_2D_TYPE_Q8_0;
     a.alignment = 128;
-    a.max_rows  = 8192;
+    a.max_rows  = 32768;
     return a;
 }
 
@@ -162,7 +162,7 @@ static ggml_cl_q8_2d_in make_input(int mode, int64_t k, int64_t m, int64_t n) {
     a.nbd0 = 4;
     a.soa0 = true;
     a.alignment = 128;
-    a.max_rows = 8192;
+    a.max_rows = 32768;
     return a;
 }
 
@@ -199,7 +199,7 @@ static int check_rule(const std::vector<export_line> & ex, rule_fn rule, bool qu
     negs.push_back({ "one column", make_input(2, 2304, 3072, 1), GGML_CL_Q8_2D_NOT_MINE });
     negs.push_back({ "15 columns", make_input(2, 2304, 3072, 15), GGML_CL_Q8_2D_NOT_MINE });
     negs.push_back({ "the head's 201,024 rows as Q8_0", make_input(2, 2304, 201024, 1024), GGML_CL_Q8_2D_ROWS });
-    negs.push_back({ "8,193 rows", make_input(2, 2304, 8193, 1024), GGML_CL_Q8_2D_ROWS });
+    negs.push_back({ "32,769 rows", make_input(2, 2304, 32769, 1024), GGML_CL_Q8_2D_ROWS });
     negs.push_back({ "K 8,192 x 262,144 columns (2^31 values)", make_input(2, 8192, 1024, 262144), GGML_CL_Q8_2D_LIMIT });
     negs.push_back({ "K 8,192 x 262,143 columns", make_input(2, 8192, 1024, 262143), GGML_CL_Q8_2D_TAKE });
     { ggml_cl_q8_2d_in a = make_input(2, 2304, 3072, 1024); a.view0 = true;     negs.push_back({ "a view", a, GGML_CL_Q8_2D_VIEW }); }
@@ -214,6 +214,7 @@ static int check_rule(const std::vector<export_line> & ex, rule_fn rule, bool qu
     { ggml_cl_q8_2d_in a = make_input(3, 2304, 3072, 1024);                    negs.push_back({ "mode 3", a, GGML_CL_Q8_2D_OFF }); }
     // and the edges that are taken
     negs.push_back({ "8,192 rows", make_input(2, 2304, 8192, 1024), GGML_CL_Q8_2D_TAKE });
+    negs.push_back({ "32,768 rows", make_input(2, 2304, 32768, 1024), GGML_CL_Q8_2D_TAKE });
     negs.push_back({ "K 256, 16 columns", make_input(1, 256, 24, 16), GGML_CL_Q8_2D_TAKE });
     negs.push_back({ "the bundle 6552 x 2304", make_input(2, 2304, 6552, 1024), GGML_CL_Q8_2D_TAKE });
     for (const neg & c : negs) {

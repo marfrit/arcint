@@ -22,6 +22,7 @@
 #include "build_info.h"
 #include "core/stop.h"
 #include "core/admission.h"
+#include "core/neutrino2.h"
 #include "core/reasoning.h"
 #include "core/toolcall.h"
 #include "util/log.h"
@@ -52,9 +53,9 @@ bool prompt_ends_inside_think_block(std::string_view prompt, ChatDialect dialect
 
 bool prompt_ends_after_think_block(std::string_view prompt, ChatDialect dialect) {
     if (dialect.neutral()) return false;   // ids only, and the rendered prompt carries no text tag
-    // Inkling ends every message block, the last user turn included, with the
-    // same closer; a prompt that ends there did not end after a think block.
-    if (dialect.inkling()) return false;
+    // Inkling and Muse Glimmer end every message block with a shared closer;
+    // a prompt that ends there did not end after a think block.
+    if (dialect.inkling() || dialect.muse_glimmer()) return false;
     // The layout after the closer is the template's, not part of the tag.
     while (!prompt.empty() && (prompt.back() == '\n' || prompt.back() == ' ')) prompt.remove_suffix(1);
     for (const auto& [open, close] : think_tag_pairs(dialect)) {
@@ -604,34 +605,45 @@ json props(const Context& ctx) {
         // Null on every other model.
         {"dory", [&]() {
              if (!st.dory_present) return json(nullptr);
-             return json{{"loops", st.dory.loops},
-                         {"loops_source", st.dory.loops_source},
-                         {"recurrent_kv", st.dory.kv_mode},
-                         {"recurrent_kv_source", st.dory.kv_source},
-                         {"physical_layers", st.dory.physical_layers},
-                         {"executed_layers", st.dory.executed_layers},
-                         // the KV cache layers libllama built, counted from its graph at load
-                         {"kv_cache_layers", st.dory.kv_layers},
-                         // --llama-dory-max-loops: the most loops a request may run (0: off, every request
-                         // runs "loops"); with it on, the effort -> loops map ("unset" is a request
-                         // that names no effort: the unit's default effort's count, else "loops").
-                         // "executed_layers" stays what a request at the unit's own count executes.
-                         // /v1/completions has no effort: it runs the unit's count.
-                         {"max_loops", st.dory.max_loops},
-                         {"effort_loops", [&]() {
-                              if (st.dory.max_loops <= 0) return json(nullptr);
-                              json m = json::object();
-                              // "unset": the unit's default effort's count when --chat-template-kwarg
-                              // reasoning_effort=... is set, else --llama-dory-loops
-                              std::string unit_effort;
-                              for (const auto& [k, text] : cfg.chat_template_kwarg_defaults) {
-                                  if (k != "reasoning_effort") continue;
-                                  const json v = json::parse(text, nullptr, /*allow_exceptions=*/false);
-                                  if (v.is_string()) unit_effort = v.get<std::string>();
-                              }
-                              for (const auto& [e, n] : dory_effort_map(st.dory.loops, st.dory.max_loops, unit_effort)) m[e] = n;
-                              return m;
-                          }()}};
+             const bool d2 = st.dory.arch == "dory2";
+             const std::string arch_out = d2 ? "dory2" : (st.arch.empty() ? "dory" : st.arch);
+             json j = json{{"arch", arch_out},
+                           {"loops", st.dory.loops},
+                           {"loops_source", st.dory.loops_source},
+                           {"recurrent_kv", st.dory.kv_mode},
+                           {"recurrent_kv_source", st.dory.kv_source},
+                           {"physical_layers", st.dory.physical_layers},
+                           {"executed_layers", st.dory.executed_layers},
+                           // the KV cache layers libllama built, counted from its graph at load
+                           {"kv_cache_layers", st.dory.kv_layers},
+                           // --llama-dory-max-loops: the most loops a request may run (0: off, every request
+                           // runs "loops"); with it on, the effort -> loops map ("unset" is a request
+                           // that names no effort: the unit's default effort's count, else "loops").
+                           // "executed_layers" stays what a request at the unit's own count executes.
+                           // /v1/completions has no effort: it runs the unit's count.
+                           {"max_loops", st.dory.max_loops},
+                           // dory2 only: GDP recurrent+conv state layers per loop (23/34/45/56).
+                           // null on dory1.
+                           {"gdp_state_layers", d2 ? json(st.dory.gdp_state_layers) : json(nullptr)},
+                           {"loop_draft", st.dory_loop_draft},
+                           {"loop_draft_loops", st.dory_loop_draft > 0 ? json(st.dory_loop_draft_loops) : json(nullptr)},
+                           {"effort_loops", [&]() {
+                                if (st.dory.max_loops <= 0) return json(nullptr);
+                                json m = json::object();
+                                // "unset": the unit's default effort's count when --chat-template-kwarg
+                                // reasoning_effort=... is set, else --llama-dory-loops
+                                std::string unit_effort;
+                                for (const auto& [k, text] : cfg.chat_template_kwarg_defaults) {
+                                    if (k != "reasoning_effort") continue;
+                                    const json v = json::parse(text, nullptr, /*allow_exceptions=*/false);
+                                    if (v.is_string()) unit_effort = v.get<std::string>();
+                                }
+                                const auto& map = d2 ? dory2_effort_map(st.dory.loops, st.dory.max_loops, unit_effort)
+                                                     : dory_effort_map(st.dory.loops, st.dory.max_loops, unit_effort);
+                                for (const auto& [e, n] : map) m[e] = n;
+                                return m;
+                            }()}};
+             return j;
          }()},
         // The looped 27B (arch qwen35_loop, contrib/llama.cpp 0414-0422): the pass count the context
         // runs, what the file allows (loop.max_passes), what its cache rows cover and what it was
@@ -649,6 +661,36 @@ json props(const Context& ctx) {
                          // of memory until LLAMA_QWEN35_LOOP_PASSES says otherwise
                          {"state_rows", st.loop_state_rows},
                          {"switch", cfg.llama_qwen35_loop_passes}};
+         }()},
+        // Nanbeige 4.3 3B (arch 'nanbeige', the pin's looped trunk, contrib/llama.cpp 0618): the
+        // loops the file declares, the physical blocks, the KV layers they imply (block_count *
+        // loops, one slot per execution layer) and the norm flag the graph runs. Null for every
+        // other model.
+        {"nanbeige", [&]() {
+             if (!st.nanbeige_present) return json(nullptr);
+             return json{{"loops", st.nanbeige_loops},
+                         {"physical_blocks", st.nanbeige_block_count},
+                         {"kv_cache_layers", st.nanbeige_kv_layers},
+                         {"skip_loop_final_norm", st.nanbeige_skip_norm}};
+         }()},
+        // Neutrino-2 (arch 'inkling2_loop' with fv51=true, contrib/llama.cpp 0616/0617): the fv51
+        // flag, the loop geometry the file declares, the KV (execution) layers they imply (the
+        // prelude and coda once, the core once per pass - 48 for the bundled file, core/neutrino2.h),
+        // the sliding-window / full-attention split of those layers, the window the SWA layers keep
+        // and the model's default thinking budget (the reference server's effort-scaled table at
+        // medium). Null for every other model.
+        {"neutrino2", [&]() {
+             if (!st.neutrino2_present) return json(nullptr);
+             return json{{"fv51", true},
+                         {"block_count", st.neutrino2_block_count},
+                         {"loop_start", st.neutrino2_loop_start},
+                         {"loop_end", st.neutrino2_loop_end},
+                         {"loop_passes", st.neutrino2_loop_passes},
+                         {"kv_cache_layers", st.neutrino2_kv_layers},
+                         {"swa_layers", st.neutrino2_swa_layers},
+                         {"full_layers", st.neutrino2_full_layers},
+                         {"swa_window", st.neutrino2_swa_window},
+                         {"thinking_budget_default", st.neutrino2_think_budget}};
          }()},
         // The unit's --chat-template-kwarg defaults, next to the sampler's: the
         // typed enable_thinking and every generic key, as the value a request
@@ -904,17 +946,40 @@ std::optional<HttpResult> render_template(const Context& ctx, const ChatRequest&
     return std::nullopt;
 }
 
+// The effort a Neutrino-2 request renders at, as the thinking-budget map's
+// input (core/neutrino2.h): the effective level's text, or a numeric effort's
+// value as text - effective_reasoning_effort keeps no value for a non-string
+// kwarg, and the template takes 0.0-0.99 as a number (chat.cpp stores it in
+// chat_template_kwargs). Empty when no effort is stated.
+std::string neutrino2_effort_text(const ChatRequest& req) {
+    const EffectiveEffort eff = effective_reasoning_effort(req);
+    if (!eff.present) return {};
+    if (eff.is_string) return eff.level;
+    if (req.chat_template_kwargs.is_object()) {
+        const auto it = req.chat_template_kwargs.find("reasoning_effort");
+        if (it != req.chat_template_kwargs.end() && it->is_number()) return std::to_string(it->get<double>());
+    }
+    return {};
+}
+
 std::optional<HttpResult> finish_prepare(const Context& ctx, int lane, const std::string& prompt,
                                          const SamplerOverrides& overrides,
                                          GenerationInput& input, int& prompt_tokens,
                                          bool nothink = false,
                                          const std::vector<int>& prompt_ids = {},
                                          int known_prompt_tokens = -1,
-                                         const std::vector<int>& prompt_ids_text = {}) {
+                                         const std::vector<int>& prompt_ids_text = {},
+                                         int model_think_budget = 0) {
     // The row first: a request that resolves to thinking off starts from the
     // operator's non-thinking row when one is configured. The request's own
     // fields apply after this and still win.
     SamplerParams sampler = sampler_from_defaults(ctx.backend->status().sampler_defaults, nothink);
+    // Neutrino-2's model default (TQ #460), the lowest precedence of the three:
+    // the unit's --think-budget already sits in the defaults above, the request's
+    // own think_budget lands through the overrides below. The caller derives it
+    // from the request's effort (core/neutrino2.h); 0 - effort none, or nothing
+    // derived - leaves the switch as the defaults left it.
+    if (model_think_budget > 0 && sampler.think_budget <= 0) sampler.think_budget = model_think_budget;
     if (auto err = sampler_apply(sampler, overrides)) {
         return HttpResult{400, invalid_request(*err)};
     }
@@ -1079,12 +1144,32 @@ std::optional<HttpResult> prepare_from_chat(const Context& ctx, ChatRequest req,
     if (const ModelStatus& dst = ctx.backend->status(); dst.dory_present && dst.dory.max_loops > 0) {
         const EffectiveEffort eff = effective_reasoning_effort(prep.req);
         int                   loops = 0;
-        if (const std::string no = dory_request_loops(eff.present, eff.is_string, eff.level, dst.dory.loops,
-                                                      dst.dory.max_loops, loops);
-            !no.empty())
-            return HttpResult{400, invalid_request(no, eff.present && prep.req.chat_template_kwargs.contains("reasoning_effort")
-                                                           ? "chat_template_kwargs.reasoning_effort"
-                                                           : "reasoning_effort")};
+        if (dst.dory.arch == "dory2") {
+            // dory2: explicit num_loops override wins over the effort map; both validated here.
+            DoryLoopOverride ov;
+            ov.present = prep.req.has_num_loops;
+            ov.is_int  = prep.req.num_loops_is_int;
+            ov.value   = prep.req.num_loops_value;
+            if (const std::string no = dory2_request_loops(ov, eff.present, eff.is_string, eff.level, dst.dory.loops,
+                                                           dst.dory.max_loops, loops);
+                !no.empty()) {
+                const char* param = ov.present
+                                        ? (prep.req.chat_template_kwargs.is_object() && prep.req.chat_template_kwargs.contains("num_loops")
+                                               ? "chat_template_kwargs.num_loops"
+                                               : "vllm_xargs.num_loops")
+                                        : (eff.present && prep.req.chat_template_kwargs.contains("reasoning_effort")
+                                               ? "chat_template_kwargs.reasoning_effort"
+                                               : "reasoning_effort");
+                return HttpResult{400, invalid_request(no, param)};
+            }
+        } else {
+            if (const std::string no = dory_request_loops(eff.present, eff.is_string, eff.level, dst.dory.loops,
+                                                          dst.dory.max_loops, loops);
+                !no.empty())
+                return HttpResult{400, invalid_request(no, eff.present && prep.req.chat_template_kwargs.contains("reasoning_effort")
+                                                               ? "chat_template_kwargs.reasoning_effort"
+                                                               : "reasoning_effort")};
+        }
         prep.input.dory_loops = loops;
     }
     // A template that guards reasoning_effort with a closed set (Qwen4's: xhigh, high, low, off)
@@ -1256,8 +1341,26 @@ std::optional<HttpResult> prepare_from_chat(const Context& ctx, ChatRequest req,
     // Resolved after the operator's template default above: only a request
     // that ends up with thinking off gets the non-thinking row.
     const bool nothink = prep.req.has_enable_thinking && !prep.req.enable_thinking;
+    // Neutrino-2 (TQ #460): the thinking budget the reference server scales by
+    // effort (model card: 0 at none, 2048 at low, 4096 at medium, 12288 at
+    // high), derived for this model when neither the request's own think_budget
+    // nor the unit's --think-budget named one; an explicit budget, 0 included,
+    // is the client's or the operator's and is never remapped. Other models
+    // derive nothing: their budget is the operator's flag or off.
+    int model_think_budget = 0;
+    {
+        const ModelStatus& n2st = ctx.backend->status();
+        // A thinking-off turn opens no block to bound: the derivation stands down and the
+        // defaults (or the request's own budget) answer as they did before this existed.
+        if (n2st.neutrino2_present && !nothink) {
+            const EffectiveEffort eff = effective_reasoning_effort(prep.req);
+            model_think_budget = neutrino2_request_thinking_budget(
+                static_cast<bool>(prep.req.sampler.think_budget), prep.req.sampler.think_budget.value_or(0),
+                n2st.sampler_defaults.think_budget, eff.present, neutrino2_effort_text(prep.req));
+        }
+    }
     if (auto err = finish_prepare(ctx, lane, prompt, prep.req.sampler, prep.input, prep.prompt_tokens,
-                                  nothink, {}, fit_tokens, fit_ids)) {
+                                  nothink, {}, fit_tokens, fit_ids, model_think_budget)) {
         return err;
     }
     // llava: the answer row switches only in a turn the request declared as
@@ -2086,8 +2189,8 @@ void stream_chat(const Context& ctx, const PreparedChat& prep, int slot,
             // Scan only the unexamined tail plus enough overlap for a marker
             // that straddles the boundary. Rescanning from zero on every token
             // is quadratic, and this path runs at 262k context.
-            const size_t scan_from =
-                streamed >= kToolOpen.size() ? streamed - kToolOpen.size() + 1 : 0;
+            const size_t overlap  = tool_call_scan_overlap(prep.dialect, kToolOpen);
+            const size_t scan_from = streamed >= overlap + 1 ? streamed - overlap : 0;
             const size_t marker   = tool_call_hold_point(accumulated, scan_from, prep.dialect,
                                                          kToolOpen);
             const size_t hold     = tool_call_partial_hold(accumulated, prep.dialect, kToolOpen);

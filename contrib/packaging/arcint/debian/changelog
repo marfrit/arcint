@@ -1,3 +1,24 @@
+arcint (2.0.0-1) trixie; urgency=medium
+
+  * NEW (architectures): Dory 2.0 4B (`dory2`, rectangular GDN S_K=64/S_V=32,
+    OpenCL Xe2 kernels & sin/cos unary 0614/0615/0619, ChatML/<think>/Qwen3-Coder
+    XML + `[TOOL_CALLS]` dialect, opt-in self-speculative loop decoding
+    `--llama-dory-loop-draft` with GDP rollback 0622); Neutrino-2 FV51 trellis +
+    NF3/NF4/NF5 quantization (`inkling2_loop` + `fv51`, 0616/0617/0620, lossless
+    converters & docs/neutrino2-howto.md) + EAGLE-3 v2 NF4 draft head (0621);
+    Nanbeige 4.3 3B looped transformer (0618) + minja postfix call-chaining fix.
+  * NEW (speculation & OpenCL): fused 16-lane DFlash2 grouped causal conv
+    (0613, `GGML_OPENCL_DFLASH2_CONV=1`, 8/8 bit-exact on B60), lossless CPU
+    4-gram `--llama-copy-lookup` overlay (+14.2% copy / +5.0% non-copy on
+    Inkling-2-Mini + DSpark B60, exact greedy parity), Q8_0 2D GEMM 32,768-row
+    cap (0220/0570), arcwell NVMe->VRAM P2P expert fill (0605), on-device greedy
+    verify walk (0606), masked argmax fold (0612), `--check-levers` read-only
+    audit mode.
+  * CHORE (branch model): retired `qfndev` into annotated tag `qfndev-history`
+    (d71c7ba1); two-branch model is `main` + `development`.
+
+ -- Markus Fritsche <mfritsche@reauktion.de>  Sat, 26 Dec 2026 21:25:00 +0100
+
 arcint (1.9.7-1) trixie; urgency=medium
 
   * FIX (llama): paged FLASH_ATTN_EXT predicate (0587): an op is paged when

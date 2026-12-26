@@ -356,6 +356,61 @@ std::string generate_tool_grammar(const std::vector<ToolSpec>& tools, bool paral
 
 std::string tool_grammar_trigger() { return tag_text(tool_call_tags().open); }
 
+std::vector<std::string> dory2_tool_grammar_triggers() {
+    return { tag_text(tool_call_tags().open), std::string(markers::kDory2ToolCalls) };
+}
+
+std::string generate_dory2_tool_grammar(const std::vector<ToolSpec>& tools, bool parallel) {
+    if (tools.empty()) return {};
+
+    const ToolCallTags& t      = tool_call_tags();
+    const std::string   kOpen  = tag_text(t.open);
+    const std::string   kClose = tag_text(t.close);
+    const std::string   kD2Open = std::string(markers::kDory2ToolCalls);
+    const std::string   kD2Args = std::string(markers::kDory2Args);
+
+    toolcall_peg_builder p;
+    auto xml_choice = p.choice();
+    auto d2_choice  = p.choice();
+    for (size_t i = 0; i < tools.size(); i++) {
+        const std::string& name = tools[i].name;
+        if (name.empty()) throw std::invalid_argument("a tool without a name");
+        if (name.find('\0') != std::string::npos) throw std::invalid_argument("a tool name holds a NUL");
+        const nlohmann::json& decl = tools[i].parameters;
+        auto params = common_json::parse(decl.is_object() && !decl.empty() ? decl.dump()
+                                                                          : std::string("{\"type\":\"object\"}"));
+        // the schema root must be an object: the bracket form's arguments are one
+        // JSON object (as in generate_tool_grammar's check of the XML form)
+        std::shared_ptr<const common_chat_schema_document> doc;
+        try {
+            doc = std::make_shared<const common_chat_schema_document>(common_chat_schema_from_json(params));
+        } catch (const std::exception& e) {
+            throw std::invalid_argument("tool '" + name + "': its parameters schema cannot be constrained: " + e.what());
+        }
+        if (!doc->root || doc->root->kind() != common_chat_schema::KIND_OBJECT)
+            throw std::invalid_argument("tool '" + name + "': its parameters schema must be an object");
+
+        // the template's Qwen3-Coder XML block, the same per-function builder
+        xml_choice |= build_function(p, i, name, params);
+        // the bracketed form: kDory2ToolCalls/kDory2Args{schema object}
+        auto bracket_fn = p.tool(p.tool_open(p.tool_name(p.literal(name)) + kD2Args) +
+                                 p.tool_args(p.schema(p.json(), "dory2-tool-" + std::to_string(i) + "-schema",
+                                                      doc, *doc->root)));
+        d2_choice |= p.rule("dory2-tool-" + std::to_string(i), bracket_fn);
+    }
+
+    auto xml_call   = p.rule("dory2-xml-call", kOpen + "\n" + xml_choice + kClose + p.space());
+    auto d2_call    = p.rule("dory2-args-call", kD2Open + d2_choice + p.space());
+    auto call       = p.rule("dory2-call", xml_call | d2_call);
+    auto calls      = parallel ? call + p.zero_or_more(call) : call;
+    p.trigger_rule("dory2-root", p.repeat(calls, 0, 1));
+
+    auto arena = p.build();
+    return build_grammar([&](const common_grammar_builder& builder) {
+        arena.build_grammar(builder, /*lazy=*/true);
+    });
+}
+
 namespace {
 
 // A GBNF string literal: the grammar parser's escapes for the quote, the

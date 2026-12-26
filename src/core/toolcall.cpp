@@ -1253,6 +1253,281 @@ ToolCallParse parse_harmony_tool_calls(std::string_view text, const ToolSchemas*
     return result;
 }
 
+// --- MUSE GLIMMER ATEM XML TOOL CALLS ---------------------------------------
+//
+// Muse Glimmer emits one tool call per message block (and parallel calls across
+// consecutive messages), wrapped in ATEM tags:
+//   <atem:function_calls>
+//   <atem:invoke name="fn">
+//   <atem:parameter name="k">value</atem:parameter>
+//   </atem:invoke>
+//   </atem:function_calls>
+// Per the model's template contract, string parameter values are NOT stripped
+// of leading/trailing spaces or newlines, while lists/objects use JSON format
+// and attribute values may carry standard XML entities.
+
+std::string unescape_xml_attr(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '&') {
+            if (s.compare(i, 5, "&amp;") == 0) { out += '&'; i += 4; continue; }
+            if (s.compare(i, 6, "&quot;") == 0) { out += '"'; i += 5; continue; }
+            if (s.compare(i, 5, "&#39;") == 0) { out += '\''; i += 4; continue; }
+            if (s.compare(i, 6, "&apos;") == 0) { out += '\''; i += 5; continue; }
+            if (s.compare(i, 4, "&lt;") == 0) { out += '<'; i += 3; continue; }
+            if (s.compare(i, 4, "&gt;") == 0) { out += '>'; i += 3; continue; }
+        }
+        out += s[i];
+    }
+    return out;
+}
+
+// Parse `name="..."` or `name='...'` inside the attribute section of an ATEM tag.
+bool read_atem_name_attr(std::string_view attrs, std::string& name) {
+    size_t i = 0;
+    while (i < attrs.size()) {
+        while (i < attrs.size() && hm_space(attrs[i])) ++i;
+        const size_t ks = i;
+        while (i < attrs.size() && !hm_space(attrs[i]) && attrs[i] != '=') ++i;
+        const std::string_view key = attrs.substr(ks, i - ks);
+        while (i < attrs.size() && hm_space(attrs[i])) ++i;
+        if (i >= attrs.size() || attrs[i] != '=') return false;
+        ++i;
+        while (i < attrs.size() && hm_space(attrs[i])) ++i;
+        if (i >= attrs.size() || (attrs[i] != '"' && attrs[i] != '\'')) return false;
+        const char   quote = attrs[i++];
+        const size_t vs    = i;
+        const size_t ve    = attrs.find(quote, vs);
+        if (ve == std::string_view::npos) return false;
+        if (key == "name") {
+            name = unescape_xml_attr(attrs.substr(vs, ve - vs));
+            return !name.empty();
+        }
+        i = ve + 1;
+    }
+    return false;
+}
+
+// Find the closing `>` of an ATEM opening tag, skipping over quoted attribute values.
+size_t find_atem_tag_end(std::string_view s, size_t from) {
+    char in_quote = 0;
+    for (size_t i = from; i < s.size(); ++i) {
+        const char c = s[i];
+        if (in_quote) {
+            if (c == in_quote) in_quote = 0;
+        } else if (c == '"' || c == '\'') {
+            in_quote = c;
+        } else if (c == '>') {
+            return i;
+        }
+    }
+    return std::string_view::npos;
+}
+
+json coerce_atem(std::string_view raw, const std::string& type) {
+    if (!type.empty() && type != "string" && text::trim(raw) == "null") return nullptr;
+    return coerce(raw, type);
+}
+
+bool parse_atem_invoke_body(std::string_view name, std::string_view body, const ToolSchemas* schemas,
+                            ToolCall& out) {
+    out.name = std::string(name);
+    const ParamTypes* types = nullptr;
+    if (schemas != nullptr) {
+        auto it = schemas->find(out.name);
+        if (it != schemas->end()) types = &it->second;
+    }
+    json   args   = json::object();
+    size_t cursor = 0;
+    while (cursor < body.size()) {
+        const size_t p = body.find(markers::kAtemParamOpen, cursor);
+        if (p == std::string_view::npos) break;
+        const size_t after_tag = p + markers::kAtemParamOpen.size();
+        if (after_tag < body.size() && !hm_space(body[after_tag]) && body[after_tag] != '>') {
+            cursor = after_tag;
+            continue;
+        }
+        const size_t tag_end = find_atem_tag_end(body, after_tag);
+        if (tag_end == std::string_view::npos) break;
+        std::string key;
+        if (!read_atem_name_attr(body.substr(after_tag, tag_end - after_tag), key)) {
+            cursor = tag_end + 1;
+            continue;
+        }
+        const size_t val_start = tag_end + 1;
+        size_t       val_end   = body.find(markers::kAtemParamClose, val_start);
+        const bool   closed    = val_end != std::string_view::npos;
+        if (!closed) val_end = body.size();
+        // Spaces and newlines are NOT stripped from ATEM string values.
+        const std::string_view raw = body.substr(val_start, val_end - val_start);
+        std::string type;
+        if (types != nullptr) {
+            auto it = types->find(key);
+            if (it != types->end()) type = it->second;
+        }
+        args[key] = coerce_atem(raw, type);
+        cursor    = closed ? val_end + markers::kAtemParamClose.size() : body.size();
+    }
+    out.arguments = args.dump();
+    return true;
+}
+
+bool cut_atem_invoke_body(std::string_view name, std::string_view body, const ToolSchemas* schemas,
+                          ToolCall& out) {
+    out.name = std::string(name);
+    const ParamTypes* types = nullptr;
+    if (schemas != nullptr) {
+        auto it = schemas->find(out.name);
+        if (it != schemas->end()) types = &it->second;
+    }
+    std::string a     = "{";
+    bool        first = true;
+    size_t      cur   = 0;
+    while (cur < body.size()) {
+        const size_t p = body.find(markers::kAtemParamOpen, cur);
+        if (p == std::string_view::npos) break;
+        const size_t after_tag = p + markers::kAtemParamOpen.size();
+        if (after_tag < body.size() && !hm_space(body[after_tag]) && body[after_tag] != '>') {
+            cur = after_tag;
+            continue;
+        }
+        const size_t tag_end = find_atem_tag_end(body, after_tag);
+        if (tag_end == std::string_view::npos) break;
+        std::string key;
+        if (!read_atem_name_attr(body.substr(after_tag, tag_end - after_tag), key)) break;
+        const size_t v    = tag_end + 1;
+        const size_t vend = body.find(markers::kAtemParamClose, v);
+        std::string  type;
+        if (types != nullptr) {
+            auto it = types->find(key);
+            if (it != types->end()) type = it->second;
+        }
+        if (vend == std::string_view::npos) {
+            if (!type.empty() && type != "string") break;
+            std::string_view raw = body.substr(v);
+            raw = raw.substr(0, raw.size() - partial_marker_len(raw, markers::kAtemParamClose));
+            if (!first) a += ",";
+            a += json(key).dump() + ":";
+            append_partial_json_string(a, rtrim_partial_codepoint(raw));
+            out.arguments = std::move(a);
+            return true;
+        }
+        json value = coerce_atem(body.substr(v, vend - v), type);
+        if (value.is_discarded()) break;
+        if (!first) a += ",";
+        a += json(key).dump() + ":" + value.dump();
+        first = false;
+        cur   = vend + markers::kAtemParamClose.size();
+    }
+    out.arguments = std::move(a);
+    return true;
+}
+
+ToolCallParse parse_muse_glimmer_tool_calls(std::string_view text, const ToolSchemas* schemas,
+                                            ParseEnd end) {
+    ToolCallParse result;
+    const std::string_view open_m  = markers::kAtemCallsOpen;
+    const std::string_view close_m = markers::kAtemCallsClose;
+    size_t cursor = 0;
+    while (cursor <= text.size()) {
+        const size_t open = text.find(open_m, cursor);
+        if (open == std::string_view::npos) {
+            result.content.append(text.substr(cursor));
+            break;
+        }
+        result.content.append(text.substr(cursor, open - cursor));
+        const size_t body_start = open + open_m.size();
+        const size_t close      = text.find(close_m, body_start);
+        if (close == std::string_view::npos) {
+            result.truncated = true;
+            if (end != ParseEnd::text) {
+                const std::string_view tail = text.substr(body_start);
+                const std::string_view body =
+                    tail.substr(0, tail.size() - partial_marker_len(tail, close_m));
+                size_t pos        = 0;
+                size_t emitted    = 0;
+                bool   had_cut    = false;
+                while (pos < body.size()) {
+                    const size_t inv = body.find(markers::kAtemInvokeOpen, pos);
+                    if (inv == std::string_view::npos) break;
+                    const size_t after = inv + markers::kAtemInvokeOpen.size();
+                    if (after < body.size() && !hm_space(body[after]) && body[after] != '>') {
+                        pos = after;
+                        continue;
+                    }
+                    const size_t tag_end = find_atem_tag_end(body, after);
+                    if (tag_end == std::string_view::npos) break;
+                    std::string name;
+                    if (!read_atem_name_attr(body.substr(after, tag_end - after), name)) break;
+                    const size_t inv_body  = tag_end + 1;
+                    const size_t inv_close = body.find(markers::kAtemInvokeClose, inv_body);
+                    ToolCall call;
+                    call.id = log::format("call_%zu", result.calls.size());
+                    if (inv_close != std::string_view::npos) {
+                        parse_atem_invoke_body(name, body.substr(inv_body, inv_close - inv_body), schemas, call);
+                        result.calls.push_back(std::move(call));
+                        ++emitted;
+                        pos = inv_close + markers::kAtemInvokeClose.size();
+                    } else {
+                        cut_atem_invoke_body(name, body.substr(inv_body), schemas, call);
+                        call.incomplete = true;
+                        result.calls.push_back(std::move(call));
+                        ++emitted;
+                        had_cut = true;
+                        break;
+                    }
+                }
+                if (emitted > 0) {
+                    if (!had_cut && end == ParseEnd::cut_call_stop) {
+                        result.truncated = false;
+                    } else if (!had_cut) {
+                        result.calls.back().incomplete = true;
+                    }
+                    break;
+                }
+            }
+            result.content.append(text.substr(open));
+            break;
+        }
+        const std::string_view body = text.substr(body_start, close - body_start);
+        size_t pos     = 0;
+        size_t emitted = 0;
+        while (pos < body.size()) {
+            const size_t inv = body.find(markers::kAtemInvokeOpen, pos);
+            if (inv == std::string_view::npos) break;
+            const size_t after = inv + markers::kAtemInvokeOpen.size();
+            if (after < body.size() && !hm_space(body[after]) && body[after] != '>') {
+                pos = after;
+                continue;
+            }
+            const size_t tag_end = find_atem_tag_end(body, after);
+            if (tag_end == std::string_view::npos) break;
+            std::string name;
+            if (!read_atem_name_attr(body.substr(after, tag_end - after), name)) {
+                pos = tag_end + 1;
+                continue;
+            }
+            const size_t inv_body  = tag_end + 1;
+            const size_t inv_close = body.find(markers::kAtemInvokeClose, inv_body);
+            const size_t inv_end   = inv_close != std::string_view::npos ? inv_close : body.size();
+            ToolCall call;
+            call.id = log::format("call_%zu", result.calls.size());
+            if (parse_atem_invoke_body(name, body.substr(inv_body, inv_end - inv_body), schemas, call)) {
+                result.calls.push_back(std::move(call));
+                ++emitted;
+            }
+            pos = inv_close != std::string_view::npos ? inv_close + markers::kAtemInvokeClose.size()
+                                                      : body.size();
+        }
+        if (emitted == 0) {
+            result.content.append(text.substr(open, close + close_m.size() - open));
+        }
+        cursor = close + close_m.size();
+    }
+    return result;
+}
+
 }  // namespace
 
 std::string_view tool_call_open(ChatDialect dialect) {
@@ -1265,6 +1540,11 @@ std::string_view tool_call_open(ChatDialect dialect) {
     // that says "this is a call" is the recipient prefix, and the hold-back
     // never lets it or a part of it reach a client.
     if (dialect.harmony()) return markers::kHarmonyFunctions;
+    if (dialect.muse_glimmer()) return markers::kAtemCallsOpen;
+    // Dory 2.0: the template teaches the Qwen3-Coder XML form (`<tool_call>`);
+    // the bracket form is recognized in `tool_call_hold_point` as its second
+    // marker, so an opener is the template's form here.
+    if (dialect.dory2()) return kOpen;
     return dialect.gemma4() ? markers::kGemmaToolOpen : kOpen;
 }
 // The byte a streamed hold-back stops at, or npos when the text holds no call
@@ -1276,6 +1556,13 @@ std::string_view tool_call_open(ChatDialect dialect) {
 std::size_t tool_call_hold_point(std::string_view text, std::size_t scan_from, ChatDialect dialect,
                                  std::string_view opener) {
     const std::size_t at = text.find(opener, scan_from);
+    if (dialect.dory2()) {
+        // Dory 2.0 carries two call openers: the template's `<tool_call>` and the
+        // vocabulary's `kDory2ToolCalls` (the bracketed form). The hold stops at
+        // whichever opens first.
+        const std::size_t b = text.find(markers::kDory2ToolCalls, scan_from);
+        return b != std::string_view::npos && (at == std::string_view::npos || b < at) ? b : at;
+    }
     if (!dialect.harmony()) return at;
     // GPT-OSS writes the recipient in either order, and the channel-first one is
     // the form `<|channel|>commentary to=functions.f`: the channel marker begins
@@ -1312,6 +1599,11 @@ std::size_t tool_call_hold_point(std::string_view text, std::size_t scan_from, C
 std::size_t tool_call_partial_hold(std::string_view text, ChatDialect dialect,
                                    std::string_view opener) {
     std::size_t hold = text::partial_stop_suffix(text, opener);
+    if (dialect.dory2()) {
+        // both of Dory 2.0's call openers: a split `<tool_call>` or `kDory2ToolCalls`
+        // tail is held, not sent as answer text
+        return std::max(hold, text::partial_stop_suffix(text, markers::kDory2ToolCalls));
+    }
     if (!dialect.harmony()) {
         // A stream that is not Harmony's holds back its opener's tail and
         // nothing else: the caller's rule, unchanged.
@@ -1351,10 +1643,18 @@ std::size_t tool_call_partial_hold(std::string_view text, ChatDialect dialect,
     return hold;
 }
 
+std::size_t tool_call_scan_overlap(ChatDialect dialect, std::string_view opener) {
+    std::size_t longest = opener.size();
+    if (dialect.dory2()) longest = std::max(longest, markers::kDory2ToolCalls.size());
+    return longest > 0 ? longest - 1 : 0;
+}
+
 std::string_view tool_call_close(ChatDialect dialect) {
     if (dialect.neutral()) return {};
     if (dialect.inkling()) return markers::kInkEndMessage;
     if (dialect.harmony()) return markers::kHarmonyEnd;   // every block, call or not
+    if (dialect.muse_glimmer()) return markers::kAtemCallsClose;
+    if (dialect.dory2()) return kClose;
     return dialect.gemma4() ? markers::kGemmaToolClose : kClose;
 }
 
@@ -1372,6 +1672,79 @@ const ToolCallTags& tool_call_tags() {
 }
 
 
+namespace {
+
+// Parses the `<tool_call>` block whose opener opens at `open` in `text`; the gap
+// since the caller's cursor is already appended. Returns the byte after a
+// closed block (or the cut block in item mode), or npos when the scan stops
+// with the block returned as raw content. Shared by parse_qwen_tool_calls and
+// parse_dory2_tool_calls (the template teaches the same XML/JSON form).
+std::size_t qwen_block_into(std::string_view text, std::size_t open, const ToolSchemas* schemas, ParseEnd end,
+                            ToolCallParse& result) {
+    const size_t body_start = open + kOpen.size();
+    const size_t close      = text.find(kClose, body_start);
+    if (close == std::string_view::npos) {
+        // Unterminated block: hand the raw remainder back rather than
+        // swallowing what the model produced. In item mode the cut block
+        // is the model's work: the name plus the arguments generated up
+        // to the cut, and the block's markup is consumed.
+        result.truncated = true;
+        if (end != ParseEnd::text) {
+            ToolCall call;
+            call.id = log::format("call_%zu", result.calls.size());
+            // the exact closer bounds a closed block; here any prefix of it
+            // at the end of the turn is the block's own cut markup, so the
+            // generated work ends before it
+            const std::string_view tail = text.substr(body_start);
+            std::string_view body = tail.substr(0, tail.size() - partial_marker_len(tail, kClose));
+            while (!body.empty() && (body.front() == ' ' || body.front() == '\t' ||
+                                     body.front() == '\r' || body.front() == '\n'))
+                body.remove_prefix(1);   // the tail's own bytes, spaces included, are the model's
+            bool minted = false, whole_call = false;
+            if (!body.empty() && body.front() == '{') {
+                minted      = cut_qwen_json(body, call);
+                call.incomplete = true;
+            } else {
+                std::string prose;   // the body's markup-free runs: the turn's text
+                const int rc = cut_qwen_xml(body, schemas, end, call, prose);
+                minted        = rc != kNoCall && !call.name.empty();
+                whole_call    = rc == kWholeCall;
+                call.incomplete = !whole_call;
+                if (minted) result.content.append(prose);
+            }
+            if (minted) {
+                // a whole call at a natural stop: no block is left open
+                if (whole_call) result.truncated = false;
+                result.calls.push_back(std::move(call));
+                return std::string_view::npos;
+            }
+        }
+        result.content.append(text.substr(open));
+        return std::string_view::npos;
+    }
+
+    const std::string_view body =
+        text::trim(text.substr(body_start, close - body_start));
+
+    ToolCall call;
+    call.id = log::format("call_%zu", result.calls.size());
+
+    const bool parsed = !body.empty() && body.front() == '{'
+                            ? parse_json_body(body, call)
+                            : parse_xml_body(body, schemas, call);
+
+    if (parsed) {
+        result.calls.push_back(std::move(call));
+    } else {
+        // Unrecognised body. Keeping the block verbatim in the content is
+        // the lesser evil: the caller can see what arrived.
+        result.content.append(text.substr(open, close + kClose.size() - open));
+    }
+    return close + kClose.size();
+}
+
+}  // namespace
+
 ToolCallParse parse_qwen_tool_calls(std::string_view text, const ToolSchemas* schemas, ParseEnd end) {
     ToolCallParse result;
 
@@ -1382,72 +1755,158 @@ ToolCallParse parse_qwen_tool_calls(std::string_view text, const ToolSchemas* sc
             result.content.append(text.substr(cursor));
             break;
         }
-
         result.content.append(text.substr(cursor, open - cursor));
+        const size_t next = qwen_block_into(text, open, schemas, end, result);
+        if (next == std::string_view::npos) break;
+        cursor = next;
+    }
 
-        const size_t body_start = open + kOpen.size();
-        const size_t close      = text.find(kClose, body_start);
-        if (close == std::string_view::npos) {
-            // Unterminated block: hand the raw remainder back rather than
-            // swallowing what the model produced. In item mode the cut block
-            // is the model's work: the name plus the arguments generated up
-            // to the cut, and the block's markup is consumed.
+    return result;
+}
+
+// Dory 2.0's bracketed call form: kDory2ToolCalls/kDory2Args{...} (the template
+// teaches the Qwen3-Coder XML form above; its vocabulary also carries
+// kDory2ToolCalls as one special token). The name runs from the opener to kDory2Args,
+// trimmed; the arguments are one JSON object (the OpenAI contract). The object's
+// closing brace ends the block: there is no wrapper closer.
+ToolCallParse parse_dory2_tool_calls(std::string_view text, const ToolSchemas* schemas, ParseEnd end) {
+    ToolCallParse result;
+    const std::string_view d2_open = markers::kDory2ToolCalls;
+    const std::string_view d2_args = markers::kDory2Args;
+    size_t cursor = 0;
+    while (cursor <= text.size()) {
+        const size_t q = text.find(kOpen, cursor);
+        const size_t b = text.find(d2_open, cursor);
+        if (q == std::string_view::npos && b == std::string_view::npos) {
+            result.content.append(text.substr(cursor));
+            break;
+        }
+        const bool bracket = (q == std::string_view::npos) || (b != std::string_view::npos && b < q);
+        const size_t open  = bracket ? b : q;
+        result.content.append(text.substr(cursor, open - cursor));
+        if (!bracket) {
+            const size_t next = qwen_block_into(text, open, schemas, end, result);
+            if (next == std::string_view::npos) break;
+            cursor = next;
+            continue;
+        }
+
+        // kDory2ToolCalls/kDory2Args{json}
+        const size_t body_start = open + d2_open.size();
+        const size_t next_open  = text.find(d2_open, body_start);
+        const size_t args_at    = text.find(d2_args, body_start);
+        if (args_at == std::string_view::npos ||
+            (next_open != std::string_view::npos && next_open < args_at)) {
+            // no args marker for this opener before the text ends or another opener
+            // begins: a malformed prefix, not the next call's arguments
             result.truncated = true;
             if (end != ParseEnd::text) {
-                ToolCall call;
-                call.id = log::format("call_%zu", result.calls.size());
-                // the exact closer bounds a closed block; here any prefix of it
-                // at the end of the turn is the block's own cut markup, so the
-                // generated work ends before it
-                const std::string_view tail = text.substr(body_start);
-                std::string_view body = tail.substr(0, tail.size() - partial_marker_len(tail, kClose));
-                while (!body.empty() && (body.front() == ' ' || body.front() == '\t' ||
-                                         body.front() == '\r' || body.front() == '\n'))
-                    body.remove_prefix(1);   // the tail's own bytes, spaces included, are the model's
-                bool minted = false, whole_call = false;
-                if (!body.empty() && body.front() == '{') {
-                    minted      = cut_qwen_json(body, call);
+                // the turn ended before kDory2Args: any partial kDory2Args prefix at the
+                // end is the marker being generated, not the name; a later opener bounds
+                // the name too
+                const size_t bound = next_open != std::string_view::npos ? next_open : text.size();
+                std::string_view tail = text.substr(body_start, bound - body_start);
+                const size_t p = partial_marker_len(tail, d2_args);
+                tail             = tail.substr(0, tail.size() - p);
+                const std::string name(text::trim(tail));
+                if (!name.empty()) {
+                    ToolCall call;
+                    call.id         = log::format("call_%zu", result.calls.size());
+                    call.name       = name;
                     call.incomplete = true;
-                } else {
-                    std::string prose;   // the body's markup-free runs: the turn's text
-                    const int rc = cut_qwen_xml(body, schemas, end, call, prose);
-                    minted        = rc != kNoCall && !call.name.empty();
-                    whole_call    = rc == kWholeCall;
-                    call.incomplete = !whole_call;
-                    if (minted) result.content.append(prose);
-                }
-                if (minted) {
-                    // a whole call at a natural stop: no block is left open
-                    if (whole_call) result.truncated = false;
                     result.calls.push_back(std::move(call));
                     break;
                 }
             }
+            result.reject_reason = result.reject_reason.empty() ? "no " + std::string(d2_args) + " after the call opener"
+                                                               : result.reject_reason;
+            result.reject_offset = open;
             result.content.append(text.substr(open));
             break;
         }
-
-        const std::string_view body =
-            text::trim(text.substr(body_start, close - body_start));
-
-        ToolCall call;
-        call.id = log::format("call_%zu", result.calls.size());
-
-        const bool parsed = !body.empty() && body.front() == '{'
-                                ? parse_json_body(body, call)
-                                : parse_xml_body(body, schemas, call);
-
-        if (parsed) {
-            result.calls.push_back(std::move(call));
-        } else {
-            // Unrecognised body. Keeping the block verbatim in the content is
-            // the lesser evil: the caller can see what arrived.
-            result.content.append(text.substr(open, close + kClose.size() - open));
+        const std::string name(text::trim(text.substr(body_start, args_at - body_start)));
+        if (name.empty()) {
+            result.truncated     = true;
+            result.reject_reason = "the call names no function";
+            result.reject_offset = args_at - open;
+            result.content.append(text.substr(open));
+            break;
         }
-
-        cursor = close + kClose.size();
+        size_t p = args_at + d2_args.size();
+        while (p < text.size() && (text[p] == ' ' || text[p] == '\t' || text[p] == '\r' || text[p] == '\n')) ++p;
+        if (p >= text.size()) {
+            result.truncated = true;
+            if (end != ParseEnd::text) {
+                ToolCall call;
+                call.id         = log::format("call_%zu", result.calls.size());
+                call.name       = name;
+                call.incomplete = true;
+                result.calls.push_back(std::move(call));
+                break;
+            }
+            result.reject_reason = "no '{' after the call's argument marker";
+            result.reject_offset = p - open;
+            result.content.append(text.substr(open));
+            break;
+        }
+        if (text[p] != '{') {
+            result.truncated     = true;
+            result.reject_reason = "the arguments open with no '{'";
+            result.reject_offset = p - open;
+            result.content.append(text.substr(open));
+            break;
+        }
+        const ObjectWalk walk = walk_json_object(text, p);
+        if (!walk.closed) {
+            result.truncated = true;
+            if (end != ParseEnd::text) {
+                // the turn ended inside the arguments object: the call is minted
+                // incomplete, its arguments the generated prefix as it stands
+                ToolCall call;
+                call.id         = log::format("call_%zu", result.calls.size());
+                call.name       = name;
+                call.arguments  = std::string(rtrim_partial_codepoint(rtrim_ws(text.substr(p, walk.end - p))));
+                call.incomplete = true;
+                result.calls.push_back(std::move(call));
+                break;
+            }
+            result.reject_reason = walk.open_string
+                                       ? "the arguments object never closes: a string is still open at the end of the text"
+                                       : "the arguments object never closes: unbalanced braces";
+            result.reject_offset = walk.end - open;
+            result.content.append(text.substr(open));
+            break;
+        }
+        json parsed;
+        try {
+            parsed = json::parse(text.substr(p, walk.end - p));
+        } catch (const json::parse_error& e) {
+            result.truncated     = true;
+            result.reject_reason = "JSON parse error: " + one_line_json_error(e.what());
+            result.reject_offset = p - open + (e.byte > 0 ? e.byte - 1 : 0);
+            result.content.append(text.substr(open));
+            break;
+        } catch (const json::exception& e) {
+            result.truncated     = true;
+            result.reject_reason = "JSON parse error: " + one_line_json_error(e.what());
+            result.reject_offset = p - open;
+            result.content.append(text.substr(open));
+            break;
+        }
+        if (!parsed.is_object()) {
+            result.truncated     = true;
+            result.reject_reason = "the arguments are not a JSON object";
+            result.reject_offset = p - open;
+            result.content.append(text.substr(open));
+            break;
+        }
+        ToolCall call;
+        call.id        = log::format("call_%zu", result.calls.size());
+        call.name      = name;
+        call.arguments = parsed.dump();
+        result.calls.push_back(std::move(call));
+        cursor = walk.end;
     }
-
     return result;
 }
 
@@ -1459,6 +1918,8 @@ ToolCallParse parse_tool_calls(std::string_view text, ChatDialect dialect, const
     }
     if (dialect.inkling()) return parse_inkling_tool_calls(text, end);
     if (dialect.harmony()) return parse_harmony_tool_calls(text, schemas, end);
+    if (dialect.muse_glimmer()) return parse_muse_glimmer_tool_calls(text, schemas, end);
+    if (dialect.dory2()) return parse_dory2_tool_calls(text, schemas, end);
     return dialect.gemma4() ? parse_gemma_tool_calls(text, schemas, end)
                             : parse_qwen_tool_calls(text, schemas, end);
 }

@@ -21,6 +21,10 @@ ModelGeometry llama2_7b() { return {32, 4096, 32, 32, 0, 32000}; }
 ModelGeometry dory_4b() { return {72, 2560, 16, 4, 256, 131072}; }
 // Inkling 2 Mini: the PHYSICAL block count (24), not the cache slots its three loop passes execute
 ModelGeometry inkling2_mini() { return {24, 2304, 24, 8, 128, 200058}; }
+// Nanbeige 4.3 3B: the PHYSICAL block count (22), not the 44 cache slots its two loop passes execute
+ModelGeometry nanbeige_43_3b() { return {22, 3072, 48, 8, 128, 166144}; }
+// Neutrino-2: Inkling 2 Mini's physical geometry with the fv51 flag (contrib/llama.cpp 0616)
+ModelGeometry neutrino2() { return {24, 2304, 24, 8, 128, 200058, true}; }
 // the measured qwen sizes (`code`: files' metadata)
 ModelGeometry qwen35_agent() { return {64, 5120, 24, 4, 256, 248320}; }
 // as libllama reports the file: 41 blocks minus the MTP layer
@@ -163,8 +167,57 @@ TEST(admission_a_looped_file_is_not_matched_on_its_slot_space) {
     }
 }
 
+// Nanbeige 4.3 3B (`nanbeige`, the pin's looped trunk, contrib/llama.cpp 0618): 22 physical
+// blocks at 2 loops; the backend hands admission llama_model_n_layer_physical (22), the same
+// choice dory, inkling2_loop and qwen35_loop make - the executed count (44) is the KV space,
+// not the identity (core/nanbeige.h). No card row yet: the tier is not upgraded (TQ #470).
+TEST(admission_nanbeige_43_3b_is_named_at_runs) {
+    const ModelGeometry g = nanbeige_43_3b();   // 22 physical blocks, the shipped file
+    CHECK(a("nanbeige", g).model == AdmittedModel::Nanbeige43_3B);
+    CHECK(a("nanbeige", g).tier == AdmissionTier::Runs);
+    CHECK(dialect_of(a("nanbeige", g).model) == ChatDialect::Qwen);
+    // the executed count is not the identity: a geometry on the slot space (44) is not this file
+    ModelGeometry slot_space = nanbeige_43_3b();
+    slot_space.n_layer = 44;
+    CHECK(a("nanbeige", slot_space).model != AdmittedModel::Nanbeige43_3B);
+    // and a near miss is not admitted on the arch string alone
+    ModelGeometry wrong = nanbeige_43_3b();
+    wrong.n_embd = 2560;
+    CHECK(a("nanbeige", wrong).model != AdmittedModel::Nanbeige43_3B);
+}
+
+// Neutrino-2 (`inkling2_loop` with `inkling2_loop.fv51 = true`, TQ #460): Fermion Research's
+// compression of Inkling-2-Mini at the same physical geometry - 24 blocks, 2304 wide, 24/8 heads,
+// key length 128, 200,058 unpadded tokens - so the fv51 flag is what tells the two files apart
+// (core/admission.cpp). The dialect is Inkling's (the bundled template writes the identical
+// framing, core/neutrino2.h); the backend hands admission llama_model_n_layer_physical, as for
+// Inkling. No card row yet: the tier is "runs" until the B60 window measures it (TQ #461).
+TEST(admission_neutrino2_is_named_at_runs) {
+    const ModelGeometry g = neutrino2();   // the shipped file's geometry, fv51 set
+    CHECK(a("inkling2_loop", g).model == AdmittedModel::Neutrino2);
+    CHECK(a("inkling2_loop", g).tier == AdmissionTier::Runs);
+    CHECK(dialect_of(a("inkling2_loop", g).model) == ChatDialect::Inkling);
+    // the uncompressed file at the same geometry keeps its own identity and tier: an fv51 file is
+    // never admitted as the model it compresses, whose "optimized for" row measured another path
+    ModelGeometry uncompressed = neutrino2();
+    uncompressed.fv51          = false;
+    CHECK(a("inkling2_loop", uncompressed).model == AdmittedModel::Inkling2Mini);
+    CHECK(a("inkling2_loop", uncompressed).tier == AdmissionTier::Optimized);
+    // an fv51 file at a near-miss geometry takes no identity at all: "runs", neutral, the
+    // template probe deciding the dialect
+    ModelGeometry near_miss = neutrino2();
+    near_miss.n_layer       = 23;
+    CHECK(a("inkling2_loop", near_miss).model == AdmittedModel::None);
+    CHECK(a("inkling2_loop", near_miss).tier == AdmissionTier::Runs);
+    // and the executed count is not the identity: a geometry on the 48-slot space is not this file
+    ModelGeometry slot_space = neutrino2();
+    slot_space.n_layer       = 48;
+    CHECK(a("inkling2_loop", slot_space).model != AdmittedModel::Neutrino2);
+}
+
 // The accessor is the fix: a call site that reads the plain count silently serves the shipped file
-// as an unknown size, so the branch has to name the looped arch next to dory and inkling2_loop.
+// as an unknown size, so the branch has to name the looped arch next to dory and inkling2_loop
+// (and nanbeige, TQ #470: its 44 executed layers are the KV space, the 22 blocks the weights).
 TEST(the_backend_admits_a_looped_file_on_physical_blocks) {
     std::ifstream in(std::string(ARCINT_SOURCE_DIR) + "/src/exec/backend_llama.cpp");
     CHECK(in.good());
@@ -173,7 +226,7 @@ TEST(the_backend_admits_a_looped_file_on_physical_blocks) {
     std::string nows;
     for (char c : ss.str())
         if (c != ' ' && c != '\t' && c != '\n' && c != '\r') nows += c;
-    CHECK(nows.find("(a==\"dory\"||a==\"inkling2_loop\"||a==\"qwen35_loop\")?llama_model_n_layer_physical(model_)") !=
+    CHECK(nows.find("(a==\"dory\"||dory2_arch(a)||a==\"inkling2_loop\"||a==\"qwen35_loop\"||a==\"nanbeige\")?llama_model_n_layer_physical(model_)") !=
           std::string::npos);
 }
 
@@ -224,6 +277,14 @@ TEST(admission_dialects_and_the_runs_neutral_default) {
     CHECK(dialect_of(AdmittedModel::Dory1_0_4B) == ChatDialect::Qwen);
     CHECK(dialect_of(AdmittedModel::Dory1_0_4B).thinks_by_default());
     CHECK(!dialect_of(AdmittedModel::Dory1_0_4B).replays_arguments_as_object());
+    // Dory 2.0's own dialect: the same think pair, a template that reads medium_effort and
+    // a bracketed kDory2ToolCalls/kDory2Args form next to the template's Qwen3-Coder XML one
+    CHECK(dialect_of(AdmittedModel::Dory2_0_4B) == ChatDialect::Dory2);
+    CHECK(dialect_of(AdmittedModel::Dory2_0_4B).dory2());
+    CHECK(dialect_of(AdmittedModel::Dory2_0_4B).thinks_by_default());
+    CHECK(dialect_of(AdmittedModel::Dory2_0_4B).replays_arguments_as_object());
+    CHECK(!dialect_of(AdmittedModel::Dory2_0_4B).names_tool_results());
+    CHECK(!dialect_of(AdmittedModel::Dory2_0_4B).replays_reasoning_as_thinking());
     CHECK(dialect_of(AdmittedModel::Qwen35) == ChatDialect::Qwen);
     CHECK(dialect_of(AdmittedModel::Qwen35Moe) == ChatDialect::Qwen);
     CHECK(dialect_of(AdmittedModel::Qwen4Exp) == ChatDialect::Qwen);
@@ -259,6 +320,7 @@ TEST(runs_builds_no_renderer_material_and_no_token_mode) {
     CHECK(!runs_builds_renderer(AdmissionTier::Runs, ChatDialect(ChatDialect::Extended)));
     CHECK(!runs_builds_renderer(AdmissionTier::Runs, ChatDialect(ChatDialect::Gemma4)));
     CHECK(!runs_builds_renderer(AdmissionTier::Runs, ChatDialect(ChatDialect::Inkling)));
+    CHECK(!runs_builds_renderer(AdmissionTier::Runs, ChatDialect(ChatDialect::Dory2)));
     // Above the tier the dialect does not decide anything: every dialect builds.
     CHECK(runs_builds_renderer(AdmissionTier::Verified, ChatDialect(ChatDialect::Harmony)));
     CHECK(runs_builds_renderer(AdmissionTier::Optimized, ChatDialect(ChatDialect::Neutral)));

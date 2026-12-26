@@ -18,6 +18,46 @@ plugin patch series, its patch level part of the package version (`+p1` …
 was retired in 0.8.0. Citations "DESIGN §x" in the entries before 0.8.0
 point into `DESIGN.md` at the tag `openvino-history` (`docs/history.md`).
 
+## 2.0.0 — 2026-12-26
+
+NEW (architectures, B60 card-verified):
+- **Dory 2.0 4B (`dory2`, patches 0614/0615/0619/0622):** rectangular GDN (`S_K=64, S_V=32`) in ggml core/CPU/OpenCL Xe2, `SIN`/`COS` unary (`test-backend-ops`: 147/147 pass on B60), dynamic loop count (`--llama-dory-loops 1..4`) and `per_loop`/`last_loop` recurrent KV (`--llama-dory-kv`), hybrid `attention.head_count_kv` GGUF fallback for admission, ChatML + `<think>`/`medium_effort` + Qwen3-Coder XML / `[TOOL_CALLS]` tool dialect (`ChatDialect::Dory2`), and opt-in self-speculative loop decoding (`--llama-dory-loop-draft`, GDP `rs_replay` rollback). Measured on Arc Pro B60 (0 downgrades, 0 CPU placements, 14.7% VRAM): `Q4_K_M` `k=4` 31.7 t/s (`k=2` 49.0, `k=1` 59.5), `Q6_K` 28.0 t/s, `Q8_0` 25.3 t/s, `BF16` 18.3 t/s; `--llama-dory-loop-draft 3` on `Q8_0 k=4` reaches 28.2–28.8 t/s on code/math (+11–14%, 1.08× overall, 87.6–89.6% accept, 3.49–3.69 tok/verify, 3/3 exact greedy parity).
+- **Neutrino-2 FV51 + EAGLE-3 v2 NF4 (`inkling2_loop` + `fv51`, patches 0616/0617/0620/0621):** native `NF4_FV51`/`NF5_FV51`/`NF3_FV51` block types and `FV51_ROT`/`FV51_EMBED`/`FV51_TRELLIS_MM`/`FV51_TRELLIS_MM_ID` CPU + OpenCL Xe2 ops, lossless pure-Python/NumPy repacking tools (`tools/convert_neutrino2_to_gguf.py`, `tools/convert_neutrino2_draft_to_gguf.py`), and conversion/serving guide (`docs/neutrino2-howto.md`). Measured on Arc Pro B60: 4,627 MiB VRAM, 0 downgrades, 0 CPU placements, 1/1 graph splits, 12.0 t/s decode baseline; EAGLE-3 v2 NF4 proposes in 5.8 ms/draft at 61.8–71.1% acceptance (3.34 tok/verify), while multi-token `M`-tiled trellis verify/prefill optimization stays queued for 2.0.1.
+- **Nanbeige 4.3 3B (`nanbeige`, patch 0618):** looped-transformer architecture port, KV sizing, and serving; minja `Parser::parseItem` patched for postfix chaining after call expressions (`visible_text(x).startswith(...)`). Measured on Arc Pro B60 (0 downgrades, 0 CPU placements): `Q4_K_M` 61.5 t/s, `Q8_0` 49.0 t/s, `BF16` 26.9 t/s.
+
+NEW (speculation & OpenCL):
+- **Fused 16-lane DFlash2 grouped causal conv (`0613`, `GGML_OPENCL_DFLASH2_CONV=1`, default off):** `test-dflash2-conv` 8/8 bit-exact (`max_err=0`, `diff_bits=0`) on B60.
+- **Lossless 4-gram `--llama-copy-lookup` overlay (default off):** B60 A/B on Inkling 2 Mini + DSpark (`--llama-copy-lookup 6`): refactor/copy 76.2 → 87.0 t/s (+14.2%, 4.88 tok/verify, propose 0.29 s → 0.02 s), non-copy prose 42.2 → 44.3 t/s (+5.0%, 2.11 tok/verify), 100% exact greedy parity, 0 downgrades.
+- **Q8_0 2D GEMM (`0220`/`0570`):** `max_rows` raised from 8,192 to 32,768 for 6656×19968 dense FFNs; `m` logged on DOWNGRADE lines.
+- **arcwell NVMe→VRAM P2P expert fill (`0605`).**
+
+NEW (ops): the lever check mode (TQ #302): `--check-levers` prints the tracked levers' resolved settings - every pin of
+the lever cell (`docs/decisions/2026-12-18-audited-levers-off-unless-proven.md`, held against the applied tree by
+`tests/python/test_lever_defaults.py`) plus arcint's own default-on serving knobs (`ARCINT_GREEDY_DEVICE`,
+`ARCINT_LOGITS_INPLACE`, `ARCINT_DFLASH_FEAT_DEV`, `ARCINT_ARGMAX_SIMD`) - each with the setting it resolves (on, off,
+or the number: a mode, a mask, a threshold) and the door that set it (`default`, `env` with the environment's raw
+text, or `cli`; no tracked lever carries a CLI flag today), and exits; `ARCINT_CHECK_LEVERS=1` logs the same report
+at boot, before the backend. Read-only: the report changes no lever default, writes no environment, and needs no
+model and no card. The registry's values are held against the lever cell's pins in both directions by
+`tests/python/test_lever_check_mode.py`, the resolver by `tests/test_lever_report.cpp`; no lever default changed
+(`test_lever_defaults.py`, `patch_attribution_lint.py` and `test_patch_series_order.py` stay as they were).
+NEW (speculation, opt-in): a greedy verify round's decision can come from the card instead of its 1 + K logits rows
+(0606, `ARCINT_VERIFY_WALK_DEV`): a work-group a row kernel takes the first-index argmax of every row, the first row
+where an argmax differs from the draft is the boundary, and the compact answer - the row ids, the accepted count, the
+bonus id, a needs-host flag - is the round's one read; the rows stay on the card. Off: the switch is 0, the card row
+is owed, and `ARCINT_VERIFY_WALK_DEV_CHECK=1` compares the device's ids against the host argmax at tolerance 0.
+NEW (OpenCL, opt-in): the masked argmax of a logits row (`ARCINT_MASK_DEV`, llama.cpp 0612): a greedy
+single-lane decode with a mask in its way (the think-block's end-of-generation / stop / opener ids, the
+loop-guard door's ids) asks the card for the first index of the largest unmasked logit instead of pulling
+the 0.95 MiB row. The sampler hands the mask's id set to the decode as mask words, the OpenCL kernel
+`kernel_argmax_mask_f32` folds the row in `kernel_argmax_first_f32`'s order skipping the masked indices, and
+`llama_set_logits_argmax_mask` carries the words; every id masked answers -1 and reads the row as today.
+Off; a grammar's mask is a full-vocabulary pass the host owns, so a grammar keeps the row, and the door's
+masked-id counters are not incremented on the device path. `ARCINT_MASK_DEV_CHECK=1` compares the masked
+argmax against the host rule at tolerance 0. The card row is owed.
+
+CHORE (branch model): retired `qfndev` into annotated tag `qfndev-history` (`d71c7ba1`); branch model is `main` + `development` (`docs/qfndev-retirement.md`).
+
 ## 1.9.7 — 2026-12-22
 
 FIX (llama): a `GGML_OP_FLASH_ATTN_EXT` is paged when `ggml_flash_attn_ext_set_pages()` made it paged, not when

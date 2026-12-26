@@ -26,6 +26,10 @@ struct ModelGeometry {
     int n_head_kv = 0;
     int head_dim = 0;    // the architecture's attention key length; 0 = not given
     int n_vocab  = 0;
+    // The file's `inkling2_loop.fv51` flag (contrib/llama.cpp patch 0616):
+    // the FV51-compressed edition of the Inkling-2 family carries it, the
+    // uncompressed one does not. False for every other architecture.
+    bool fv51 = false;
 };
 
 enum class AdmittedModel {
@@ -44,8 +48,12 @@ enum class AdmittedModel {
     Gemma4E4B,        // 'gemma4', 42 x 2560, 8/2 heads, key length 512
     Granite8B,        // 'granite', see admission.cpp
     Dory1_0_4B,       // 'dory', 72 physical blocks x 2560, 16/4 heads, key length 256 (core/dory.h)
+    Dory2_0_4B,       // 'dory2', 52 physical blocks x 3072, 24/8 heads, key length 128 (core/dory.h)
     Inkling2Mini,     // 'inkling2_loop', 24 physical blocks x 2304, 24/8 heads, key length 128
+    Neutrino2,        // 'inkling2_loop' with fv51=true: Fermion Research's compression of Inkling-2-Mini (core/neutrino2.h)
+    Nanbeige43_3B,    // 'nanbeige', 22 physical blocks x 3072, 48/8 heads, key length 128 (core/nanbeige.h)
     GptOss,           // 'gpt-oss', no measured size: identity from the architecture alone, tier runs
+    MuseGlimmer,      // 'muse-glimmer', no measured size: identity from the architecture alone, tier runs
     Qwen3Tts,         // only under --tts
 };
 

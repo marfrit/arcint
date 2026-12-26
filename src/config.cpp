@@ -1,4 +1,5 @@
 #include "config.h"
+#include "exec/dory_loop_draft_plan.h"
 
 #include "core/chat.h"
 #include "core/sampling.h"
@@ -380,6 +381,11 @@ std::string usage_text() {
         "misc\n"
         "  -v, -vv                   raise console verbosity\n"
         "  --version                 print version and exit\n"
+        "  --check-levers            print the tracked levers' resolved settings\n"
+        "                            (the lever check mode: value and the door that\n"
+        "                            set it, default/env/cli) and exit; read-only,\n"
+        "                            changes no lever default (ARCINT_CHECK_LEVERS=1\n"
+        "                            logs the same report at boot)\n"
         "  -h, --help                print this help and exit\n"
         "\n"
         "libllama engine\n"
@@ -465,25 +471,41 @@ std::string usage_text() {
         "                            layer on the second (contrib/llama.cpp 0023)\n"
         "  --llama-mtp-card N        two cards: the card running the --llama-mtp-gguf\n"
         "                            model (default 0, the first)\n"
-        "  --llama-dory-loops N      a Dory model (looped nGPT): run the 40 recurrent blocks\n"
-        "                            N times, 1 to 4 (default: the GGUF's own, 4; the\n"
+        "  --llama-dory-loops N      a Dory model (dory 1.0 looped nGPT: the 40 recurrent\n"
+        "                            blocks; dory2 2.0 hybrid GDP: the 24 recurrent blocks):\n"
+        "                            run them N times, 1 to 4 (default: the GGUF's own; the\n"
         "                            value and its source are in the load log and /props)\n"
         "  --llama-dory-kv MODE      a Dory model: per_loop (a KV a loop and layer) or\n"
         "                            last_loop (one a layer, each loop overwriting the\n"
-        "                            last; default: the GGUF's own, per_loop)\n"
+        "                            last; default: the GGUF's own, per_loop). On dory2 the\n"
+        "                            GDP state stays per-loop in both modes\n"
         "  --llama-dory-max-loops N  a Dory model: let a request choose 1 to N loops by its\n"
-        "                            reasoning effort (none/off/minimal/low 1, medium 2,\n"
-        "                            high/xhigh 4, capped at N; exact lower-case names, any\n"
-        "                            other effort is a 400; an empty typed effort or a\n"
-        "                            null kwarg reads as unset, no effort named). A request\n"
-        "                            without an effort\n"
-        "                            runs the count of this unit's --chat-template-kwarg\n"
-        "                            reasoning_effort default when one is set, else\n"
-        "                            --llama-dory-loops; /v1/completions has no effort and\n"
-        "                            runs --llama-dory-loops. Needs the last_loop recurrent\n"
-        "                            KV (--llama-dory-kv, or the file's own) and N >=\n"
-        "                            --llama-dory-loops; a change of count re-prefills the\n"
-        "                            slot. Default 0, off (contrib/llama.cpp 0118)\n"
+        "                            reasoning effort (dory1: none/off/minimal/low 1,\n"
+        "                            medium 2, high/xhigh 4; dory2: low is 2 when the\n"
+        "                            unit's count >= 2, else 1; capped at N; exact lower-\n"
+        "                            case names, any other effort is a 400; an empty typed\n"
+        "                            effort or a null kwarg reads as unset). dory2 also takes\n"
+        "                            an explicit vllm_xargs.num_loops or\n"
+        "                            chat_template_kwargs.num_loops (1..N, wins over effort).\n"
+        "                            A request without an effort runs the count of this\n"
+        "                            unit's --chat-template-kwarg reasoning_effort default\n"
+        "                            when one is set, else --llama-dory-loops;\n"
+        "                            /v1/completions has no effort and runs\n"
+        "                            --llama-dory-loops. Needs the last_loop recurrent KV\n"
+        "                            on dory1 (--llama-dory-kv, or the file's own; dory2\n"
+        "                            serves per_loop too) and N >= --llama-dory-loops; a\n"
+        "                            change of count re-prefills the slot. Default 0, off\n"
+        "                            (contrib/llama.cpp 0118)\n"
+        "  --llama-dory-loop-draft N Dory 2.0 self-speculative loop decoding: draft N\n"
+        "                            tokens (1 to 8, default 0 = off) at fewer loops on a\n"
+        "                            scratch sequence, verify 1 + N at target loops (2..4)\n"
+        "                            with hybrid KV + GDP rs_replay rollback (patch 0622)\n"
+        "  --llama-dory-loop-draft-loops D\n"
+        "                            loop count for Dory 2.0 self-speculation drafting\n"
+        "                            (1 to 3, default 1; must be < target loops)\n"
+        "  --llama-dory-loop-draft-min-p P\n"
+        "                            stop Dory 2.0 self-speculation chain when top-1\n"
+        "                            draft prob < P in [0, 1) (default 0: off)\n"
         "  --llama-qwen35-loop-passes N\n"
         "                            a looped 27B (architecture 'qwen35_loop'): run the\n"
         "                            trunk's core blocks N times per token, 1 to 4 (the artifact's own\n"
@@ -572,6 +594,8 @@ ArgParse parse_args(int argc, char** argv, Config& cfg) {
             cfg.show_help = true;
         } else if (arg == "--version") {
             cfg.show_version = true;
+        } else if (arg == "--check-levers") {
+            cfg.check_levers = true;
         } else if (arg == "-v") {
             cfg.verbosity = 1;
         } else if (arg == "-vv") {
@@ -659,6 +683,16 @@ ArgParse parse_args(int argc, char** argv, Config& cfg) {
         } else if (arg == "--llama-dory-max-loops") {
             if (!value(v) || !parse_int(v, cfg.llama_dory_max_loops) || cfg.llama_dory_max_loops < 0 || cfg.llama_dory_max_loops > 4)
                 return fail("--llama-dory-max-loops needs a loop count from 1 to 4 (0: off)");
+        } else if (arg == "--llama-dory-loop-draft") {
+            if (!value(v) || !parse_int(v, cfg.llama_dory_loop_draft) || cfg.llama_dory_loop_draft < 0 || cfg.llama_dory_loop_draft > kDoryLoopDraftMax)
+                return fail("--llama-dory-loop-draft needs 0 (off) or 1 to " + std::to_string(kDoryLoopDraftMax));
+        } else if (arg == "--llama-dory-loop-draft-loops") {
+            if (!value(v) || !parse_int(v, cfg.llama_dory_loop_draft_loops) || cfg.llama_dory_loop_draft_loops < 1 || cfg.llama_dory_loop_draft_loops >= kDoryMaxLoops)
+                return fail("--llama-dory-loop-draft-loops needs 1 to " + std::to_string(kDoryMaxLoops - 1));
+            cfg.llama_dory_loop_draft_loops_given = true;
+        } else if (arg == "--llama-dory-loop-draft-min-p") {
+            if (!value(v) || !parse_double(v, cfg.llama_dory_loop_draft_min_p) || cfg.llama_dory_loop_draft_min_p < 0.0 || cfg.llama_dory_loop_draft_min_p >= 1.0)
+                return fail("--llama-dory-loop-draft-min-p needs a probability in [0, 1)");
         } else if (arg == "--llama-qwen35-loop-passes") {
             // the looped 27B (arch 'qwen35_loop', the loop series 0414-0422): the pass count of the context,
             // 1 to 4 served. What the loaded file can actually do - its loop.max_passes and the reserve the
@@ -747,6 +781,19 @@ ArgParse parse_args(int argc, char** argv, Config& cfg) {
             if (!value(v) || !parse_int(v, cfg.llama_dflash_ubatch) || cfg.llama_dflash_ubatch < 8 ||
                 cfg.llama_dflash_ubatch > 512)
                 return fail("--llama-dflash-ubatch needs a ubatch from 8 to 512");
+        } else if (arg == "--llama-copy-lookup") {
+            if (!value(v) || !parse_int(v, cfg.llama_copy_lookup) || cfg.llama_copy_lookup < 0 ||
+                cfg.llama_copy_lookup > 96)
+                return fail("--llama-copy-lookup needs a draft count from 0 to 96 (0: off)");
+        } else if (arg == "--llama-copy-lookup-ngram") {
+            if (!value(v) || !parse_int(v, cfg.llama_copy_lookup_ngram) || cfg.llama_copy_lookup_ngram < 2 ||
+                cfg.llama_copy_lookup_ngram > 8)
+                return fail("--llama-copy-lookup-ngram needs an n-gram length from 2 to 8 (default 4)");
+        } else if (arg == "--llama-copy-lookup-min") {
+            if (!value(v) || !parse_int(v, cfg.llama_copy_lookup_min) || cfg.llama_copy_lookup_min < 1 ||
+                cfg.llama_copy_lookup_min > 96)
+                return fail("--llama-copy-lookup-min needs a minimum match length from 1 to 96");
+            cfg.llama_copy_lookup_min_given = true;
         } else if (arg == "--llama-slot-loan") {
             int mib = 0;
             if (!value(v) || !parse_int(v, mib) || mib < 0)
@@ -1054,7 +1101,7 @@ ArgParse parse_args(int argc, char** argv, Config& cfg) {
         }
     }
 
-    if (cfg.show_help || cfg.show_version) return {};
+    if (cfg.show_help || cfg.show_version || cfg.check_levers) return {};
 
     // ------------------------------------------------------------ validation
     if (cfg.stub && !cfg.gguf_path.empty()) return fail("--gguf and --stub are mutually exclusive");
@@ -1205,6 +1252,7 @@ ArgParse parse_args(int argc, char** argv, Config& cfg) {
             !cfg.llama_mtp_gguf.empty() || cfg.llama_mtp_min_p > 0.0 || cfg.llama_mtp_policy ||
             !cfg.llama_mtp_cost_seed.empty() || cfg.llama_dflash_on() || cfg.llama_dflash > 0 ||
             cfg.llama_dflash_min_p > 0.0 || cfg.llama_dflash_ubatch > 0 ||
+            cfg.llama_copy_lookup > 0 || cfg.llama_copy_lookup_min_given || cfg.llama_copy_lookup_ngram != 4 ||
             cfg.llama_dflash_kv_k != "f16" || cfg.llama_dflash_kv_v != "f16" || cfg.llama_dflash_shortlist > 0 ||
             !cfg.llama_dflash_shortlist_probe.empty() || cfg.llama_kv_k != "f16" || cfg.llama_kv_v != "f16" || cfg.llama_swa_window_state != -1 || cfg.llama_checkpoints != 32 || cfg.llama_checkpoint_step != 8192 ||
             cfg.llama_expert_cache_on() || !cfg.llama_expert_profile.empty() || cfg.llama_layer_split > 0 || cfg.llama_mtp_card >= 0 ||
@@ -1254,18 +1302,24 @@ ArgParse parse_args(int argc, char** argv, Config& cfg) {
     // unit's count. That the library has the symbol, that the model is a 'dory' one and that
     // the tables took the count are checked at the load (exec/backend_llama.cpp).
     if (cfg.llama_dory_max_loops > 0) {
-        // the mode that decides is the resolved one: --llama-dory-kv, else the file's own, which is read
-        // at the load (dory_resolve refuses a file whose mode is per_loop). Only a given per_loop is
-        // known here.
-        if (!cfg.llama_dory_kv.empty() && cfg.llama_dory_kv != "last_loop")
-            return fail("--llama-dory-max-loops needs the last_loop recurrent KV (with per_loop a request at another "
-                        "count would read cache layers that no earlier request wrote)");
+        // dory1 needs the last_loop recurrent KV (with per_loop a request at another count would read
+        // cache layers no earlier request wrote); dory2 serves per_loop too (its GDP state is per-loop
+        // in both modes). The architecture is known only at the load, so dory1's per_loop refusal is
+        // dory_resolve's; here only what is never valid for either.
         if (cfg.llama_dory_loops > cfg.llama_dory_max_loops)
             return fail("--llama-dory-max-loops " + std::to_string(cfg.llama_dory_max_loops) +
                         " is below --llama-dory-loops " + std::to_string(cfg.llama_dory_loops));
         if (cfg.tts || !cfg.mmproj_path.empty())
             return fail("--llama-dory-max-loops: a 'dory' model has no projector; start without --mmproj and --tts");
     }
+    if (const std::string no = dory_loop_draft_config_refusal(
+            cfg.llama_dory_loop_draft, cfg.llama_dory_loop_draft_loops, cfg.llama_dory_loop_draft_loops_given,
+            cfg.llama_dory_loop_draft_min_p, cfg.llama_dory_loops, cfg.llama_dory_max_loops,
+            cfg.llama_mtp > 0 || !cfg.llama_mtp_gguf.empty(), cfg.llama_dflash_on());
+        !no.empty())
+        return fail(no);
+    if (cfg.llama_dory_loop_draft > 0 && (cfg.tts || !cfg.mmproj_path.empty()))
+        return fail("--llama-dory-loop-draft: a 'dory2' model has no projector; start without --mmproj and --tts");
     // --tts: a mmproj with the audio-generation half and the enrolled voices'
     // directory. The flag without either is a boot error, not a request-time
     // one: the process could never answer the routes it was told to serve.
@@ -1307,6 +1361,15 @@ ArgParse parse_args(int argc, char** argv, Config& cfg) {
                     "the DFlash2 drafter or the MTP head");
     if (cfg.llama_dflash_on() && cfg.llama_dflash == 0) cfg.llama_dflash = 7;   // the drafter's block of 8
     if (cfg.llama_dflash_on() && cfg.llama_dflash_ubatch == 0) cfg.llama_dflash_ubatch = 64;
+    if (cfg.llama_copy_lookup == 0 && (cfg.llama_copy_lookup_min_given || cfg.llama_copy_lookup_ngram != 4))
+        return fail("--llama-copy-lookup-ngram and --llama-copy-lookup-min need --llama-copy-lookup N");
+    if (cfg.llama_copy_lookup > 0) {
+        const bool has_inner = cfg.llama_dflash_on() || cfg.llama_mtp > 0;
+        if (!cfg.llama_copy_lookup_min_given)
+            cfg.llama_copy_lookup_min = has_inner ? std::min(4, cfg.llama_copy_lookup) : 1;
+        if (cfg.llama_copy_lookup_min > cfg.llama_copy_lookup)
+            return fail("--llama-copy-lookup-min exceeds --llama-copy-lookup");
+    }
     if (!cfg.llama_mtp_vocab.empty() && cfg.llama_mtp <= 0) return fail("--llama-mtp-vocab needs --llama-mtp");
     if (!cfg.llama_mtp_gguf.empty() && cfg.llama_mtp <= 0) return fail("--llama-mtp-gguf needs --llama-mtp");
     if (cfg.llama_mtp_min_p > 0.0 && cfg.llama_mtp <= 0) return fail("--llama-mtp-min-p needs --llama-mtp");
@@ -1357,8 +1420,10 @@ ArgParse parse_args(int argc, char** argv, Config& cfg) {
         if (cfg.llama_expert_cache_on() || !cfg.llama_expert_cache_mib_dev.empty() ||
             !cfg.llama_expert_profile.empty() || !cfg.llama_expert_cache_save.empty())
             card_only += ", --llama-expert-cache (-mib, -profile, -save)";
-        if (cfg.llama_dory_loops > 0 || !cfg.llama_dory_kv.empty() || cfg.llama_dory_max_loops > 0)
-            card_only += ", --llama-dory-loops/-kv/-max-loops";
+        if (cfg.llama_dory_loops > 0 || !cfg.llama_dory_kv.empty() || cfg.llama_dory_max_loops > 0 ||
+            cfg.llama_dory_loop_draft > 0 || cfg.llama_dory_loop_draft_loops_given ||
+            cfg.llama_dory_loop_draft_min_p > 0.0)
+            card_only += ", --llama-dory-loops/-kv/-max-loops/-loop-draft";
         if (cfg.llama_mtp > 0 || !cfg.llama_mtp_vocab.empty() || !cfg.llama_mtp_gguf.empty() ||
             cfg.llama_mtp_min_p > 0.0 || cfg.llama_mtp_policy || !cfg.llama_mtp_cost_seed.empty() ||
             cfg.llama_mtp_depth_max > 0 || cfg.llama_dflash_on() || cfg.llama_dflash > 0)

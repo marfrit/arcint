@@ -98,6 +98,14 @@ struct ChatRequest {
     // extra_context unchanged. Empty for a request that sent none, which keeps
     // the render byte-identical to before this field existed.
     nlohmann::json chat_template_kwargs = nlohmann::json::object();
+    // --llama-dory-max-loops on dory2: per-request explicit loop override from
+    // `extra_body.vllm_xargs.num_loops` (OpenAI client's extra_body lands as
+    // the body's vllm_xargs: {num_loops: N}; the README documents the vLLM
+    // extra_body spelling) or `chat_template_kwargs.num_loops`. JSON integer
+    // only; the range is validated against the unit's max_loops in prepare.
+    bool          has_num_loops      = false;
+    bool          num_loops_is_int   = false;
+    long long     num_loops_value    = 0;
 
     SamplerOverrides sampler;
 };
@@ -221,6 +229,13 @@ bool is_inkling_template(std::string_view template_src);
 // purpose as the Inkling probe: the template text decides the dialect for a unit
 // the admission table does not name, and the served template wins over the table.
 bool is_harmony_template(std::string_view template_src);
+// Muse Glimmer's framing: the templates that write the turn header marker, the
+// content marker, the message closer and the ATEM function-call wrapper.
+bool is_muse_glimmer_template(std::string_view template_src);
+// Dory 2.0 (and Dory1.0-4B, whose template is byte-identical): ChatML framing,
+// the plain think pair, and the template's own medium_effort /
+// truncate_history_thinking switches (both templates carry them).
+bool is_dory2_template(std::string_view template_src);
 ChatDialect dialect_from_template(std::string_view template_src, ChatDialect fallback);
 
 // The `extra_context` a request produces: the typed switches
@@ -241,6 +256,12 @@ ChatDialect dialect_from_template(std::string_view template_src, ChatDialect fal
 // set's nearest level instead, for the kwarg too (map_reasoning_effort_to_set), no
 // level beside enable_thinking=false, and off with enable_thinking=false.
 // Enforced by test_chat.cpp's and test_chat_render.cpp's reasoning_effort_* cases.
+// The template maps `medium_effort` for Dory 2.0/Dory1.0 (is_dory2_template):
+// reasoning_effort off/none -> enable_thinking=false + medium_effort=false;
+// minimal/low/medium -> thinking on + medium_effort=true (the template appends
+// "\n\n{reasoning effort: efficient}" to the last user message); high/xhigh ->
+// thinking on + medium_effort=false. Explicit chat_template_kwargs win; and
+// preserve_thinking translates to truncate_history_thinking=!preserve_thinking.
 nlohmann::json template_context(const ChatRequest& req, std::string& error,
                                 std::string_view template_src = {});
 

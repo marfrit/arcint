@@ -330,6 +330,87 @@ TEST(props_reports_the_dory_loops_and_kv_mode) {
     }
 }
 
+// Nanbeige 4.3 3B (contrib/llama.cpp 0618): the loops the file declares, the physical blocks,
+// the KV layers they imply (block_count * loops, one slot per execution layer) and the norm flag
+// the graph runs - and null for every other model.
+TEST(props_reports_the_nanbeige_loops_and_kv) {
+    {
+        Config cfg;
+        FakeBackend backend;
+        backend.st.loaded                = true;
+        backend.st.arch                  = "nanbeige";
+        backend.st.n_layer               = 22;   // the physical blocks, as the weights count
+        backend.st.nanbeige_present      = true;
+        backend.st.nanbeige_loops        = 2;
+        backend.st.nanbeige_block_count  = 22;
+        backend.st.nanbeige_kv_layers    = 44;
+        backend.st.nanbeige_skip_norm    = false;
+        SlotPool    slots(1);
+        Context     ctx{&cfg, &backend, &slots};
+        const nlohmann::json j = lgc::api::props(ctx);
+        const auto&   nb = j.at("nanbeige");
+        CHECK_EQ(nb.at("loops").get<int>(), 2);
+        CHECK_EQ(nb.at("physical_blocks").get<int>(), 22);
+        CHECK_EQ(nb.at("kv_cache_layers").get<int>(), 44);
+        CHECK_EQ(nb.at("skip_loop_final_norm").get<bool>(), false);
+        CHECK_EQ(j.at("model").at("n_layer").get<int>(), 22);   // the weights' count, not the executed one
+    }
+    {
+        Config cfg;
+        FakeBackend backend;   // any other model
+        SlotPool    slots(1);
+        Context     ctx{&cfg, &backend, &slots};
+        CHECK(lgc::api::props(ctx).at("nanbeige").is_null());
+    }
+}
+
+// Neutrino-2 (arch 'inkling2_loop' with fv51=true, contrib/llama.cpp 0616/0617): the fv51 flag,
+// the loop geometry the file declares, the KV (execution) layers they imply (the prelude and coda
+// once, the core once per pass - 48 for the bundled file, core/neutrino2.h), the sliding-window /
+// full-attention split of those layers, the window the SWA layers keep and the model's default
+// thinking budget - and null for every other model.
+TEST(props_reports_the_neutrino2_geometry_and_budget) {
+    {
+        Config cfg;
+        FakeBackend backend;
+        backend.st.loaded                 = true;
+        backend.st.arch                   = "inkling2_loop";
+        backend.st.n_layer                = 24;   // the physical blocks, as the weights count
+        backend.st.neutrino2_present      = true;
+        backend.st.neutrino2_block_count  = 24;
+        backend.st.neutrino2_loop_start   = 6;
+        backend.st.neutrino2_loop_end     = 18;
+        backend.st.neutrino2_loop_passes  = 3;
+        backend.st.neutrino2_kv_layers    = 48;
+        backend.st.neutrino2_swa_layers   = 40;
+        backend.st.neutrino2_full_layers  = 8;
+        backend.st.neutrino2_swa_window   = 1024;
+        backend.st.neutrino2_think_budget = 4096;
+        SlotPool    slots(1);
+        Context     ctx{&cfg, &backend, &slots};
+        const nlohmann::json j = lgc::api::props(ctx);
+        const auto&   n2 = j.at("neutrino2");
+        CHECK_EQ(n2.at("fv51").get<bool>(), true);
+        CHECK_EQ(n2.at("block_count").get<int>(), 24);
+        CHECK_EQ(n2.at("loop_start").get<int>(), 6);
+        CHECK_EQ(n2.at("loop_end").get<int>(), 18);
+        CHECK_EQ(n2.at("loop_passes").get<int>(), 3);
+        CHECK_EQ(n2.at("kv_cache_layers").get<int>(), 48);
+        CHECK_EQ(n2.at("swa_layers").get<int>(), 40);
+        CHECK_EQ(n2.at("full_layers").get<int>(), 8);
+        CHECK_EQ(n2.at("swa_window").get<int>(), 1024);
+        CHECK_EQ(n2.at("thinking_budget_default").get<int>(), 4096);
+        CHECK_EQ(j.at("model").at("n_layer").get<int>(), 24);   // the weights' count, not the executed one
+    }
+    {
+        Config cfg;
+        FakeBackend backend;   // any other model, Inkling 2 Mini included
+        SlotPool    slots(1);
+        Context     ctx{&cfg, &backend, &slots};
+        CHECK(lgc::api::props(ctx).at("neutrino2").is_null());
+    }
+}
+
 // The looped 27B (contrib/llama.cpp 0414-0422): what a served loop must say out loud - the
 // count the context runs, the file's ceiling, the reserve's rows - and null for every other model.
 TEST(props_reports_the_looped_27b_and_what_its_reserve_costs) {
@@ -370,6 +451,46 @@ TEST(props_reports_the_looped_27b_and_what_its_reserve_costs) {
 
 // --llama-dory-max-loops: /props names the largest count a request may run and, with it on, the
 // effort -> loops map. Off: max_loops 0 and effort_loops null, nothing else moves.
+// A Dory 2.0 model: /props reports arch=dory2, the loop count and KV source, physical block count
+// (52) against the executed layers (14+24*loops+14), the attention KV cache layers and the per-loop
+// GDP state layers, plus the dory2 effort map (low is 2 when the unit's count is 2 or more).
+TEST(props_reports_the_dory2_extension) {
+    Config      cfg;
+    FakeBackend backend;
+    backend.st.loaded                  = true;
+    backend.st.arch                    = "dory2";
+    backend.st.n_layer                 = 52;   // the weights' physical blocks
+    backend.st.dory_present            = true;
+    backend.st.dory.arch               = "dory2";
+    backend.st.dory.loops              = 2;
+    backend.st.dory.kv_mode            = "last_loop";
+    backend.st.dory.loops_source       = "flag";
+    backend.st.dory.kv_source          = "flag";
+    backend.st.dory.physical_layers    = 52;
+    backend.st.dory.executed_layers    = 14 + 24 * 2 + 14;
+    backend.st.dory.table_layers       = 14 + 24 * 4 + 14;
+    backend.st.dory.kv_layers          = 6;    // last_loop shares attention KV: 6
+    backend.st.dory.gdp_state_layers   = 34;   // 6 + 11*2 + 6
+    backend.st.dory.max_loops          = 4;
+    SlotPool slots(1);
+    Context  ctx{&cfg, &backend, &slots};
+    const nlohmann::json j = lgc::api::props(ctx);
+    const auto&          d = j.at("dory");
+    CHECK_EQ(d.at("arch").get<std::string>(), std::string("dory2"));
+    CHECK_EQ(d.at("loops").get<int>(), 2);
+    CHECK_EQ(d.at("recurrent_kv").get<std::string>(), std::string("last_loop"));
+    CHECK_EQ(d.at("physical_layers").get<int>(), 52);
+    CHECK_EQ(d.at("executed_layers").get<int>(), 76);
+    CHECK_EQ(d.at("kv_cache_layers").get<int>(), 6);
+    CHECK_EQ(d.at("gdp_state_layers").get<int>(), 34);
+    const auto& m = d.at("effort_loops");
+    CHECK_EQ(m.at("unset").get<int>(), 2);
+    CHECK_EQ(m.at("none").get<int>(), 1);
+    CHECK_EQ(m.at("low").get<int>(), 2);     // dory2: low is 2 when unit_loops >= 2
+    CHECK_EQ(m.at("medium").get<int>(), 2);
+    CHECK_EQ(m.at("high").get<int>(), 4);
+}
+
 TEST(props_reports_the_dory_max_loops_and_the_effort_map) {
     auto dory_backend = [](FakeBackend& b, int loops, int max_loops) {
         b.st.loaded                  = true;

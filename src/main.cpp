@@ -2,6 +2,7 @@
 #include <atomic>
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <vector>
@@ -14,6 +15,7 @@
 #include "config.h"
 #include "exec/backend.h"
 #include "http/server.h"
+#include "util/lever_report.h"
 #include "util/log.h"
 #include "util/sha256.h"
 
@@ -56,9 +58,25 @@ int main(int argc, char** argv) {
                     ARCINT_BUILD_TYPE, ARCINT_COMPILER);
         return 0;
     }
+    // --check-levers: the lever check mode's report on stdout, then exit (TQ
+    // #302). Read-only and device-free: it reads the environment and the lever
+    // registry, changes no lever default, and needs no model and no card.
+    if (cfg.check_levers) {
+        std::fputs(lgc::levers::report_text().c_str(), stdout);
+        return 0;
+    }
     lgc::log::set_level(level_for(cfg.verbosity));
     lgc::log::info("boot", "arcint %s (%s) %s, %s", ARCINT_VERSION, ARCINT_GIT_SHA,
                    ARCINT_BUILD_TYPE, ARCINT_COMPILER);
+
+    // ARCINT_CHECK_LEVERS=1: the same report in the boot log, before the
+    // backend: the journal names what this start resolves even when the load
+    // refuses, and the report changes no default (TQ #302; docs/switches.md).
+    if (const char* lever_check = std::getenv("ARCINT_CHECK_LEVERS");
+        lever_check != nullptr && std::atoi(lever_check) != 0) {
+        for (const std::string& line : lgc::levers::report_lines())
+            lgc::log::info("lever", "%s", line.c_str());
+    }
 
     // --api-key/--api-key-file: the key is read once here, never logged and
     // never published. The server keeps only its sha256 digest in its

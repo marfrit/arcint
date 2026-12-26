@@ -1,5 +1,6 @@
 #include "harness.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -62,6 +63,35 @@ std::string read_file(const std::filesystem::path& path) {
 }
 
 }  // namespace
+
+TEST(dory2_bracket_call_markers_are_built_from_parts_in_source) {
+    // The Dory 2.0 bracketed call form's two markers (core/markers.h: kDory2ToolCalls,
+    // kDory2Args) hold the same house rule as the think and turn markers: no source
+    // file spells one out as one literal. This scan is over src/ only (the marker
+    // strings' own file and the vendored template under third_party/ are exempt).
+    const std::string calls = "[" + std::string("TOOL_") + "CALLS]";
+    const std::string args  = "[" + std::string("ARGS") + "]";
+    const std::string rel_markers = "src/core/markers.h";
+    std::vector<std::string> offenders;
+    const std::filesystem::path base = std::filesystem::path(kSourceDir) / "src";
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(base)) {
+        if (!entry.is_regular_file()) continue;
+        const std::string rel = std::filesystem::relative(entry.path(), kSourceDir).generic_string();
+        if (rel == rel_markers) continue;
+        const std::string text = read_file(entry.path());
+        if (text.find('\0') != std::string::npos) continue;
+        for (const auto& [name, needle] : { std::pair<std::string_view, std::string_view>{"tool calls opener", calls},
+                                            std::pair<std::string_view, std::string_view>{"args marker", args} }) {
+            const size_t at = text.find(std::string(needle));
+            if (at != std::string::npos) {
+                const size_t line = static_cast<size_t>(std::count(text.begin(), text.begin() + at, '\n')) + 1;
+                offenders.push_back(rel + ":" + std::to_string(line) + ": " + std::string(name));
+            }
+        }
+    }
+    for (const std::string& o : offenders) std::fprintf(stderr, "  offender %s\n", o.c_str());
+    CHECK(offenders.empty());
+}
 
 TEST(no_chat_template_marker_is_typed_literally_in_source_tests_or_docs) {
     const std::vector<Marker> marks = markers();

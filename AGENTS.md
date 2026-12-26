@@ -16,29 +16,38 @@ campaign STARTS by reading the repository's own record. Not after the
 measurement. Not after the implementation. First.
 
 <!-- mandate:begin -->
-The documents named below — `docs/campaigns/`, the design notes, the
-milestone and window records, DESIGN.md's full dated §7.0.x entries — live on
-the `qfndev` branch, the commit collector (CONTRIBUTING.md: `main` is released
-code, `development` finished card-proven features). They are not carried into
-`development` or `main`. Read them from any checkout, without switching
-branches:
+The branch model is two branches (CONTRIBUTING.md): `main` is released
+code, `development` holds finished card-proven features. The commit
+collector `qfndev` was retired at 2.0.0 (TQ #465); its record —
+`docs/campaigns/`, the design notes, the milestone and window records, the
+working notes and experiments — is not carried into `development` or
+`main`; it is archived at the git tag `qfndev-history`
+(`docs/history.md`). Read the archived record from any checkout, without
+switching branches:
 
-    git fetch origin qfndev
-    git show origin/qfndev:docs/campaigns/README.md
-    git ls-tree --name-only origin/qfndev docs/campaigns/
+    git fetch origin tag qfndev-history
+    git show qfndev-history:docs/campaigns/README.md
+    git ls-tree --name-only qfndev-history docs/campaigns/
 
-Every `docs/campaigns/…` path, design note, milestone or window record cited
-anywhere in this tree (code comments, patches, the CHANGELOG), with or without
-"(on `qfndev`)", names a file on `qfndev`.
+Every `docs/campaigns/…` path, design note, milestone or window record
+cited anywhere in this tree (code comments, patches, the CHANGELOG), with
+or without "(on `qfndev`)" or "(on tag `qfndev-history`)", names a file at
+that tag. The living record of what the tree does today is `CHANGELOG.md`,
+`DESIGN.md`, `docs/` (`history.md`, `decisions/`, `sop-card-window.md`,
+`switches.md`, `llama-engine.md`), the commit messages, and the fleet task
+queue (`tq`).
 
-**1. Read the campaign index.** `docs/campaigns/README.md` on `qfndev` lists every open
-defect and lever, each with a charter, a gate, and a status. If a campaign
-covers the work, read that campaign document before touching code. Each one
-is written to be sufficient on its own — that is the directory's stated rule.
+**1. Read the record that covers the work.** For a campaign-era defect or
+lever, the archived campaign index `docs/campaigns/README.md` at the tag
+lists every open defect and lever, each with a charter, a gate, and a
+status; read the campaign document covering the work before touching code.
+Each one is written to be sufficient on its own — that is the directory's
+stated rule. For the current tree state, read `DESIGN.md` and the
+`CHANGELOG.md` entry the tree stands at.
 
 **2. Check whether the prior art was already surveyed.**
-`docs/campaigns/research-*.md` exist for exactly that. Their "what transfers"
-sections are the starting point.
+The archived `docs/campaigns/research-*.md` exist for exactly that. Their
+"what transfers" sections are the starting point.
 
 **3. If the task cites an external project, read its SOURCE, not only its
 paper.** Checked out here: `~/src/Strata-ref`, `~/src/FreeToken-ref`, `~/src/ninfer`. A paper
@@ -64,7 +73,8 @@ sweep by pid. Every rule there has a dated incident behind it.
 **8. An arcint negative counts against a reference technique only if it
 tested the same mechanism.** A reference mechanism blocked by a DESIGN
 invariant or a `CLAUDE.md` rule is decided by the operator, with the measured
-price of each side (`docs/campaigns/research-reference-audit.md` on `qfndev`).
+price of each side (the archived `docs/campaigns/research-reference-audit.md`,
+at tag `qfndev-history`).
 
 **9. Correctness is judged at the answer, not at the bit:** the right facts,
 the needle, the task battery, and a mean KL against the reference at most

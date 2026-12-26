@@ -1461,6 +1461,64 @@ int Sampler::sample_hint(int best, size_t vocab, bool& taken) {
     return best;
 }
 
+// ARCINT_MASK_DEV: the masked device draw's eligibility and its id set. The device fold answers the
+// first index of the largest unmasked logit (llava: the same id sample() would draw on the masked row),
+// so the mask must be an id set the caller can hand to the fold and nothing else may move the row:
+// a greedy row (temperature <= 0 or top_k 1), repetition 1.0, no presence/frequency penalty, no forced
+// token pending, no grammar in force (a grammar's mask is a full-vocabulary pass the host owns, not
+// an id set the fold can take), and at least one mask source active (the think mask in the block, or
+// the loop-guard door open in the block). The id set is the same set mask_illegal_while_thinking and
+// mask_door_while_thinking kill, closer guard included, so the fold's masked row is the row the draw
+// reads. False: nothing to gain, the row path stays.
+bool Sampler::device_mask_eligible() const {
+    const EffectiveRow row = effective_row();
+    if (!(row.temperature <= 0.0f || row.top_k == 1)) return false;
+    if (params_.repetition_penalty != 1.0f || row.presence_penalty != 0.0f || row.frequency_penalty != 0.0f) return false;
+    if (loop_nudge_cursor_ >= 0 || loop_slap_pending_ || ctx_pending_) return false;
+    if (constraint_ != nullptr && think_state_ != ThinkState::thinking) return false;
+    if (think_state_ != ThinkState::thinking) return false;
+    return (params_.think_eog_mask) || (loop_door_open_ && !params_.loop_guard_door_ids.empty());
+}
+
+bool Sampler::device_mask_ids(std::vector<int>& out) const {
+    out.clear();
+    if (!device_mask_eligible()) return false;
+    auto kill = [&](const std::vector<int>& ids) {
+        for (int id : ids) {
+            if (closer_in_masked_set_(id)) continue;   // the closer stays offered (review B3)
+            out.push_back(id);
+        }
+    };
+    if (params_.think_eog_mask) {
+        if (!params_.ignore_eos) kill(params_.think_ids.eog);
+        kill(params_.stop_token_ids);
+        kill(params_.think_ids.open_ids);
+    }
+    if (loop_door_open_ && think_state_ == ThinkState::thinking) {
+        for (int id : params_.loop_guard_door_ids) out.push_back(id);
+        if (!params_.think_eog_mask && !params_.ignore_eos) kill(params_.think_ids.eog);
+    }
+    return true;
+}
+
+// sample() for a caller that holds the row's masked argmax (`best`): the masks already applied on the
+// device, so the draw is that index when the row is greedy and nothing else (a penalty, a grammar, a
+// forced token) is in its way. taken=false: read the row and call sample_rest(). The door's masked-id
+// counters are not incremented on this path (their logits never reach the host).
+int Sampler::sample_hint_masked(int best, size_t vocab, bool& taken) {
+    taken = true;
+    if (vocab == 0) return 0;
+    int forced = 0;
+    if (forced_token_(vocab, forced)) return forced;
+    if (best < 0 || static_cast<size_t>(best) >= vocab || !device_mask_eligible()) {
+        taken = false;
+        return -1;
+    }
+    door_masked_logits_.clear();       // as the mask functions leave them at every draw
+    door_eog_masked_logits_.clear();
+    return best;
+}
+
 // sample() behind the forced tokens: the masks, the penalties, the draw, the grammar.
 int Sampler::sample_rest(float* logits, size_t vocab) {
     if (vocab == 0) return 0;

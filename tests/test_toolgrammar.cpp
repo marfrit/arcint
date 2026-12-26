@@ -991,3 +991,144 @@ TEST(toolgrammar_llama_enum_edge_values) {
     CHECK(refuses(g, "bs", "a/b"));
 }
 #endif
+
+// ---- Dory 2.0 tool grammar (core/toolgrammar.h generate_dory2_tool_grammar) ----
+//
+// Dory 2.0's template teaches the Qwen3-Coder XML form (`describe`); the file's
+// vocabulary also carries kDory2ToolCalls as one special token, so the dialect's
+// grammar accepts both the XML block and the bracketed
+// kDory2ToolCalls NAME kDory2Args {schema object} form, triggered on either
+// opener. Device-free: the shape and the two triggers; the GBNF on libllama's
+// engine below (ARCINT_LLAMA builds).
+namespace {
+
+std::string d2_open() { return s(markers::kDory2ToolCalls); }
+std::string d2_args() { return s(markers::kDory2Args); }
+
+}  // namespace
+
+TEST(toolgrammar_dory2_grammar_names_the_declared_set_and_both_forms) {
+    const std::string g = generate_dory2_tool_grammar(two_tools());
+    CHECK(!g.empty());
+    for (const char* want : { "get_weather", "run_query", "city", "units", "sql", "limit", "meta", "root" })
+        CHECK(g.find(want) != std::string::npos);
+    CHECK(g.find("delete_everything") == std::string::npos);
+    // both call forms are in it: the template's XML tags and the bracketed pair
+    const ToolCallTags& t = tool_call_tags();
+    CHECK(g.find(s(t.fn_open)) != std::string::npos);       // `<function=` literal in GBNF
+    CHECK(g.find("\"" + d2_open() + "\"") != std::string::npos);
+    CHECK(g.find("\"" + d2_args() + "\"") != std::string::npos);
+    // parallel true and false differ (the repeated call becomes a repetition)
+    CHECK(generate_dory2_tool_grammar(two_tools(), true) != generate_dory2_tool_grammar(two_tools(), false));
+}
+
+TEST(toolgrammar_dory2_no_tools_no_grammar_and_two_triggers) {
+    CHECK(generate_dory2_tool_grammar({}).empty());
+    const std::vector<std::string> trig = dory2_tool_grammar_triggers();
+    CHECK_EQ(trig.size(), size_t(2));
+    if (trig.size() == 2) {
+        CHECK_EQ(trig[0], s(tool_call_tags().open));
+        CHECK_EQ(trig[1], d2_open());
+    }
+}
+
+TEST(toolgrammar_dory2_refuses_a_non_object_schema) {
+    ToolSpec bad;
+    bad.name       = "f";
+    bad.parameters = nlohmann::json::parse(R"({"type":"string"})");
+    bool threw     = false;
+    try {
+        (void)generate_dory2_tool_grammar({ bad });
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    CHECK(threw);
+    ToolSpec none;   // no parameters at all: an object with none, not an error
+    none.name = "g";
+    CHECK(!generate_dory2_tool_grammar({ none }).empty());
+}
+
+TEST(toolgrammar_dory2_grammar_refuses_an_empty_tool_name) {
+    ToolSpec bad;
+    bad.name       = "";
+    bad.parameters = nlohmann::json::parse(R"({"type":"object"})");
+    bool threw     = false;
+    try {
+        (void)generate_dory2_tool_grammar({ bad });
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    CHECK(threw);
+}
+
+#ifdef ARCINT_LLAMA
+namespace {
+// The Dory 2.0 grammar cases run on libllama's grammar engine, as the block above
+// does: a local helper because the earlier namespace is closed by its #endif.
+struct D2GrammarRun { bool accepted = false, complete = false; };
+D2GrammarRun run_d2_grammar(const std::string& gbnf, const std::string& text) {
+    D2GrammarRun  out;
+    llama_grammar* g = llama_grammar_init_impl(nullptr, gbnf.c_str(), "root", false, nullptr, 0, nullptr, 0);
+    if (g == nullptr) {
+        t::fail(__FILE__, __LINE__, "libllama refused the generated Dory 2.0 grammar");
+        return out;
+    }
+    try {
+        llama_grammar_accept_str(*g, text);
+        out.accepted = true;
+        out.complete = std::any_of(g->stacks.begin(), g->stacks.end(), [](const auto& st) { return st.empty(); });
+    } catch (const std::exception&) {
+    }
+    llama_grammar_free_impl(g);
+    return out;
+}
+}  // namespace
+
+TEST(toolgrammar_llama_dory2_accepts_the_bracketed_call_and_the_xml_call) {
+    const std::string g = generate_dory2_tool_grammar(two_tools());
+    // the bracketed form: kDory2ToolCalls NAME kDory2Args {schema object}
+    const D2GrammarRun r = run_d2_grammar(g, d2_open() + "get_weather" + d2_args() + R"({"city":"Berlin"})");
+    CHECK(r.accepted);
+    CHECK(r.complete);
+    // the object's declared optional parameter after the required one
+    CHECK(run_d2_grammar(g, d2_open() + "get_weather" + d2_args() + R"({"city":"Berlin","units":"celsius"})").complete);
+    // the template's own XML call form, unchanged
+    const D2GrammarRun x = run_d2_grammar(g, call("get_weather", { { "city", "Berlin" } }));
+    CHECK(x.accepted);
+    CHECK(x.complete);
+    // both in one turn (parallel): either order is accepted
+    CHECK(run_d2_grammar(g, d2_open() + "get_weather" + d2_args() + R"({"city":"A"})" + "\n" +
+                              call("run_query", { { "sql", "SELECT 1" }, { "limit", "10" } })).complete);
+    CHECK(run_d2_grammar(g, call("get_weather", { { "city", "A" } }) + "\n" +
+                              d2_open() + "get_weather" + d2_args() + R"({"city":"B"})").complete);
+}
+
+TEST(toolgrammar_llama_dory2_refuses_malformed_bracketed_calls) {
+    const std::string g = generate_dory2_tool_grammar(two_tools());
+    // an undeclared function
+    CHECK(!run_d2_grammar(g, d2_open() + "delete_everything" + d2_args() + "{}").accepted);
+    // a required parameter missing
+    CHECK(!run_d2_grammar(g, d2_open() + "get_weather" + d2_args() + "{}").accepted);
+    CHECK(!run_d2_grammar(g, d2_open() + "get_weather" + d2_args() + R"({"units":"celsius"})").accepted);
+    // an undeclared parameter
+    CHECK(!run_d2_grammar(g, d2_open() + "get_weather" + d2_args() + R"({"town":"Berlin"})").accepted);
+    // wrong JSON type for the declared schema (city is a string)
+    CHECK(!run_d2_grammar(g, d2_open() + "get_weather" + d2_args() + R"({"city":42})").accepted);
+    // an enum value outside the list (units: celsius | fahrenheit)
+    CHECK(!run_d2_grammar(g, d2_open() + "get_weather" + d2_args() + R"({"city":"A","units":"kelvin"})").accepted);
+    // the args marker missing: the name is not a call
+    const std::string noargs = d2_open() + "get_weather" + R"({"city":"Berlin"})";
+    CHECK(!run_d2_grammar(g, noargs).complete);
+    // an unterminated object: legal so far, the grammar cannot end there
+    const std::string full = d2_open() + "get_weather" + d2_args() + R"({"city":"Berlin"})";
+    const D2GrammarRun cut = run_d2_grammar(g, full.substr(0, full.size() - 1));
+    CHECK(!cut.complete);
+}
+
+TEST(toolgrammar_llama_dory2_parallel_follows_the_request) {
+    const std::string one = d2_open() + "get_weather" + d2_args() + R"({"city":"A"})";
+    const std::string two = one + "\n" + one;
+    CHECK(run_d2_grammar(generate_dory2_tool_grammar(two_tools(), true), two).complete);
+    CHECK(!run_d2_grammar(generate_dory2_tool_grammar(two_tools(), false), two).accepted);
+}
+#endif

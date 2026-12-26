@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <ggml.h>
 #include <memory>
 #include <stdexcept>
@@ -210,6 +211,30 @@ std::unique_ptr<LlamaSpec> make_llama_dspark(llama_model* model_dft, llama_conte
                                              int n_ubatch, int threads, double min_p, bool kv_unified,
                                              const std::string& kv_k, const std::string& kv_v, int shortlist,
                                              bool shortlist_given, const std::string& probe_path, std::string& err);
+
+// Neutrino-2 EAGLE-3 v2 NF4 drafter (llama_model_is_eagle3_v2, patch 0621):
+// 3-layer causal drafter sharing target FV51 embeddings and LM head (fast
+// sub-vocab t1||t0 when d2t is present), stepping aside above max_draft_ctx.
+std::unique_ptr<LlamaSpec> make_llama_eagle3_v2(llama_model* model_dft, llama_context* ctx_tgt, int& n_draft,
+                                                int n_seq, int n_ubatch, int threads, double min_p, bool kv_unified,
+                                                const std::string& kv_k, const std::string& kv_v, std::string& err);
+
+// Standalone lossless CPU N-gram copy-lookup drafter (zero VRAM).
+std::unique_ptr<LlamaSpec> make_llama_copy_lookup(llama_context* ctx_tgt, int n_draft, int n_seq, int ngram,
+                                                  int min_hit, std::string& err);
+
+// Hybrid overlay: tries CPU N-gram copy-lookup first; misses delegate to `inner`.
+std::unique_ptr<LlamaSpec> make_llama_copy_lookup_overlay(std::unique_ptr<LlamaSpec> inner, int inner_n_draft,
+                                                          int copy_max, int n_seq, int ngram, int min_hit);
+
+// Dory 2.0 self-speculative loop decoding (TQ #454, patch 0622): drafts at
+// `draft_loops` (default 1) on scratch sequence `seq_dft = n_seq` via zero-copy
+// KV / copy-on-write recurrent seq_cp, frees `seq_dft`, then verifies `1 + N`
+// tokens on the lane at its target loop count (`target_loops_fn(seq)`) with
+// rs_replay rollback. Steps aside cleanly when target_loops <= draft_loops.
+std::unique_ptr<LlamaSpec> make_llama_dory_loop_draft(llama_context* ctx_tgt, int n_draft, int draft_loops,
+                                                      int n_seq, double min_p,
+                                                      std::function<int(int)> target_loops_fn, std::string& err);
 
 }  // namespace lgc
 

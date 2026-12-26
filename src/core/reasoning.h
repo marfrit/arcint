@@ -163,6 +163,18 @@ private:
     enum class HmStage : unsigned char { Header, BodyReasoning, BodyContent, BodyCall, Plain };
     HmStage hm_stage_ = HmStage::Header;
 
+    // Muse Glimmer writes an assistant turn as recipient-framed message blocks:
+    // `[<|start|>assistant] to=<recipient><|message|>body<|eom|>` (and `<|eot|>`
+    // on the final block). `to=self` routes to reasoning_content; `to=commentary`,
+    // `to=user`, and tool-call blocks route to content with framing stripped so
+    // the ATEM tool-call parser reads `<atem:function_calls>` blocks cleanly.
+    Step mg_push(std::string_view piece, int token_id);
+    Step mg_flush();
+    std::string mg_buf_;
+    enum class MgStage : unsigned char { Header, BodyReasoning, BodyContent, Plain };
+    MgStage mg_stage_      = MgStage::Header;
+    bool    mg_after_block_ = false;
+
 };
 
 // The non-streaming split driven by the same (piece, id) sequence the streamer

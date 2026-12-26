@@ -96,9 +96,41 @@ inline constexpr std::string_view kHarmonyCall = "<" "|call" "|>";
 inline constexpr std::string_view kHarmonyAnalysisOpen =
     "<" "|chan" "nel|>" "analy" "sis" "<" "|mes" "sage|>";
 
+// Muse Glimmer's message-block framing and ATEM XML tool-call tags. An assistant
+// turn opens on the generation prompt's header and writes one or more framed
+// blocks, each naming a recipient (`self` for private reasoning, `commentary` or
+// `user` for visible text, or a tool name), followed by the content marker, the
+// body, and the message closer (or the turn closer on the final block). Tool
+// calls live inside the ATEM wrapper with invoke and parameter elements.
+inline constexpr std::string_view kMuseStart       = "<" "|star" "t|>";
+inline constexpr std::string_view kMuseMessage     = "<" "|mes" "sage|>";
+inline constexpr std::string_view kMuseEom         = "<" "|eo" "m|>";
+inline constexpr std::string_view kMuseEot         = "<" "|eo" "t|>";
+inline constexpr std::string_view kMuseTo          = "to" "=";
+inline constexpr std::string_view kMuseToSelf      = "to=se" "lf";
+inline constexpr std::string_view kMuseSelfOpen    = "to=se" "lf" "<" "|mes" "sage|>";
+inline constexpr std::string_view kAtemCallsOpen   = "<atem:func" "tion_calls>";
+inline constexpr std::string_view kAtemCallsClose  = "</atem:func" "tion_calls>";
+inline constexpr std::string_view kAtemInvokeOpen  = "<atem:inv" "oke";
+inline constexpr std::string_view kAtemInvokeClose = "</atem:inv" "oke>";
+inline constexpr std::string_view kAtemParamOpen   = "<atem:para" "meter";
+inline constexpr std::string_view kAtemParamClose  = "</atem:para" "meter>";
+
 // ChatML's turn framing: the start-of-turn and end-of-turn markers.
 inline constexpr std::string_view kTurnStart = "<" "|im_" "start" "|>";
 inline constexpr std::string_view kTurnEnd   = "<" "|im_" "end" "|>";
+
+// Dory 2.0's ChatML framing and its bracketed alternative call form. The turn
+// markers are nTurnStart / kTurnEnd; the same file teaches Qwen3-Coder's XML
+// call (kOpen/kClose above, from core/toolcall.cpp's table) and its own
+// `kDory2ToolCalls` / `kDory2Args` form (the Mistral family's spelling, which the
+// vocabulary carries as one special token each: `kDory2ToolCalls` is id 9 of the
+// 131,072 tokens read out of Dory2.0-4B-BF16.gguf; `kDory2Args` is ordinary text
+// there, not one token). Built from parts like the rest of this table.
+inline constexpr std::string_view kDory2ToolCalls = "[" "TOOL_" "CALLS]";
+inline constexpr std::string_view kDory2Args      = "[" "ARGS" "]";
+inline constexpr std::string_view kDory2ToolResponseOpen  = "<" "tool_" "response>";
+inline constexpr std::string_view kDory2ToolResponseClose = "</" "tool_" "response>";
 
 }  // namespace markers
 }  // namespace lgc

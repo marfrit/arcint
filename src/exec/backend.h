@@ -217,13 +217,15 @@ struct ModelStatus {
     std::string pooling;
     bool        dflash_enabled = false;   // --llama-dflash-gguf: the DFlash2 or DSpark drafter loaded
     int         dflash_drafts  = 0;       // its drafts a verify: --llama-dflash capped by its block
-    std::string dflash_kind;              // "dflash2" or "dspark" (Inkling 2's Markov drafter); empty when none
+    std::string dflash_kind;              // "dflash2", "dspark" (Inkling 2), or "eagle3_v2" (Neutrino-2); empty when none
     uint64_t    weights_bytes = 0;
     // A Dory model (core/dory.h): the loop count and recurrent KV mode that serve, each with
     // where it came from, and the physical and executed layer counts. present is false for
     // every other model and the stub, which /props prints as null.
-    bool       dory_present = false;
+    bool       dory_present          = false;
     DoryServed dory;
+    int        dory_loop_draft       = 0;   // --llama-dory-loop-draft N (0: off)
+    int        dory_loop_draft_loops = 0;   // --llama-dory-loop-draft-loops D (0 when off)
 
     // The looped 27B (arch qwen35_loop, contrib/llama.cpp 0414-0422): the pass count the context
     // runs, the file's ceiling (loop.max_passes), the passes its cache rows cover and the count it
@@ -234,6 +236,35 @@ struct ModelStatus {
     bool loop_present          = false;
     int    loop_passes = 0, loop_passes_max = 0, loop_passes_reserved = 0, loop_passes_file = 0;
     int    loop_state_rows     = 0;
+
+    // Nanbeige 4.3 3B (arch 'nanbeige', the pin's looped trunk, contrib/llama.cpp 0618): the loop
+    // count and block count the file declares, the KV layers they imply (core/nanbeige.h: one
+    // slot per execution layer) and the norm flag the graph runs. present is false for every
+    // other model and for the stub, which /props prints as null.
+    bool nanbeige_present     = false;
+    int  nanbeige_loops       = 0;
+    int  nanbeige_block_count = 0;
+    int  nanbeige_kv_layers   = 0;
+    bool nanbeige_skip_norm   = false;
+
+    // Neutrino-2 (arch 'inkling2_loop' with fv51=true, contrib/llama.cpp 0616/0617):
+    // the fv51 flag, the loop geometry the file declares, the KV (execution) layers
+    // they imply (core/neutrino2.h: the prelude and coda once, the core once per
+    // pass - 48 for the bundled file's 24 blocks at 3 passes over core [6, 18)),
+    // the sliding-window / full-attention split of those layers, the window the
+    // SWA layers keep and the model's default thinking budget (the reference
+    // server's effort-scaled table at medium). present is false for every other
+    // model and for the stub, which /props prints as null.
+    bool neutrino2_present      = false;
+    int  neutrino2_block_count  = 0;
+    int  neutrino2_loop_start   = 0;
+    int  neutrino2_loop_end     = 0;
+    int  neutrino2_loop_passes  = 0;
+    int  neutrino2_kv_layers    = 0;
+    int  neutrino2_swa_layers   = 0;
+    int  neutrino2_full_layers  = 0;
+    int  neutrino2_swa_window   = 0;
+    int  neutrino2_think_budget = 0;
 
     // The KV precision actually served, as --llama-kv set it ("f16", "q8_0",
     // "q8_0:q4_0"; config.h's llama_kv_dtype): /props reads this instead of

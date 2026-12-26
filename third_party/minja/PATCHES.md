@@ -140,3 +140,35 @@ stable) and is always case-sensitive (its FIXME); the signature is followed,
 the semantics are Jinja2's. The reserved template-context keys
 (`core/chat.cpp`) now name `sort`, and `float`, which its 2026-11-22 entry added
 without reserving. Tests: `tests/test_qwen4_template.cpp`.
+
+## `sameas` test, `unique(case_sensitive=)`, and `replace` filter (2026-12-22)
+
+`minja.hpp`, `Parser::parseLogicalCompare`, `BinaryOpExpr`, and `Context::builtins`
+(`unique`, `replace`): Muse Glimmer 1.5's `chat_template` uses `d is not sameas false` /
+`mfn.defer_loading is sameas false` (namespace tool deferral),
+`rt.names | unique(case_sensitive=true)` (valid recipients list), and
+`value | string | replace(...)` (`esc`/`esc_header`/`esc_attr`). Without `sameas`
+the template fails to parse at model load; without `replace` as a filter every
+render throws `Value is not callable: null`; without `case_sensitive` every tool
+render throws `Named argument case_sensitive not found for function unique`.
+
+`sameas` checks strict type and value identity (`false is sameas false` is true;
+`0 is sameas false` and `none is sameas false` are false). `unique` accepts
+`case_sensitive` (default false, ASCII-lowercased string keys as in Jinja2; true
+compares values directly). `replace` exposes `replace(s, old, new, count=none)`
+matching Jinja2's filter, and is added to `reserved_template_context_key`
+(`core/chat.cpp`). In `chat-template.hpp`, the tool-call capability probe also
+recognizes `name="argument_needle"` (ATEM XML parameter attributes) so
+`supports_tool_calls`, `requires_object_arguments`, `supports_parallel_tool_calls`,
+and `supports_tool_responses` report accurately on Muse Glimmer templates.
+Tests: `tests/test_muse_glimmer.cpp`.
+
+## Postfix chaining after call expressions (2026-12-26)
+
+`minja.hpp`, `Parser::parseItem`: the postfix loop handled `[...]` and `.attr`/`.method(...)`,
+and only after the loop parsed a single trailing `(...)` as `CallExpr`. Any attribute access,
+method call, or subscript chained onto the result of a function or macro call — such as
+`visible_text(message.content).startswith('<tool_response>')` in Nanbeige 4.3 3B's embedded
+`chat_template` — left `.startswith(...)` unparsed and threw `Expected comma in tuple` at
+model load. Moving `(` into the postfix loop lets `.attr`, `.method(...)`, `[idx]`, and `(...)`
+chain in any order after calls, matching Jinja2. Tests: `tests/test_minja_in.cpp`.

@@ -24,6 +24,30 @@ constexpr int kDoryMaxLoops = 4;   // libllama's cap (patch 0108)
 
 inline bool dory_kv_mode_valid(std::string_view m) { return m == "per_loop" || m == "last_loop"; }
 
+// dory2 ('dory2', Dory 2.0 4B): a looped hybrid GDP + NoPE attention + ReLU2 model with 52
+// physical blocks (14 input, 24 recurrent, 14 output), pattern M*- (M = GDP, * = attention,
+// - = MLP). The recurrent segment runs `loops` times (1..4), so libllama executes
+// 14 + 24*loops + 14 layers (52/76/100/124). Attention KV is shared only in last_loop mode
+// (layer count 6); in per_loop it grows per loop (2 + 3*k + 1 -> 6/9/12/15). GDP recurrent + conv
+// state stays per-loop in both modes (6 + 11*k + 6 -> 23/34/45/56 layers, ~900 KiB/layer/slot).
+inline bool dory_arch(std::string_view arch) { return arch == "dory" || arch == "dory2"; }
+inline bool dory2_arch(std::string_view arch) { return arch == "dory2"; }
+
+// Per-request explicit loop override (`extra_body.vllm_xargs.num_loops` or
+// `chat_template_kwargs.num_loops`), 1..max_loops. An override wins over the effort mapping.
+// `present` and `is_int` come from the request parser (JSON integer only); 1..max_loops is
+// checked by dory_override_loops, which fills `loops` on success or returns the refusal text.
+struct DoryLoopOverride {
+    bool        present = false;
+    bool        is_int  = false;
+    long long   value   = 0;
+};
+
+// Validate a num_loops override value against `max_loops`: JSON integer only (bool/string/float
+// refused), 1..max_loops. Empty text = valid, caller reads `value`. 0/negative/above max is refused
+// with a text naming 'num_loops' and the served range.
+std::string dory_override_loops(int present_is_int, long long value, int max_loops, int& loops);
+
 // What the operator asked for (--llama-dory-loops, --llama-dory-kv); 0 and empty
 // are "the file's own".
 struct DoryOptions {
@@ -48,12 +72,14 @@ std::string dory_option_refusal(std::string_view arch, bool mtp, bool dflash, bo
 
 // The GGUF's own metadata, read from the loaded model; 0 / empty = absent.
 struct DoryGguf {
+    std::string arch = "dory";   // "dory" or "dory2"
     int         n_input     = 0;
     int         n_recurrent = 0;
     int         n_output    = 0;
     int         loops       = 0;
+    int         max_loops   = 0;   // dory2.loop_conditioning.max_loops (the trained ceiling; dory1 has none = 4)
     std::string kv_mode;
-    std::string pattern;   // dory.layer_pattern: one of S (sliding attention), * (global attention), - (MLP) a physical block
+    std::string pattern;   // dory.layer_pattern: dory1 one of S/*/-; dory2 one of M (GDP), * (attention), - (MLP)
 };
 
 // What serves, and where each value came from ("flag", "gguf", or "default":
@@ -64,8 +90,8 @@ struct DoryServed {
     std::string loops_source;
     std::string kv_source;
     int         physical_layers = 0;
-    // the layers a request at the unit's own count executes (16 + 40 * loops + 16); reported on /props
-    // and in the boot line, and the same with the flag off as before it existed
+    // the layers a request at the unit's own count executes (dory1: 16 + 40 * loops + 16; dory2:
+    // 14 + 24 * loops + 14); reported on /props and in the boot line
     int         executed_layers = 0;
     // the layers of the tables libllama built (llama_model_n_layer): at --llama-dory-max-loops N those
     // of N loops, whatever count a request runs. Equal to executed_layers with the flag off. Sizing and
@@ -76,6 +102,11 @@ struct DoryServed {
     // and output segments, and the recurrent segment's attention blocks once per loop (per_loop) or once
     // (last_loop). Derived from the pattern here and counted again from the built graph after the load.
     int         kv_layers = 0;
+    // dory2 only: GDP recurrent + conv state layers, one per-loop state cell (23/34/45/56 at 1..4
+    // loops); 0 on dory1.
+    int         gdp_state_layers = 0;
+    // dory2 only: which dory family served ("dory" or "dory2"); empty on other arches.
+    std::string arch = "";
 };
 
 // The seven reasoning-effort names the map knows, exact and case-sensitive (the chat template reads the
@@ -88,6 +119,21 @@ constexpr const char* kDoryEffortNames = "none, off, minimal, low, medium, high,
 // A level that is not one of the seven names (any other case included) gives 0: the caller decides
 // what that means (the request path refuses it). `unit_loops` is --llama-dory-loops or the file's count.
 int dory_loops_for_effort(std::string_view effort, int unit_loops, int max_loops);
+
+// dory2 effort-to-loop: none/off/minimal -> 1; low -> 1 or 2 (2 when unit_loops >= 2, else 1);
+// medium -> 2; high/xhigh -> 4, capped at max_loops (never below 1). Unknown level -> 0.
+int dory2_loops_for_effort(std::string_view effort, int unit_loops, int max_loops);
+
+// The map as /props prints it for dory2 (same fixed order and unset rule as dory_effort_map).
+std::vector<std::pair<std::string, int>> dory2_effort_map(int unit_loops, int max_loops,
+                                                           std::string_view unit_default_effort = {});
+
+// The decision for one dory2 request: explicit num_loops override (when present and valid) wins
+// over the effective effort. `override` is the request's override descriptor (dory_override_loops
+// fills `loops` when present); when present and invalid, or effort present and invalid, `loops` = 0
+// and the error text is returned. Neither present: unit_loops.
+std::string dory2_request_loops(const DoryLoopOverride& ov, bool present, bool is_string,
+                                std::string_view level, int unit_loops, int max_loops, int& loops);
 
 // The count a request runs at: GenerationInput::dory_loops, where 0 means the unit's own count
 // (a request that carries none, /v1/completions, the flag off).
@@ -252,6 +298,59 @@ std::string dory_forecast_line(const DoryCardForecast& f, std::uint64_t card_byt
 // 197,888 (201,728), the next allocation being 198,144 cells (201,984).
 std::string dory_fit_warning(const DoryCardForecast& f, std::uint64_t card_bytes, std::int64_t tokens, int kv_layers,
                              std::string_view k_type, std::string_view v_type);
+
+// dory2's card forecast: same structure as dory_card_forecast, plus the GDP state term
+// (`gdp_bytes` = dory2_gdp_state_bytes, which libllama places in the card's RS buffer). Adds no new
+// measured constant: the A770's Dory1.0 constants stand in for the backend term, and the state term
+// is the arithmetic over libllama's own RS line format.
+struct Dory2CardForecast {
+    std::uint64_t weights = 0;
+    std::uint64_t kv      = 0;
+    std::uint64_t gdp     = 0;
+    std::uint64_t compute = 0;
+    std::uint64_t backend = 0;
+    std::uint64_t total() const { return weights + kv + gdp + compute + backend; }
+};
+
+// The dory2 KV bytes: attention KV layers (6 last_loop, 2+3k+1 per_loop) of 8 KV heads x 128 head
+// dim; the GDP state is carried separately by dory2_gdp_state_bytes. Same arithmetic as
+// dory_kv_bytes, named for the dory2 geometry.
+std::uint64_t dory2_kv_bytes(int kv_layers, int n_kv_heads, int head_dim, std::int64_t tokens,
+                             std::string_view k_type, std::string_view v_type);
+std::uint64_t dory2_compute_bytes(std::int64_t mask_cells, int n_ubatch);
+
+struct Dory2StartForecast {
+    std::int64_t     cells      = 0;
+    std::int64_t     mask_cells = 0;
+    Dory2CardForecast card;
+};
+Dory2StartForecast dory2_start_forecast(std::uint64_t weights_on_card, int kv_layers, int gdp_layers,
+                                        int slots, std::string_view k_type, std::string_view v_type,
+                                        std::int64_t pool, int lanes, bool unified,
+                                        std::int64_t reserve_cells, int n_ubatch);
+// The dory2 forecast line/warning: same contract as dory_forecast_line / dory_fit_warning, with
+// the GDP state term named.
+std::string dory2_forecast_line(const Dory2CardForecast& f, std::uint64_t card_bytes, int n_ubatch,
+                                bool weights_from_load);
+std::string dory2_fit_warning(const Dory2CardForecast& f, std::uint64_t card_bytes, std::int64_t tokens,
+                              int kv_layers, int gdp_layers, int slots, std::string_view k_type,
+                              std::string_view v_type);
+
+// dory2's boot line: same shape as dory_boot_line, with the GDP state layers named too.
+// e.g. "dory2: loops 4 (gguf), per request up to 4, recurrent KV per_loop (gguf), 52 blocks, 124
+// layers executed, 15 KV cache layers, 45 GDP state layers"
+std::string dory2_boot_line(const DoryServed& s);
+
+// dory2's recurrent+conv GDP state bytes for `gdp_layers` layers over `slots` state slots, at f32
+// (libllama's R (f32) / S (f32)). Every GDP layer's state is S_k=64, S_v=32, H_k=8, H_v=96, m=3,
+// conv_dim = 3*3072 + 4*512 = 11264, d_conv=4: R (d_conv-1)*conv_dim = 3*11264 = 33,792 floats
+// (135,168 bytes) + S 64*32*96 = 196,608 floats (786,432 bytes) = 921,600 bytes = 900 KiB a layer
+// a slot (measured-here: libllama's RS buffer lines, Dory2.0 4 loops per_loop 56 GDP layers = 49.22
+// MiB; 23 layers 20.21 MiB).
+constexpr std::uint64_t kDory2GdpStateBytesPerLayer = (3ull * 3072ull + 4ull * 512ull) * 3ull * 4ull + 64ull * 32ull * 96ull * 4ull;
+inline std::uint64_t dory2_gdp_state_bytes(int gdp_layers, int slots) {
+    return kDory2GdpStateBytesPerLayer * static_cast<std::uint64_t>(gdp_layers) * static_cast<std::uint64_t>(slots);
+}
 
 // The boot line: "loops 4 (gguf), recurrent KV per_loop (gguf), 72 blocks, 192 layers executed".
 std::string dory_boot_line(const DoryServed& s);

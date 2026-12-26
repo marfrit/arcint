@@ -145,6 +145,14 @@ struct Config {
                                                        // a DFlash2 drafter refuses an explicit nonzero one at the load
     std::string llama_dflash_shortlist_probe;  // --llama-dflash-shortlist-probe FILE: a line a verified DSpark draft (0243; empty: off)
     bool        llama_dflash_on() const { return !llama_dflash_gguf.empty(); }
+    // --llama-copy-lookup N: lossless CPU N-gram copy-lookup drafter (0: off,
+    // 1..96 max verbatim tokens verified per step; zero VRAM). Works standalone
+    // on any model or as a fast-path overlay ahead of --llama-dflash-gguf /
+    // --llama-mtp during verbatim code edits (nanowire.sh, 2026-12-25).
+    int         llama_copy_lookup       = 0;
+    int         llama_copy_lookup_ngram = 4;
+    int         llama_copy_lookup_min   = 0;   // 0 = auto (4 when overlaying another drafter, 1 standalone)
+    bool        llama_copy_lookup_min_given = false;
     // --llama-reserve-cells N: the compute buffers are reserved for a prompt
     // ubatch at N cache cells instead of the whole context, and a prompt chunk
     // deeper in the cache takes smaller ubatches to stay inside them (contrib
@@ -233,17 +241,26 @@ struct Config {
     // 0023). Two cards need K: there is no automatic split.
     std::vector<std::string> llama_devices;
     int llama_layer_split = 0;
-    // Dory (a looped nGPT, architecture 'dory'; core/dory.h): --llama-dory-loops N
+    // Dory (looped nGPT 'dory' and hybrid GDP 'dory2'; core/dory.h): --llama-dory-loops N
     // runs the recurrent blocks N times (1 to 4) and --llama-dory-kv per_loop|last_loop
     // picks the recurrent blocks' KV layout. 0 and empty serve the GGUF's own values;
     // either one is reported at load and in /props with where it came from.
     int         llama_dory_loops = 0;
     std::string llama_dory_kv;
-    // --llama-dory-max-loops N (contrib/llama.cpp 0118): a request may run 1 to N loops, chosen by its
+    // --llama-dory-max-loops N (contrib/llama.cpp 0118, extended to dory2 by 0615): a request may run
+    // 1 to N loops, chosen by its
     // reasoning effort (core/dory.h dory_loops_for_effort); --llama-dory-loops stays the count of a request
     // that names none (or the unit's default effort's). 0: off, every request runs the unit's
     // count. Needs the last_loop recurrent KV (--llama-dory-kv, or the file's own).
     int         llama_dory_max_loops = 0;
+    // --llama-dory-loop-draft N (Dory 2.0 self-speculative loop decoding, TQ #454):
+    // draft N tokens (1..8; 0 = off, default) at --llama-dory-loop-draft-loops D
+    // (default 1) on a scratch sequence and verify in one batched pass at the lane's
+    // target loop count (2..4), rolling back rejected KV + GDP state via rs_replay.
+    int         llama_dory_loop_draft             = 0;
+    int         llama_dory_loop_draft_loops       = 1;
+    bool        llama_dory_loop_draft_loops_given = false;
+    double      llama_dory_loop_draft_min_p       = 0.0;
     // --llama-qwen35-loop-passes N (the looped 27B, arch 'qwen35_loop'; the loop series 0414-0422): run the
     // trunk's core blocks N times per token, the pass count of the whole context (1 to 4 served; the
     // engine's own maximum and reserved count are read at the load, exec/backend_llama.cpp). 0: the file's
@@ -466,6 +483,9 @@ struct Config {
 
     bool show_help    = false;
     bool show_version = false;
+    // --check-levers: the lever check mode's report on stdout, then exit (TQ
+    // #302). Read-only and device-free: no model, no card, no default changed.
+    bool check_levers = false;
 };
 
 struct ArgParse {

@@ -75,7 +75,7 @@ engines, and their source is the design reference (operator rule,
   prefill streaming (`code`; paper arXiv 2608.16157).
 - **Infernix** (`~/src/Infernix-ref`), CUDA Flash-Next on one GPU: a global
   LFRU expert cache, layer-walk prefill, a shared prefix cache
-  (`docs/campaigns/research-infernix.md` (on the `qfndev` branch)).
+  (`docs/campaigns/research-infernix.md` (on tag `qfndev-history`)).
 - **llama.cpp** itself (CUDA and Vulkan backends for kernel shapes, its
   server for checkpoints and slot batching), **NInfer** (`~/src/ninfer`;
   dense models fully resident on one GPU), **vllm-xpu-kernels** and
@@ -84,7 +84,7 @@ engines, and their source is the design reference (operator rule,
 An arcint measurement counts against a reference technique only if it tested
 the reference's mechanism; a conflict between a reference mechanism and an
 invariant here goes to the operator, priced. The audit that applies this
-rule to the record is `docs/campaigns/research-reference-audit.md` (on the `qfndev` branch).
+rule to the record is `docs/campaigns/research-reference-audit.md` (on tag `qfndev-history`).
 
 ### 1.1 When llama.cpp has to change: smallest sufficient divergence
 
@@ -102,7 +102,7 @@ Moving the pin is a procedure, not an event: survey upstream, port the
 series one commit at a time, run the op suites on both cards, the patches'
 own red cases, KL as served and the three services
 (`contrib/llama.cpp/README.md`, "Moving the pin"; the move of 2026-10-15 is
-`docs/campaigns/research-upstream-llama-2026-10.md` (on the `qfndev` branch)).
+`docs/campaigns/research-upstream-llama-2026-10.md` (on tag `qfndev-history`)).
 
 ## 2. Target constraints
 
@@ -417,6 +417,84 @@ measured on 2026-11-07.
   is 0 with the folded vectors and 0.0080 with the norms dropped, against 0.0090
   for a control that moves every layer's output by one ulp: this model's rounding
   floor, the same as the A770's 0.0091 against the CPU. On the cards (`measured-here`, 2026-11-07, served, a 5.9k-token prompt and a 400-token greedy decode, base = the build without the fold, 2 loops q8_0:q4_0): decode 28.6 -> 39.1 t/s on the B60 and 19.1 -> 28.5 on the A770; KL against the CPU running the PR graph is unchanged within 0.0004 nats at 2 loops f16 (B60 0.00787 -> 0.00787, A770 0.00796 -> 0.00792; `contrib/llama.cpp/README.md`, sections 0113 and 0114).
+
+- **Dory 2.0-4B** (`dory2`, NVIDIA-Nemotron-Labs-Dory2.0-4B, admitted 2026-12-25 at tier `runs`
+  until the card gate TQ #453; contrib/llama.cpp patches 0614 and 0615; `src/core/dory.h`).
+  `code`, read from the GGUF's metadata: 52 physical blocks (14 input, 24 recurrent, 14 output),
+  pattern `M*-` (M = GDP, `*` = NoPE attention, `-` = ReLU^2 MLP), 3072 wide, 24 query heads over
+  8 KV heads, key length 128, vocabulary 131,072, `dory2.loop_conditioning.max_loops` 4, and the
+  24 recurrent blocks run `dory2.num_loops` times over the same weights. `llama_model_n_layer`
+  reports the executed count (52/76/100/124 at 1..4 loops), so admission matches the physical 52
+  (`llama_model_n_layer_physical`) and an executed count is refused with no identity. The same
+  `--llama-dory-loops`, `--llama-dory-kv` and `--llama-dory-max-loops` flags serve it, reaching
+  libllama as the metadata overrides `dory2.num_loops` and `dory2.recurrent_kv_cache_mode`. Refused
+  at start as for Dory1.0: `--llama-mtp`, `--llama-dflash-gguf`, `--llama-layer-split`, the dory
+  flags on any other architecture, and `--mmproj`/`--tts` with the per-request flag. Unlike
+  Dory1.0, `--llama-dory-max-loops` accepts `per_loop` too: the attention KV layers are 6
+  (`last_loop`) or 2 + 3k + 1 = 6/9/12/15 (`per_loop`), while the GDP recurrent+conv state layers
+  stay per-loop in both modes at 6 + 11k + 6 = 23/34/45/56 (~900 KiB a layer a slot at f32, `code`:
+  `dory2_gdp_state_bytes`; `measured-here` from libllama's RS buffer lines on the BF16 file:
+  49.22 MiB at 56 layers, 20.21 MiB at 23). Per-request loop control on dory2: the effort map
+  (none/off/minimal 1; low is 2 when the unit's count >= 2 else 1; medium 2; high/xhigh 4, capped
+  at max_loops) AND an explicit `num_loops` override from `extra_body.vllm_xargs.num_loops` or
+  `chat_template_kwargs.num_loops` (JSON integer only, 1..max_loops, wins over effort), with the
+  same per-lane loop tracking and automatic re-prefill on a count change (`dory_prepare_locked`).
+  The memory forecast adds the GDP state term (`dory2_start_forecast`, `dory2_forecast_line`,
+  `dory2_fit_warning`) and `dory2_boot_line` names both cache layer counts. `/props` `dory` carries
+  `arch` (`dory2`), `loops`/`loops_source`, `max_loops`, `recurrent_kv`/`recurrent_kv_source`,
+  `physical_layers` (52), `executed_layers` (14+24k+14), `kv_cache_layers`, `gdp_state_layers`
+  and the dory2 `effort_loops` map (`code`, `tests/test_dory2.cpp`, `tests/test_props.cpp`;
+  card rows owed, TQ #453).
+
+  **Chat template, reasoning and tool calls** (TQ #452). `code`: the GGUF's
+  template byte for byte (10,152 bytes, sha256 82753bef…, the same text Dory1.0-4B
+  ships; vendored under `third_party/model-templates/dory2-4b/`) and its token
+  table: ChatML framing (the turn markers of `core/markers.h`), the plain think
+  pair (the same pair; see `core/markers.h`) with the generation prompt opening the block when thinking is on and the
+  bare pair with no layout when off, the template's `enable_thinking`,
+  `medium_effort` (last user turn gets `\n\n{reasoning effort: efficient}`) and
+  `truncate_history_thinking` switches, and a tools block in `<tools>`. The model
+  speaks `ChatDialect::Dory2` (`src/core/dialect.h`, admitted as Dory2_0_4B at tier
+  `runs` until TQ #453; `dialect_from_template` reads the template's own
+  signature, so Dory1.0's identical template gets it too). `template_context`
+  maps `reasoning_effort` onto the template's three modes: off/none ->
+  `enable_thinking=false` + `medium_effort=false`; minimal/low/medium -> thinking on
+  with `medium_effort=true`; high/xhigh -> thinking on, `medium_effort=false`;
+  explicit chat_template_kwargs win, and `preserve_thinking` translates to
+  `truncate_history_thinking=!preserve_thinking`. Tool calls parse the template's
+  Qwen3-Coder XML form (the `tool_call_tags()` tags) and the vocabulary's
+  bracketed `kDory2ToolCalls` NAME `kDory2Args` `{json}` form (the markers of
+  `core/markers.h`, kDory2ToolCalls is one special token, id 9), both
+  in one turn in text order, with streaming hold-back at either opener
+  (`parse_dory2_tool_calls`, `tests/test_toolcall.cpp`) and a lazy tool-call
+  grammar covering both (`generate_dory2_tool_grammar`, `LlamaToolGrammar`; the
+  `--tool-grammar` lever stays off and refused on the runs tier). Renderer
+  material and gateway token mode stay off for this dialect (the gateway parser
+  knows the Qwen form only, as for Gemma 4/Inkling/Muse Glimmer). Cell-level
+  evidence: `tests/test_chat_render.cpp` (goldens rendered from the template file),
+  `tests/test_reasoning.cpp`, `tests/test_toolcall.cpp`, `tests/test_toolgrammar.cpp`,
+  `tests/test_admission.cpp`, `tests/test_dory2.cpp`; no card row.
+
+- **Nanbeige 4.3-3B** (`nanbeige`, Nanbeige4.3-3B, admitted 2026-12-26 at tier `runs`
+  until the card gate TQ #470; contrib/llama.cpp patch 0618; `src/core/nanbeige.h`).
+  `code`, read from the GGUF's metadata: 22 physical blocks, 3072 wide, 48 query heads over
+  8 KV heads, key length 128, vocabulary 166,144, and the 22 blocks run `nanbeige.num_loops`
+  (2 in the shipped file) passes over the same weights, each pass with its own KV slot
+  (`cache_layer_idx = loop_idx * block_count + layer_idx`, `code`: the pin's
+  `src/models/nanbeige.cpp` against the model's `modeling_nanbeige.py`). The engine expands
+  `n_layer_all = block_count * num_loops` before it allocates, so `llama_model_n_layer` reports
+  the executed count (44 at 2 loops) and admission matches the physical 22
+  (`llama_model_n_layer_physical`, patch 0616's override), as for dory2 and inkling2_loop; a load
+  whose built layers are not `block_count` / `block_count * num_loops` is refused
+  (`nanbeige_check_loaded`, never a quiet unlooped serve at half the KV). `output_norm` lands at
+  the end of every loop when `nanbeige.skip_loop_final_norm` is false or absent, and once after
+  the last loop when true; `tests/test_nanbeige.cpp` checks both routes, the multi-step KV decode
+  and the tied output against a reference implementation of the same graph on synthetic
+  all-f32 fixtures (`tools/nanbeige-fixture.py`). `/props` `nanbeige` carries `loops`,
+  `physical_blocks`, `kv_cache_layers` and `skip_loop_final_norm` (`code`,
+  `tests/test_nanbeige.cpp`, `tests/test_props.cpp`, `tests/test_admission.cpp`; card rows owed,
+  TQ #470; the BF16/Q4_K_M/Q6_K/Q8_0 files are on data at
+  `/rpool/models/gguf/nanbeige4.3-3b/`).
 
 | service | model | architecture | served file | card |
 |---|---|---|---|---|
@@ -832,13 +910,13 @@ the page cache: an IQ3_XXS "28 t/s" was warm pages, 4-5 t/s from ZFS,
   Recurrent state and checkpoints stay per lane. Flash-Next's indexed memory
   refuses windows. The production agent runs one lane: the two-lane test drive
   of 2026-10-08 ended because a lane slowed with the other's pool fill before
-  0026 (`docs/campaigns/lanes-agent-subagent.md` (on the `qfndev` branch)).
+  0026 (`docs/campaigns/lanes-agent-subagent.md` (on tag `qfndev-history`)).
 - **Two cards** (`--device GPU.0,GPU.1 --llama-layer-split K`): layers
   [0, K) on the first card, [K, n_layer) and the output head on the second,
   each card with its own KV, recurrent state and expert cache
   (`--llama-expert-cache A,B`), after Strata's layer split. Flash-Next at
   131,072 tokens: 21.7 t/s split at layer 36 against 19.8 on the B60 alone
-  (`measured-here`, 0.7.0; `docs/campaigns/layer-split-two-cards.md` (on the `qfndev` branch)). Not
+  (`measured-here`, 0.7.0; `docs/campaigns/layer-split-two-cards.md` (on tag `qfndev-history`)). Not
   a production configuration.
 
 ### 3.11 The image service
@@ -1189,7 +1267,7 @@ drifts by up to 0.3 % (prefill) and 1 % (decode) over a day (§5).
 The agent's decode, not in the release gate: 38.9 / 25.6 / 16.6 / 13.5 t/s
 at 4k / 55k / 130k / 200k prompt tokens, 59.2 on a code answer and 33.0 on
 prose (MTP 5 at 212,992 tokens, the 1.0.0 series, `measured-here`,
-2026-10-16, `docs/campaigns/dflash2-agent.md` on the `qfndev` branch; the
+2026-10-16, `docs/campaigns/dflash2-agent.md` on tag `qfndev-history`; the
 unit runs 245,760). The
 writer: 25.2 t/s short, 18.2 at 16k
 (0.5.8).
@@ -1326,7 +1404,7 @@ unit switch.
 
 The pin move's step 3 (every patch's red case and the KL arms on the new
 base) was done in 0.8.1 (`contrib/llama.cpp/README.md`, "Moving the pin").
-Upstream's open work that meets the series (`docs/campaigns/research-upstream-llama-2026-10.md` (on the `qfndev` branch)):
+Upstream's open work that meets the series (`docs/campaigns/research-upstream-llama-2026-10.md` (on tag `qfndev-history`)):
 the OpenCL backend split into per-op files (#29354, the natural shape for
 upstreaming), #30345 (supersedes 0010), #26631 (MUL_MAT_ID id -1), #30539
 (OpenCL declining tensors above the device's largest allocation: check
@@ -1380,7 +1458,7 @@ too, so the row count alone does not explain the 0/10; where the verifies
 fall in the text differs between the drafters. Not attributed further
 (open). Opt-in: the agent unit keeps MTP 5 at 245,760 tokens (operator,
 2026-10-16). The legs are `tests/dflash/legs.sh`
-(`docs/campaigns/dflash2-agent.md`, on the `qfndev` branch).
+(`docs/campaigns/dflash2-agent.md`, on tag `qfndev-history`).
 
 **What 1.9.6 adds, and what it leaves open.** The drafter now reads the
 target's layer inputs where the target produced them: the target keeps its

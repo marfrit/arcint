@@ -606,7 +606,7 @@ private:
     int            slot_ = -1;
 
     json output_     = json::array();
-    // docs/campaigns/feyntalk.md "Stored output_ids" (on the qfndev branch): every segment drive hands out, for the turn's ids
+    // docs/campaigns/feyntalk.md "Stored output_ids" (on tag qfndev-history): every segment drive hands out, for the turn's ids
     std::vector<std::pair<std::string, int>> pieces_;
     int  next_index_ = 0;
 
@@ -793,8 +793,8 @@ bool Stream::run(const Context& ctx, int slot) {
                            // Same hold-back as stream_chat, so a marker
                            // straddling two pieces never goes out, and a call
                            // block's own framing never goes out either.
-                           const size_t scan_from =
-                               streamed_ >= kToolOpen.size() ? streamed_ - kToolOpen.size() + 1 : 0;
+                           const size_t overlap  = tool_call_scan_overlap(prep_.dialect, kToolOpen);
+                           const size_t scan_from = streamed_ >= overlap + 1 ? streamed_ - overlap : 0;
                            const size_t marker =
                                tool_call_hold_point(content_, scan_from, prep_.dialect,
                                                     tool_open_text_);

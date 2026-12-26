@@ -22,7 +22,8 @@ enum class SpecStateKind : uint32_t {
     DflashWindow = 2,   // the DFlash2 drafter's sliding-window K/V (llama_state_seq_get_data_ext, PARTIAL_ONLY)
     // the DSpark drafter's: [u64 window bytes][its windowed layers' K/V, PARTIAL_ONLY][the Markov
     // context ring's rows before n_tokens, exec/dspark_ring.h DsparkRing::save]
-    DsparkWindowRing = 3,
+    DsparkWindowRing   = 3,
+    Eagle3V2WindowRing = 4,
 };
 
 constexpr uint32_t kSpecStateMagic  = 0x53505341;   // "ASPS"

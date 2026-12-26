@@ -1,0 +1,1610 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Wed, 23 Dec 2026 17:15:00 +0100
+Subject: [PATCH] opencl: 0605 - arcwell direct NVMe->VRAM P2P DMA loader and expert-cache fill
+
+Integrates the arcwell kernel module (/dev/arcwell) into ggml-opencl,
+llama-model-loader, and llama-expert-cache for zero-bounce NVMe->VRAM P2P DMA
+on Intel Arc GPUs:
+
+- ggml/src/ggml-opencl/ggml-opencl-arcwell.{h,cpp}:
+  - Auto-probes /dev/arcwell and /sys/module/arcwell/parameters/{arc_bdf,bdev_path},
+    matching the OpenCL device via CL_DEVICE_PCI_BUS_INFO_KHR and opening its
+    DRM render node via /dev/dri/by-path/pci-<bdf>-render.
+  - Verifies kernel UAPI compatibility via AW_IOC_STATS; gracefully falls back
+    to the host path on non-matching GPUs, non-NVMe filesystems (e.g. ZFS), or
+    when GGML_OPENCL_ARCWELL=0.
+  - Allocates a reusable host-visible Xe VRAM staging BO (DRM_IOCTL_XE_GEM_CREATE),
+    exports it via PRIME dma-buf, registers it with AW_IOC_MAP_BUFFER asserting
+    AW_MAP_F_REQUIRE_P2P (never bounces through host RAM), and imports it into
+    OpenCL via clCreateBufferWithProperties(CL_EXTERNAL_MEMORY_HANDLE_DMA_BUF_KHR).
+  - Resolves file extents via FS_IOC_FIEMAP + /sys/dev/block/<maj>:<min>/start
+    and submits batched 4 KiB-aligned NVMe->VRAM transfers via AW_IOC_READ_BATCH,
+    verifying AW_IOC_STATS via_host_bounce delta == 0.
+  - Releases the staging BO in ggml_cl_arcwell_finish() after load completes.
+- ggml/src/ggml-opencl/ggml-opencl.cpp:
+  - Routes GPU-converted SoA/quantized tensors (Q4_K, Q5_K, Q6_K, Q8_0, Q4_0,
+    MXFP4, BF16, etc.) through existing OpenCL conversion kernels off the
+    P2P-populated cl_mem via thread-local g_cl_arcwell_preloaded; copies plain
+    tensors directly into extra->data_device.
+  - Exports ggml_backend_opencl_arcwell_{set_tensor_from_file,fill_slices_from_file,finish}
+    via ggml_backend_opencl_reg_get_proc_address.
+- src/llama-model-loader.cpp:
+  - Direct-loads eligible OpenCL weight tensors from file via arcwell before
+    host mmap/read_buf; calls arcwell_finish on each device after load.
+- src/llama-expert-cache.cpp:
+  - Uses batched arcwell_fill_slices_from_file to populate card-side VRAM
+    expert cache slots straight from NVMe; calls arcwell_finish after fill.
+
+Verified live on dirac (Arc Pro B70, 0000:0f:00.0, /dev/nvme0n1):
+- 100% bit-exact match vs host load across Q4_K, Q6_K, Q8_0, MXFP4, BF16, F32
+  and batched 6-slice expert-cache fill (with zero slot and non-4KiB offsets).
+- Full llama_model_load_from_file on /flash-model/df3-gguf/stock-q8_0.gguf:
+  49/49 weight tensors (0.39 GiB) loaded via P2P DMA, via_host_bounce=0,
+  fallbacks=0, buffers_live=0 after finish.
+- Negative fallback verified on non-NVMe fd and non-arcwell GPU (B60).
+
+Co-Authored-By: caasi (Antigravity) <noreply@example.invalid>
+
+diff --git a/ggml/src/ggml-opencl/CMakeLists.txt b/ggml/src/ggml-opencl/CMakeLists.txt
+index 444c911..6bb1b09 100644
+--- a/ggml/src/ggml-opencl/CMakeLists.txt
++++ b/ggml/src/ggml-opencl/CMakeLists.txt
+@@ -9,6 +9,8 @@ ggml_add_backend_library(${TARGET_NAME}
+                          cl-program-cache.h
+                          ggml-opencl-miss-cpu.cpp
+                          ggml-opencl-miss-cpu.h
++                         ggml-opencl-arcwell.cpp
++                         ggml-opencl-arcwell.h
+                          ../../include/ggml-opencl.h)
+ target_link_libraries(${TARGET_NAME} PRIVATE ${OpenCL_LIBRARIES})
+ target_include_directories(${TARGET_NAME} PRIVATE ${OpenCL_INCLUDE_DIRS})
+diff --git a/ggml/src/ggml-opencl/ggml-opencl-arcwell.cpp b/ggml/src/ggml-opencl/ggml-opencl-arcwell.cpp
+new file mode 100644
+index 0000000..c29aed2
+--- /dev/null
++++ b/ggml/src/ggml-opencl/ggml-opencl-arcwell.cpp
+@@ -0,0 +1,915 @@
++#include "ggml-opencl-arcwell.h"
++#include "ggml-impl.h"
++
++#if defined(__linux__) && defined(__has_include)
++#  if __has_include(<drm/xe_drm.h>) && __has_include(<linux/fiemap.h>)
++#    define GGML_CL_ARCWELL_LINUX 1
++#  endif
++#endif
++
++#ifndef GGML_CL_ARCWELL_LINUX
++
++ggml_cl_arcwell * ggml_cl_arcwell_create(cl_platform_id, cl_device_id, cl_context) { return nullptr; }
++void ggml_cl_arcwell_destroy(ggml_cl_arcwell *) {}
++void ggml_cl_arcwell_finish(ggml_cl_arcwell *) {}
++ggml_cl_arcwell_stats ggml_cl_arcwell_get_stats(const ggml_cl_arcwell *) { return {}; }
++bool ggml_cl_arcwell_read_to_cl_mem(ggml_cl_arcwell *, cl_command_queue, int, uint64_t, size_t, cl_mem *) { return false; }
++bool ggml_cl_arcwell_copy_to_cl_mem(ggml_cl_arcwell *, cl_command_queue, int, uint64_t, size_t, cl_mem, size_t) { return false; }
++bool ggml_cl_arcwell_read_slices_to_cl_mem(ggml_cl_arcwell *, cl_command_queue, int, const uint64_t *, const int32_t *, size_t, size_t, cl_mem *) { return false; }
++
++#else
++
++#include <CL/cl_ext.h>
++#include <drm/drm.h>
++#include <drm/xe_drm.h>
++#include <linux/fiemap.h>
++#include <linux/fs.h>
++#include <linux/ioctl.h>
++#include <linux/types.h>
++
++#include <algorithm>
++#include <cerrno>
++#include <chrono>
++#include <climits>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fcntl.h>
++#include <mutex>
++#include <string>
++#include <sys/ioctl.h>
++#include <sys/stat.h>
++#include <sys/sysmacros.h>
++#include <unistd.h>
++#include <unordered_map>
++#include <vector>
++
++#ifndef CL_DEVICE_PCI_BUS_INFO_KHR
++#define CL_DEVICE_PCI_BUS_INFO_KHR 0x410F
++#endif
++#ifndef CL_EXTERNAL_MEMORY_HANDLE_DMA_BUF_KHR
++#define CL_EXTERNAL_MEMORY_HANDLE_DMA_BUF_KHR 0x2067
++#endif
++
++namespace {
++
++struct pci_bus_info_khr {
++    cl_uint pci_domain;
++    cl_uint pci_bus;
++    cl_uint pci_device;
++    cl_uint pci_function;
++};
++
++using acq_ext_mem_fn = cl_int (CL_API_CALL *)(
++    cl_command_queue, cl_uint, const cl_mem *, cl_uint, const cl_event *, cl_event *);
++using rel_ext_mem_fn = cl_int (CL_API_CALL *)(
++    cl_command_queue, cl_uint, const cl_mem *, cl_uint, const cl_event *, cl_event *);
++
++// Self-contained arcwell UAPI (exact match to arcwell stub/include/aw_uapi.h).
++constexpr uint32_t AW_IOC_MAGIC          = 'W';
++constexpr uint32_t AW_BUF_DMABUF         = 2;
++constexpr uint32_t AW_MAP_F_REQUIRE_P2P  = 1u << 0;
++constexpr uint32_t AW_BATCH_MAX_REQS     = 256;
++
++struct aw_ioc_map_buffer {
++    __u64 in_handle;
++    __u32 in_source;
++    __u32 in_length;
++    __u32 out_handle;
++    __u32 out_flags;
++};
++
++struct aw_ioc_read_blocks {
++    __u64 in_buffer_handle;
++    __u64 in_start_block;
++    __u64 in_block_count;
++    __u64 in_dest_offset;
++    __u32 in_flags;
++    __u32 _pad;
++    __u64 out_bytes;
++    __u32 out_segments;
++    __u32 _pad2;
++};
++
++struct aw_ioc_read_batch {
++    __u64 in_requests;
++    __u32 in_count;
++    __u32 in_flags;
++    __u64 out_bytes;
++    __u32 out_completed;
++    __u32 out_err_index;
++    __s32 out_err;
++    __u32 _pad;
++};
++
++struct aw_ioc_stats {
++    __u64 reads;
++    __u64 bytes;
++    __u64 us_total;
++    __u32 via_host_bounce;
++    __u32 segments;
++    __u32 buffers_live;
++    __u32 buffers_peak;
++    __u64 batches;
++    __u64 batch_reads;
++    __u32 max_inflight;
++    __u32 batches_inflight;
++};
++
++static_assert(sizeof(aw_ioc_map_buffer) == 24, "aw_ioc_map_buffer ABI mismatch");
++static_assert(sizeof(aw_ioc_read_blocks) == 56, "aw_ioc_read_blocks ABI mismatch");
++static_assert(sizeof(aw_ioc_read_batch) == 40, "aw_ioc_read_batch ABI mismatch");
++static_assert(sizeof(aw_ioc_stats) == 64, "aw_ioc_stats ABI mismatch");
++
++#define AW_IOC_MAP_BUFFER    _IOWR(AW_IOC_MAGIC, 1, aw_ioc_map_buffer)
++#define AW_IOC_READ_BLOCKS   _IOWR(AW_IOC_MAGIC, 2, aw_ioc_read_blocks)
++#define AW_IOC_STATS         _IOR(AW_IOC_MAGIC,  3, aw_ioc_stats)
++#define AW_IOC_UNMAP_BUFFER  _IOW(AW_IOC_MAGIC,  4, __u32)
++#define AW_IOC_READ_BATCH    _IOWR(AW_IOC_MAGIC, 5, aw_ioc_read_batch)
++
++static std::string read_sysfs_line(const char * path) {
++    FILE * f = fopen(path, "r");
++    if (!f) {
++        return {};
++    }
++    char buf[256] = {};
++    const char * ok = fgets(buf, sizeof(buf), f);
++    fclose(f);
++    if (!ok) {
++        return {};
++    }
++    std::string s(buf);
++    while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) {
++        s.pop_back();
++    }
++    return s;
++}
++
++static std::string lower_ascii(std::string s) {
++    for (char & c : s) {
++        if (c >= 'A' && c <= 'Z') {
++            c = static_cast<char>(c - 'A' + 'a');
++        }
++    }
++    return s;
++}
++
++static std::string path_basename(const std::string & p) {
++    const size_t pos = p.find_last_of('/');
++    return pos == std::string::npos ? p : p.substr(pos + 1);
++}
++
++static std::string path_dirname(const std::string & p) {
++    const size_t pos = p.find_last_of('/');
++    return pos == std::string::npos ? std::string() : p.substr(0, pos);
++}
++
++struct fd_cache_key {
++    dev_t dev;
++    ino_t ino;
++    bool operator==(const fd_cache_key & o) const { return dev == o.dev && ino == o.ino; }
++};
++
++struct fd_cache_hash {
++    size_t operator()(const fd_cache_key & k) const {
++        return std::hash<uint64_t>{}(static_cast<uint64_t>(k.dev)) ^
++               (std::hash<uint64_t>{}(static_cast<uint64_t>(k.ino)) << 1);
++    }
++};
++
++struct fd_eligibility {
++    bool     eligible = false;
++    uint64_t part_start_sector = 0;
++    uint64_t file_size = 0;
++};
++
++constexpr size_t   AW_PAGE_SIZE      = 4096;
++constexpr size_t   AW_BO_ALIGN       = 65536;
++constexpr size_t   AW_MIN_STAGE      = 16u << 20;   // 16 MiB
++constexpr size_t   AW_DEFAULT_MAX_ST = 512u << 20;  // 512 MiB
++constexpr size_t   AW_MAX_ST_CAP     = 2048u << 20; // 2 GiB (aw_ioc_map_buffer.in_length is u32)
++constexpr size_t   AW_CHUNK_COPY     = 64u << 20;   // 64 MiB chunk for plain copies
++constexpr uint64_t AW_MAX_REQ_BYTES  = 16ULL << 20; // 16 MiB per NVMe req for queue depth
++
++constexpr uint32_t FIEMAP_BAD_FLAGS =
++    FIEMAP_EXTENT_UNKNOWN |
++    FIEMAP_EXTENT_DELALLOC |
++    FIEMAP_EXTENT_ENCODED |
++    FIEMAP_EXTENT_DATA_INLINE |
++    FIEMAP_EXTENT_UNWRITTEN |
++    FIEMAP_EXTENT_NOT_ALIGNED;
++
++} // namespace
++
++struct ggml_cl_arcwell {
++    std::mutex     mu;
++    cl_context     cl_ctx    = nullptr;
++    acq_ext_mem_fn acq_fn    = nullptr;
++    rel_ext_mem_fn rel_fn    = nullptr;
++    int            aw_fd     = -1;
++    int            drm_fd    = -1;
++    std::string    arc_bdf;
++    std::string    bdev_base;
++    size_t         max_stage = AW_DEFAULT_MAX_ST;
++    size_t         mem_align = 128;
++
++    // Reusable Xe VRAM BO registered with arcwell and imported into OpenCL.
++    uint32_t       bo_handle    = 0;
++    int            dmabuf_fd    = -1;
++    uint32_t       aw_handle    = 0;
++    cl_mem         staging_cl   = nullptr;
++    size_t         staging_size = 0;
++
++    std::unordered_map<fd_cache_key, fd_eligibility, fd_cache_hash> fd_cache;
++    ggml_cl_arcwell_stats stats;
++
++    void release_staging_locked() {
++        if (staging_cl) {
++            clReleaseMemObject(staging_cl);
++            staging_cl = nullptr;
++        }
++        if (aw_handle != 0 && aw_fd >= 0) {
++            __u32 h = aw_handle;
++            ioctl(aw_fd, AW_IOC_UNMAP_BUFFER, &h);
++            aw_handle = 0;
++        }
++        if (dmabuf_fd >= 0) {
++            close(dmabuf_fd);
++            dmabuf_fd = -1;
++        }
++        if (bo_handle != 0 && drm_fd >= 0) {
++            drm_gem_close gc = {};
++            gc.handle = bo_handle;
++            ioctl(drm_fd, DRM_IOCTL_GEM_CLOSE, &gc);
++            bo_handle = 0;
++        }
++        staging_size = 0;
++    }
++
++    bool ensure_staging_locked(size_t need_bytes) {
++        if (need_bytes > max_stage) {
++            return false;
++        }
++        size_t want = std::max(need_bytes, AW_MIN_STAGE);
++        want = (want + AW_BO_ALIGN - 1) & ~(AW_BO_ALIGN - 1);
++        if (want > max_stage) {
++            want = max_stage & ~(AW_BO_ALIGN - 1);
++        }
++        if (staging_cl != nullptr && staging_size >= need_bytes) {
++            return true;
++        }
++        release_staging_locked();
++
++        drm_xe_gem_create bo = {};
++        bo.size        = want;
++        bo.placement   = 1u << DRM_XE_MEM_REGION_CLASS_VRAM;
++        bo.flags       = DRM_XE_GEM_CREATE_FLAG_NEEDS_VISIBLE_VRAM;
++        bo.cpu_caching = DRM_XE_GEM_CPU_CACHING_WC;
++        if (ioctl(drm_fd, DRM_IOCTL_XE_GEM_CREATE, &bo) < 0) {
++            GGML_LOG_WARN("ggml_opencl: arcwell XE_GEM_CREATE(%.1f MiB) failed: %s\n",
++                          want / 1048576.0, strerror(errno));
++            return false;
++        }
++        bo_handle = bo.handle;
++
++        drm_prime_handle prime = {};
++        prime.handle = bo_handle;
++        prime.flags  = O_RDWR | O_CLOEXEC;
++        if (ioctl(drm_fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &prime) < 0) {
++            GGML_LOG_WARN("ggml_opencl: arcwell PRIME_HANDLE_TO_FD failed: %s\n", strerror(errno));
++            release_staging_locked();
++            return false;
++        }
++        dmabuf_fd = prime.fd;
++
++        aw_ioc_map_buffer mb = {};
++        mb.in_handle = static_cast<__u64>(dmabuf_fd);
++        mb.in_source = AW_BUF_DMABUF;
++        mb.in_length = static_cast<__u32>(want);
++        if (ioctl(aw_fd, AW_IOC_MAP_BUFFER, &mb) < 0) {
++            GGML_LOG_WARN("ggml_opencl: arcwell AW_IOC_MAP_BUFFER(%.1f MiB) failed: %s\n",
++                          want / 1048576.0, strerror(errno));
++            release_staging_locked();
++            return false;
++        }
++        aw_handle = mb.out_handle;
++        if (!(mb.out_flags & AW_MAP_F_REQUIRE_P2P)) {
++            GGML_LOG_WARN("ggml_opencl: arcwell mapping was not P2P — refusing host bounce\n");
++            release_staging_locked();
++            return false;
++        }
++
++        cl_mem_properties props[] = {
++            static_cast<cl_mem_properties>(CL_EXTERNAL_MEMORY_HANDLE_DMA_BUF_KHR),
++            static_cast<cl_mem_properties>(dmabuf_fd),
++            0,
++        };
++        cl_int err = CL_SUCCESS;
++        staging_cl = clCreateBufferWithProperties(cl_ctx, props, CL_MEM_READ_ONLY, want, nullptr, &err);
++        if (!staging_cl || err != CL_SUCCESS) {
++            GGML_LOG_WARN("ggml_opencl: arcwell clCreateBufferWithProperties(DMA_BUF) failed: %d\n", err);
++            release_staging_locked();
++            return false;
++        }
++        staging_size = want;
++        return true;
++    }
++
++    bool check_fd_locked(int fd, fd_eligibility * out) {
++        struct stat st = {};
++        if (fd < 0 || fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)) {
++            return false;
++        }
++        fd_cache_key key{st.st_dev, st.st_ino};
++        auto it = fd_cache.find(key);
++        if (it != fd_cache.end()) {
++            *out = it->second;
++            return out->eligible;
++        }
++
++        fd_eligibility el;
++        el.file_size = static_cast<uint64_t>(st.st_size);
++
++        const unsigned maj = major(st.st_dev);
++        const unsigned min_ = minor(st.st_dev);
++        char sys_blk[128];
++        snprintf(sys_blk, sizeof(sys_blk), "/sys/dev/block/%u:%u", maj, min_);
++
++        char resolved[PATH_MAX];
++        if (realpath(sys_blk, resolved) != nullptr) {
++            const std::string rpath(resolved);
++            const std::string base   = path_basename(rpath);
++            const std::string parent = path_basename(path_dirname(rpath));
++            if (base == bdev_base || parent == bdev_base) {
++                char start_path[160];
++                snprintf(start_path, sizeof(start_path), "/sys/dev/block/%u:%u/start", maj, min_);
++                const std::string start_s = read_sysfs_line(start_path);
++                if (!start_s.empty()) {
++                    char * end = nullptr;
++                    unsigned long long sec = strtoull(start_s.c_str(), &end, 10);
++                    if (end != start_s.c_str() && *end == '\0') {
++                        el.part_start_sector = static_cast<uint64_t>(sec);
++                        el.eligible = true;
++                    }
++                } else if (base == bdev_base) {
++                    el.part_start_sector = 0;
++                    el.eligible = true;
++                }
++            }
++        }
++
++        fd_cache[key] = el;
++        *out = el;
++        return el.eligible;
++    }
++
++    // Append AW_IOC_READ_BATCH requests covering [file_off, file_off + dma_len)
++    // landing at `dest_bo_off` inside staging BO.
++    // arcwell requires page-aligned (4 KiB) destination offset and byte length.
++    bool append_extents_locked(
++        int                               fd,
++        uint64_t                          part_start_sec,
++        uint64_t                          file_off,
++        uint64_t                          dma_len,
++        uint64_t                          dest_bo_off,
++        std::vector<aw_ioc_read_blocks> & reqs) const
++    {
++        if ((file_off & (AW_PAGE_SIZE - 1)) != 0 ||
++            (dest_bo_off & (AW_PAGE_SIZE - 1)) != 0 ||
++            (dma_len & (AW_PAGE_SIZE - 1)) != 0 || dma_len == 0) {
++            return false;
++        }
++
++        constexpr uint32_t kExtPerCall = 128;
++        std::vector<uint8_t> fm_buf(sizeof(struct fiemap) + kExtPerCall * sizeof(struct fiemap_extent));
++
++        uint64_t cur = file_off;
++        const uint64_t end = file_off + dma_len;
++        uint64_t cur_dest = dest_bo_off;
++
++        while (cur < end) {
++            memset(fm_buf.data(), 0, fm_buf.size());
++            auto * fm = reinterpret_cast<struct fiemap *>(fm_buf.data());
++            fm->fm_start        = cur;
++            fm->fm_length       = end - cur;
++            fm->fm_flags        = FIEMAP_FLAG_SYNC;
++            fm->fm_extent_count = kExtPerCall;
++
++            if (ioctl(fd, FS_IOC_FIEMAP, fm) < 0) {
++                return false;
++            }
++            if (fm->fm_mapped_extents == 0) {
++                return false;
++            }
++
++            bool advanced = false;
++            for (uint32_t i = 0; i < fm->fm_mapped_extents && cur < end; ++i) {
++                const auto & ex = fm->fm_extents[i];
++                if (ex.fe_flags & FIEMAP_BAD_FLAGS) {
++                    return false;
++                }
++                if (ex.fe_logical > cur) {
++                    return false; // sparse hole
++                }
++                if (ex.fe_logical + ex.fe_length <= cur) {
++                    continue;
++                }
++                const uint64_t delta   = cur - ex.fe_logical;
++                const uint64_t avail   = ex.fe_length - delta;
++                uint64_t       take    = std::min(avail, end - cur);
++                uint64_t       phys    = ex.fe_physical + delta;
++
++                if ((phys & 511ULL) != 0 || (take & (AW_PAGE_SIZE - 1)) != 0 || (cur_dest & (AW_PAGE_SIZE - 1)) != 0) {
++                    return false;
++                }
++
++                while (take > 0) {
++                    const uint64_t piece = std::min(take, AW_MAX_REQ_BYTES);
++                    aw_ioc_read_blocks r = {};
++                    r.in_buffer_handle = aw_handle;
++                    r.in_start_block   = part_start_sec + (phys >> 9);
++                    r.in_block_count   = piece >> 9;
++                    r.in_dest_offset   = cur_dest;
++                    reqs.push_back(r);
++
++                    phys     += piece;
++                    cur      += piece;
++                    cur_dest += piece;
++                    take     -= piece;
++                    advanced  = true;
++                }
++            }
++            if (!advanced) {
++                return false;
++            }
++        }
++        return true;
++    }
++
++    bool submit_and_wait_locked(std::vector<aw_ioc_read_blocks> & reqs, uint64_t * out_dma_us) {
++        if (reqs.empty()) {
++            return true;
++        }
++        aw_ioc_stats st_before = {};
++        ioctl(aw_fd, AW_IOC_STATS, &st_before);
++
++        const auto t0 = std::chrono::steady_clock::now();
++        size_t pos = 0;
++        while (pos < reqs.size()) {
++            const uint32_t n = static_cast<uint32_t>(std::min<size_t>(AW_BATCH_MAX_REQS, reqs.size() - pos));
++            aw_ioc_read_batch rb = {};
++            rb.in_requests = reinterpret_cast<__u64>(reqs.data() + pos);
++            rb.in_count    = n;
++            rb.in_flags    = 0;
++            if (ioctl(aw_fd, AW_IOC_READ_BATCH, &rb) < 0 || rb.out_err != 0 || rb.out_completed != n) {
++                GGML_LOG_WARN("ggml_opencl: arcwell AW_IOC_READ_BATCH(n=%u) failed: errno=%d out_err=%d completed=%u\n",
++                              n, errno, rb.out_err, rb.out_completed);
++                return false;
++            }
++            pos += n;
++        }
++        const auto t1 = std::chrono::steady_clock::now();
++        if (out_dma_us) {
++            *out_dma_us += static_cast<uint64_t>(
++                std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
++        }
++
++        aw_ioc_stats st_after = {};
++        if (ioctl(aw_fd, AW_IOC_STATS, &st_after) == 0) {
++            const uint64_t db = st_after.via_host_bounce >= st_before.via_host_bounce
++                                    ? (st_after.via_host_bounce - st_before.via_host_bounce)
++                                    : 0;
++            stats.bounce_delta += db;
++            if (db != 0) {
++                GGML_LOG_WARN("ggml_opencl: arcwell via_host_bounce incremented by %llu!\n",
++                              static_cast<unsigned long long>(db));
++                return false;
++            }
++        }
++        return true;
++    }
++
++    bool acquire_ext(cl_command_queue queue) const {
++        if (!acq_fn) {
++            return true;
++        }
++        return acq_fn(queue, 1, &staging_cl, 0, nullptr, nullptr) == CL_SUCCESS;
++    }
++
++    void release_ext(cl_command_queue queue) const {
++        if (rel_fn) {
++            rel_fn(queue, 1, &staging_cl, 0, nullptr, nullptr);
++        }
++    }
++};
++
++ggml_cl_arcwell * ggml_cl_arcwell_create(cl_platform_id platform, cl_device_id device, cl_context context) {
++    const char * env = getenv("GGML_OPENCL_ARCWELL");
++    if (env != nullptr && atoi(env) == 0) {
++        return nullptr;
++    }
++
++    const char * aw_dev_path = getenv("GGML_OPENCL_ARCWELL_DEV");
++    if (!aw_dev_path || !aw_dev_path[0]) {
++        aw_dev_path = "/dev/arcwell";
++    }
++    struct stat aw_st = {};
++    if (stat(aw_dev_path, &aw_st) < 0 || !S_ISCHR(aw_st.st_mode)) {
++        return nullptr;
++    }
++
++    const std::string mod_bdf  = lower_ascii(read_sysfs_line("/sys/module/arcwell/parameters/arc_bdf"));
++    const std::string mod_bdev = read_sysfs_line("/sys/module/arcwell/parameters/bdev_path");
++    if (mod_bdf.empty() || mod_bdev.empty()) {
++        return nullptr;
++    }
++
++    pci_bus_info_khr pci = {};
++    if (clGetDeviceInfo(device, CL_DEVICE_PCI_BUS_INFO_KHR, sizeof(pci), &pci, nullptr) != CL_SUCCESS) {
++        return nullptr;
++    }
++    char dev_bdf_buf[32];
++    snprintf(dev_bdf_buf, sizeof(dev_bdf_buf), "%04x:%02x:%02x.%x",
++             pci.pci_domain, pci.pci_bus, pci.pci_device, pci.pci_function);
++    const std::string dev_bdf = lower_ascii(dev_bdf_buf);
++    if (dev_bdf != mod_bdf) {
++        GGML_LOG_INFO("ggml_opencl: arcwell is bound to %s; device %s uses host path\n",
++                      mod_bdf.c_str(), dev_bdf.c_str());
++        return nullptr;
++    }
++
++    std::string drm_path;
++    if (const char * env_drm = getenv("GGML_OPENCL_ARCWELL_DRM"); env_drm && env_drm[0]) {
++        drm_path = env_drm;
++    } else {
++        drm_path = "/dev/dri/by-path/pci-" + dev_bdf + "-render";
++    }
++
++    int aw_fd = open(aw_dev_path, O_RDWR | O_CLOEXEC);
++    if (aw_fd < 0) {
++        GGML_LOG_INFO("ggml_opencl: arcwell open(%s) failed (%s); using host path\n",
++                      aw_dev_path, strerror(errno));
++        return nullptr;
++    }
++    // Sanity-check kernel ABI compatibility before enabling.
++    aw_ioc_stats probe_st = {};
++    if (ioctl(aw_fd, AW_IOC_STATS, &probe_st) < 0) {
++        GGML_LOG_WARN("ggml_opencl: arcwell AW_IOC_STATS failed (%s); ABI mismatch, using host path\n",
++                      strerror(errno));
++        close(aw_fd);
++        return nullptr;
++    }
++
++    int drm_fd = open(drm_path.c_str(), O_RDWR | O_CLOEXEC);
++    if (drm_fd < 0) {
++        GGML_LOG_INFO("ggml_opencl: arcwell open(%s) failed (%s); using host path\n",
++                      drm_path.c_str(), strerror(errno));
++        close(aw_fd);
++        return nullptr;
++    }
++
++    auto * aw = new ggml_cl_arcwell();
++    aw->cl_ctx    = context;
++    aw->aw_fd     = aw_fd;
++    aw->drm_fd    = drm_fd;
++    aw->arc_bdf   = dev_bdf;
++    aw->bdev_base = path_basename(mod_bdev);
++    aw->acq_fn    = reinterpret_cast<acq_ext_mem_fn>(
++        clGetExtensionFunctionAddressForPlatform(platform, "clEnqueueAcquireExternalMemObjectsKHR"));
++    aw->rel_fn    = reinterpret_cast<rel_ext_mem_fn>(
++        clGetExtensionFunctionAddressForPlatform(platform, "clEnqueueReleaseExternalMemObjectsKHR"));
++
++    cl_uint align_bits = 1024;
++    if (clGetDeviceInfo(device, CL_DEVICE_MEM_BASE_ADDR_ALIGN, sizeof(align_bits), &align_bits, nullptr) == CL_SUCCESS &&
++        align_bits >= 8) {
++        aw->mem_align = static_cast<size_t>(align_bits / 8);
++    }
++
++    if (const char * ms = getenv("GGML_OPENCL_ARCWELL_MAX_STAGE_MIB"); ms && atoi(ms) >= 16) {
++        const size_t req = static_cast<size_t>(atoi(ms)) << 20;
++        aw->max_stage = std::min(req, AW_MAX_ST_CAP);
++    }
++
++    GGML_LOG_INFO("ggml_opencl: arcwell P2P NVMe->VRAM enabled on %s (%s -> %s, max_stage=%zu MiB)\n",
++                  dev_bdf.c_str(), mod_bdev.c_str(), drm_path.c_str(), aw->max_stage >> 20);
++    return aw;
++}
++
++void ggml_cl_arcwell_destroy(ggml_cl_arcwell * aw) {
++    if (!aw) {
++        return;
++    }
++    {
++        std::lock_guard<std::mutex> lk(aw->mu);
++        aw->release_staging_locked();
++        if (aw->drm_fd >= 0) {
++            close(aw->drm_fd);
++            aw->drm_fd = -1;
++        }
++        if (aw->aw_fd >= 0) {
++            close(aw->aw_fd);
++            aw->aw_fd = -1;
++        }
++    }
++    delete aw;
++}
++
++void ggml_cl_arcwell_finish(ggml_cl_arcwell * aw) {
++    if (!aw) {
++        return;
++    }
++    std::lock_guard<std::mutex> lk(aw->mu);
++    aw->release_staging_locked();
++    if (aw->stats.bytes > 0) {
++        const double gib  = static_cast<double>(aw->stats.bytes) / (1024.0 * 1024.0 * 1024.0);
++        const double sec  = static_cast<double>(aw->stats.dma_us) / 1e6;
++        const double gbps = sec > 0.0 ? (static_cast<double>(aw->stats.bytes) / 1e9) / sec : 0.0;
++        GGML_LOG_INFO("ggml_opencl: arcwell P2P summary: %llu tensors, %llu slices, %.2f GiB in %.2f s (%.2f GB/s DMA, via_host_bounce=%llu, fallbacks=%llu)\n",
++                      static_cast<unsigned long long>(aw->stats.tensors),
++                      static_cast<unsigned long long>(aw->stats.slices),
++                      gib, sec, gbps,
++                      static_cast<unsigned long long>(aw->stats.bounce_delta),
++                      static_cast<unsigned long long>(aw->stats.fallbacks));
++    }
++}
++
++ggml_cl_arcwell_stats ggml_cl_arcwell_get_stats(const ggml_cl_arcwell * aw) {
++    if (!aw) {
++        return {};
++    }
++    return aw->stats;
++}
++
++bool ggml_cl_arcwell_read_to_cl_mem(
++    ggml_cl_arcwell * aw,
++    cl_command_queue  queue,
++    int               fd,
++    uint64_t          file_off,
++    size_t            size,
++    cl_mem *          out_mem)
++{
++    if (!aw || !out_mem || size == 0) {
++        return false;
++    }
++    std::lock_guard<std::mutex> lk(aw->mu);
++
++    fd_eligibility el;
++    if (!aw->check_fd_locked(fd, &el) || file_off + size > el.file_size) {
++        return false;
++    }
++
++    const uint64_t aligned_off = file_off & ~(static_cast<uint64_t>(AW_PAGE_SIZE) - 1);
++    const size_t   head_pad    = static_cast<size_t>(file_off - aligned_off);
++    const uint64_t dma_len     = (head_pad + size + AW_PAGE_SIZE - 1) & ~(static_cast<uint64_t>(AW_PAGE_SIZE) - 1);
++    const size_t   bo_need     = static_cast<size_t>(dma_len);
++
++    if (!aw->ensure_staging_locked(bo_need)) {
++        aw->stats.fallbacks++;
++        return false;
++    }
++
++    std::vector<aw_ioc_read_blocks> reqs;
++    if (!aw->append_extents_locked(fd, el.part_start_sector, aligned_off, dma_len, 0, reqs)) {
++        aw->stats.fallbacks++;
++        return false;
++    }
++    if (!aw->submit_and_wait_locked(reqs, &aw->stats.dma_us)) {
++        aw->stats.fallbacks++;
++        return false;
++    }
++
++    if (!aw->acquire_ext(queue)) {
++        aw->stats.fallbacks++;
++        return false;
++    }
++
++    cl_int err = CL_SUCCESS;
++    cl_mem dst = clCreateBuffer(aw->cl_ctx, CL_MEM_READ_WRITE, size, nullptr, &err);
++    if (!dst || err != CL_SUCCESS) {
++        aw->release_ext(queue);
++        aw->stats.fallbacks++;
++        return false;
++    }
++
++    cl_event ev = nullptr;
++    err = clEnqueueCopyBuffer(queue, aw->staging_cl, dst, head_pad, 0, size, 0, nullptr, &ev);
++    if (err == CL_SUCCESS && ev != nullptr) {
++        err = clWaitForEvents(1, &ev);
++        clReleaseEvent(ev);
++    }
++    aw->release_ext(queue);
++
++    if (err != CL_SUCCESS) {
++        clReleaseMemObject(dst);
++        aw->stats.fallbacks++;
++        return false;
++    }
++
++    aw->stats.tensors++;
++    aw->stats.bytes += size;
++    *out_mem = dst;
++    return true;
++}
++
++bool ggml_cl_arcwell_copy_to_cl_mem(
++    ggml_cl_arcwell * aw,
++    cl_command_queue  queue,
++    int               fd,
++    uint64_t          file_off,
++    size_t            size,
++    cl_mem            dst_mem,
++    size_t            dst_off)
++{
++    if (!aw || !dst_mem || size == 0) {
++        return false;
++    }
++    std::lock_guard<std::mutex> lk(aw->mu);
++
++    fd_eligibility el;
++    if (!aw->check_fd_locked(fd, &el) || file_off + size > el.file_size) {
++        return false;
++    }
++
++    const size_t chunk_cap = std::min(AW_CHUNK_COPY, aw->max_stage - AW_PAGE_SIZE);
++    size_t done = 0;
++    while (done < size) {
++        const size_t   take        = std::min(chunk_cap, size - done);
++        const uint64_t cur_off     = file_off + done;
++        const uint64_t aligned_off = cur_off & ~(static_cast<uint64_t>(AW_PAGE_SIZE) - 1);
++        const size_t   head_pad    = static_cast<size_t>(cur_off - aligned_off);
++        const uint64_t dma_len     = (head_pad + take + AW_PAGE_SIZE - 1) & ~(static_cast<uint64_t>(AW_PAGE_SIZE) - 1);
++        const size_t   bo_need     = static_cast<size_t>(dma_len);
++
++        if (!aw->ensure_staging_locked(bo_need)) {
++            aw->stats.fallbacks++;
++            return false;
++        }
++
++        std::vector<aw_ioc_read_blocks> reqs;
++        if (!aw->append_extents_locked(fd, el.part_start_sector, aligned_off, dma_len, 0, reqs)) {
++            aw->stats.fallbacks++;
++            return false;
++        }
++        if (!aw->submit_and_wait_locked(reqs, &aw->stats.dma_us)) {
++            aw->stats.fallbacks++;
++            return false;
++        }
++
++        if (!aw->acquire_ext(queue)) {
++            aw->stats.fallbacks++;
++            return false;
++        }
++
++        cl_event ev = nullptr;
++        cl_int err = clEnqueueCopyBuffer(queue, aw->staging_cl, dst_mem, head_pad, dst_off + done, take, 0, nullptr, &ev);
++        if (err == CL_SUCCESS && ev != nullptr) {
++            err = clWaitForEvents(1, &ev);
++            clReleaseEvent(ev);
++        }
++        aw->release_ext(queue);
++
++        if (err != CL_SUCCESS) {
++            aw->stats.fallbacks++;
++            return false;
++        }
++        done += take;
++    }
++
++    aw->stats.tensors++;
++    aw->stats.bytes += size;
++    return true;
++}
++
++bool ggml_cl_arcwell_read_slices_to_cl_mem(
++    ggml_cl_arcwell * aw,
++    cl_command_queue  queue,
++    int               fd,
++    const uint64_t *  slice_file_offs,
++    const int32_t *   slice_present,
++    size_t            n_slices,
++    size_t            slice_bytes,
++    cl_mem *          out_mem)
++{
++    if (!aw || !out_mem || n_slices == 0 || slice_bytes == 0) {
++        return false;
++    }
++    std::lock_guard<std::mutex> lk(aw->mu);
++
++    fd_eligibility el;
++    if (!aw->check_fd_locked(fd, &el)) {
++        return false;
++    }
++
++    const size_t total_bytes = n_slices * slice_bytes;
++    cl_int err = CL_SUCCESS;
++    cl_mem assembled = clCreateBuffer(aw->cl_ctx, CL_MEM_READ_WRITE, total_bytes, nullptr, &err);
++    if (!assembled || err != CL_SUCCESS) {
++        aw->stats.fallbacks++;
++        return false;
++    }
++
++    // Per-slice padded stride in the staging BO (each slice starts 4 KiB-aligned).
++    const size_t slot_stride = ((slice_bytes + AW_PAGE_SIZE + AW_PAGE_SIZE - 1) & ~(AW_PAGE_SIZE - 1));
++    const size_t max_batch_bytes = std::min(aw->max_stage, static_cast<size_t>(128u << 20));
++    const size_t batch_cap = std::max<size_t>(1, max_batch_bytes / slot_stride);
++
++    struct copy_item {
++        size_t stage_off;
++        size_t dst_off;
++    };
++
++    uint64_t present_count = 0;
++    size_t s = 0;
++    while (s < n_slices) {
++        std::vector<aw_ioc_read_blocks> reqs;
++        std::vector<copy_item>          copies;
++        std::vector<size_t>             zeros;
++        size_t                          stage_pos = 0;
++
++        while (s < n_slices && copies.size() < batch_cap) {
++            if (!slice_present[s]) {
++                zeros.push_back(s);
++                ++s;
++                continue;
++            }
++            const uint64_t foff = slice_file_offs[s];
++            if (foff + slice_bytes > el.file_size) {
++                clReleaseMemObject(assembled);
++                aw->stats.fallbacks++;
++                return false;
++            }
++            const uint64_t aligned_off = foff & ~(static_cast<uint64_t>(AW_PAGE_SIZE) - 1);
++            const size_t   head_pad    = static_cast<size_t>(foff - aligned_off);
++            const uint64_t dma_len     = (head_pad + slice_bytes + AW_PAGE_SIZE - 1) & ~(static_cast<uint64_t>(AW_PAGE_SIZE) - 1);
++            const size_t   slot_need   = static_cast<size_t>(dma_len);
++
++            if (stage_pos + slot_need > max_batch_bytes && !copies.empty()) {
++                break;
++            }
++            if (!aw->ensure_staging_locked(stage_pos + slot_need)) {
++                clReleaseMemObject(assembled);
++                aw->stats.fallbacks++;
++                return false;
++            }
++            if (!aw->append_extents_locked(fd, el.part_start_sector, aligned_off, dma_len, stage_pos, reqs)) {
++                clReleaseMemObject(assembled);
++                aw->stats.fallbacks++;
++                return false;
++            }
++            copies.push_back({stage_pos + head_pad, s * slice_bytes});
++            stage_pos += slot_need;
++            ++present_count;
++            ++s;
++        }
++
++        if (!reqs.empty()) {
++            if (!aw->submit_and_wait_locked(reqs, &aw->stats.dma_us)) {
++                clReleaseMemObject(assembled);
++                aw->stats.fallbacks++;
++                return false;
++            }
++            if (!aw->acquire_ext(queue)) {
++                clReleaseMemObject(assembled);
++                aw->stats.fallbacks++;
++                return false;
++            }
++            for (const auto & cp : copies) {
++                err = clEnqueueCopyBuffer(queue, aw->staging_cl, assembled,
++                                          cp.stage_off, cp.dst_off, slice_bytes, 0, nullptr, nullptr);
++                if (err != CL_SUCCESS) {
++                    break;
++                }
++            }
++            if (err == CL_SUCCESS) {
++                err = clFinish(queue);
++            }
++            aw->release_ext(queue);
++            if (err != CL_SUCCESS) {
++                clReleaseMemObject(assembled);
++                aw->stats.fallbacks++;
++                return false;
++            }
++        }
++
++        const cl_uchar zero_pat = 0;
++        for (size_t zs : zeros) {
++            err = clEnqueueFillBuffer(queue, assembled, &zero_pat, sizeof(zero_pat),
++                                      zs * slice_bytes, slice_bytes, 0, nullptr, nullptr);
++            if (err != CL_SUCCESS) {
++                clReleaseMemObject(assembled);
++                aw->stats.fallbacks++;
++                return false;
++            }
++        }
++        if (!zeros.empty()) {
++            clFinish(queue);
++        }
++    }
++
++    aw->stats.slices += present_count;
++    aw->stats.bytes  += present_count * slice_bytes;
++    *out_mem = assembled;
++    return true;
++}
++
++#endif // GGML_CL_ARCWELL_LINUX
+diff --git a/ggml/src/ggml-opencl/ggml-opencl-arcwell.h b/ggml/src/ggml-opencl/ggml-opencl-arcwell.h
+new file mode 100644
+index 0000000..71706ac
+--- /dev/null
++++ b/ggml/src/ggml-opencl/ggml-opencl-arcwell.h
+@@ -0,0 +1,72 @@
++#pragma once
++
++#ifndef CL_TARGET_OPENCL_VERSION
++#define CL_TARGET_OPENCL_VERSION 300
++#endif
++#include <CL/cl.h>
++#include <cstddef>
++#include <cstdint>
++
++struct ggml_cl_arcwell;
++
++struct ggml_cl_arcwell_stats {
++    uint64_t tensors       = 0;
++    uint64_t slices        = 0;
++    uint64_t bytes         = 0;
++    uint64_t dma_us        = 0;
++    uint64_t bounce_delta  = 0;
++    uint64_t fallbacks     = 0;
++};
++
++// Create per-OpenCL-device arcwell P2P NVMe->VRAM transport.
++// Returns nullptr if /dev/arcwell is absent, disabled via GGML_OPENCL_ARCWELL=0,
++// or bound to a different GPU PCI BDF than `device`.
++ggml_cl_arcwell * ggml_cl_arcwell_create(cl_platform_id platform, cl_device_id device, cl_context context);
++
++void ggml_cl_arcwell_destroy(ggml_cl_arcwell * aw);
++
++// Release the reusable Xe VRAM staging BO (call after model/cache load so
++// staging VRAM is returned before KV cache allocation) and log transfer summary.
++void ggml_cl_arcwell_finish(ggml_cl_arcwell * aw);
++
++// Query cumulative P2P stats for this device.
++ggml_cl_arcwell_stats ggml_cl_arcwell_get_stats(const ggml_cl_arcwell * aw);
++
++// DMA a contiguous file byte range [file_off, file_off + size) directly from NVMe
++// into a GPU-resident cl_mem (VRAM) without touching host RAM.
++// On success returns true and writes an owned cl_mem (caller releases with
++// clReleaseMemObject) containing exact bytes [0, size) at byte offset 0.
++bool ggml_cl_arcwell_read_to_cl_mem(
++    ggml_cl_arcwell * aw,
++    cl_command_queue  queue,
++    int               fd,
++    uint64_t          file_off,
++    size_t            size,
++    cl_mem *          out_mem);
++
++// DMA a contiguous file byte range directly into an existing GPU destination
++// cl_mem at `dst_off`, chunking through the reusable staging BO so arbitrary
++// tensor sizes (even > staging cap) transfer with zero host bounce.
++bool ggml_cl_arcwell_copy_to_cl_mem(
++    ggml_cl_arcwell * aw,
++    cl_command_queue  queue,
++    int               fd,
++    uint64_t          file_off,
++    size_t            size,
++    cl_mem            dst_mem,
++    size_t            dst_off);
++
++// Batched NVMe->VRAM scatter-gather for expert-cache slot tensors:
++// Assembles `n_slices` slices of `slice_bytes` each into a contiguous GPU cl_mem
++// (caller releases with clReleaseMemObject). Slices with slice_present[s] != 0
++// are DMA'd concurrently via AW_IOC_SUBMIT_BATCH from `slice_file_offs[s]`;
++// slices with slice_present[s] == 0 are zero-filled in VRAM via clEnqueueFillBuffer.
++bool ggml_cl_arcwell_read_slices_to_cl_mem(
++    ggml_cl_arcwell * aw,
++    cl_command_queue  queue,
++    int               fd,
++    const uint64_t *  slice_file_offs,
++    const int32_t *   slice_present,
++    size_t            n_slices,
++    size_t            slice_bytes,
++    cl_mem *          out_mem);
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 69337da..ad83d60 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -46,6 +46,7 @@
+ 
+ #include "cl-program-cache.h"
+ #include "ggml-opencl-miss-cpu.h"
++#include "ggml-opencl-arcwell.h"
+ #include "ggml-opencl-alias.h"
+ // 0071: the int8 DPAS expert GEMM's dispatch rule, the same text the kernel gets
+ #include "kernels/kq_i8_ops.inc"
+@@ -1237,6 +1238,8 @@ struct ggml_backend_opencl_context {
+     // bytes this backend handed out through its buffer type and has not released. The backend's
+     // own count: the driver's allocations and the flattened weights' sub-buffers are not in it
+     size_t mem_resident = 0;
++    ggml_cl_arcwell * arcwell = nullptr;
++    bool              arcwell_probed = false;
+     size_t max_workgroup_size;
+     cl_ulong local_mem_size;
+     bool fp16_support;
+@@ -3104,6 +3107,11 @@ struct ggml_backend_opencl_context {
+             }
+             stage_on   = -1;   // the context lives on: a later write allocates the ring again
+             stage_head = 0;
++            if (arcwell) {
++                ggml_cl_arcwell_destroy(arcwell);
++                arcwell = nullptr;
++            }
++            arcwell_probed = false;
+             for (auto & kv : kqv_img_pool) {
+                 if (kv.second.image)      { CL_CHECK(clReleaseMemObject(kv.second.image)); }
+                 if (kv.second.sub_buffer) { CL_CHECK(clReleaseMemObject(kv.second.sub_buffer)); }
+@@ -27108,11 +27116,18 @@ static ggml_tensor_extra_cl_iq4_nl * ggml_cl_iq4_nl_extra(ggml_backend_opencl_co
+ // Returns the ready-to-read buffer (caller must clReleaseMemObject) or NULL
+ // if all three strategies fail. The buffer is opaque to the caller — it can
+ // be passed as a kernel argument like any normal cl_mem.
++static thread_local cl_mem g_cl_arcwell_preloaded = nullptr;
++
+ static cl_mem ggml_cl_create_temp_upload_buffer(
+     cl_context context, cl_command_queue queue,
+     size_t nbytes, const void * data,
+     const char * tensor_name_for_log)
+ {
++    if (g_cl_arcwell_preloaded != nullptr) {
++        cl_mem pre = g_cl_arcwell_preloaded;
++        g_cl_arcwell_preloaded = nullptr;
++        return pre;
++    }
+     cl_int err;
+     cl_mem buf = clCreateBuffer(context, CL_MEM_READ_WRITE, nbytes, NULL, &err);
+     if (err != CL_SUCCESS) {
+@@ -27568,12 +27583,8 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+         GGML_ASSERT(size_qs + size_sc + size_dm == ggml_nbytes(tensor) && "Incorrect tensor size");
+ 
+         cl_int err;
+-        cl_mem data_device = clCreateBuffer(context, CL_MEM_READ_WRITE,
+-            ggml_nbytes(tensor), NULL, &err);
+-        CL_CHECK(err);
+-        CL_CHECK(clEnqueueWriteBuffer(
+-            queue, data_device, CL_TRUE, 0,
+-            ggml_nbytes(tensor), data, 0, NULL, NULL));
++        cl_mem data_device = ggml_cl_create_temp_upload_buffer(context, queue, ggml_nbytes(tensor), data, tensor->name);
++        GGML_ASSERT(data_device != NULL && "set_tensor: temp upload buffer alloc failed");
+ 
+         cl_buffer_region region;
+         region.origin = align_to(extra_orig->offset + tensor->view_offs + offset, backend_ctx->alignment);
+@@ -27647,12 +27658,8 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+         GGML_ASSERT(size_qs + size_hm + size_sc + size_d == ggml_nbytes(tensor) && "Incorrect tensor size");
+ 
+         cl_int err;
+-        cl_mem data_device = clCreateBuffer(context, CL_MEM_READ_WRITE,
+-            ggml_nbytes(tensor), NULL, &err);
+-        CL_CHECK(err);
+-        CL_CHECK(clEnqueueWriteBuffer(
+-            queue, data_device, CL_TRUE, 0,
+-            ggml_nbytes(tensor), data, 0, NULL, NULL));
++        cl_mem data_device = ggml_cl_create_temp_upload_buffer(context, queue, ggml_nbytes(tensor), data, tensor->name);
++        GGML_ASSERT(data_device != NULL && "set_tensor: temp upload buffer alloc failed");
+ 
+         cl_buffer_region region;
+         region.origin = align_to(extra_orig->offset + tensor->view_offs + offset, backend_ctx->alignment);
+@@ -27734,12 +27741,8 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+         GGML_ASSERT(size_qs + size_sg + size_qh + size_sc + size_d == ggml_nbytes(tensor) && "Incorrect tensor size");
+ 
+         cl_int err;
+-        cl_mem data_device = clCreateBuffer(context, CL_MEM_READ_WRITE,
+-            ggml_nbytes(tensor), NULL, &err);
+-        CL_CHECK(err);
+-        CL_CHECK(clEnqueueWriteBuffer(
+-            queue, data_device, CL_TRUE, 0,
+-            ggml_nbytes(tensor), data, 0, NULL, NULL));
++        cl_mem data_device = ggml_cl_create_temp_upload_buffer(context, queue, ggml_nbytes(tensor), data, tensor->name);
++        GGML_ASSERT(data_device != NULL && "set_tensor: temp upload buffer alloc failed");
+ 
+         cl_buffer_region region;
+         region.origin = align_to(extra_orig->offset + tensor->view_offs + offset, backend_ctx->alignment);
+@@ -27822,12 +27825,8 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+         GGML_ASSERT(size_qs + size_sas + size_d == ggml_nbytes(tensor) && "Incorrect tensor size");
+ 
+         cl_int err;
+-        cl_mem data_device = clCreateBuffer(context, CL_MEM_READ_WRITE,
+-            ggml_nbytes(tensor), NULL, &err);
+-        CL_CHECK(err);
+-        CL_CHECK(clEnqueueWriteBuffer(
+-            queue, data_device, CL_TRUE, 0,
+-            ggml_nbytes(tensor), data, 0, NULL, NULL));
++        cl_mem data_device = ggml_cl_create_temp_upload_buffer(context, queue, ggml_nbytes(tensor), data, tensor->name);
++        GGML_ASSERT(data_device != NULL && "set_tensor: temp upload buffer alloc failed");
+ 
+         cl_buffer_region region;
+         region.origin = align_to(extra_orig->offset + tensor->view_offs + offset, backend_ctx->alignment);
+@@ -27896,12 +27895,8 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+         GGML_ASSERT(size_qs + size_qh + size_sc == ggml_nbytes(tensor) && "Incorrect tensor size");
+ 
+         cl_int err;
+-        cl_mem data_device = clCreateBuffer(context, CL_MEM_READ_WRITE,
+-            ggml_nbytes(tensor), NULL, &err);
+-        CL_CHECK(err);
+-        CL_CHECK(clEnqueueWriteBuffer(
+-            queue, data_device, CL_TRUE, 0,
+-            ggml_nbytes(tensor), data, 0, NULL, NULL));
++        cl_mem data_device = ggml_cl_create_temp_upload_buffer(context, queue, ggml_nbytes(tensor), data, tensor->name);
++        GGML_ASSERT(data_device != NULL && "set_tensor: temp upload buffer alloc failed");
+ 
+         cl_buffer_region region;
+         region.origin = align_to(extra_orig->offset + tensor->view_offs + offset, backend_ctx->alignment);
+@@ -27970,12 +27965,8 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+         GGML_ASSERT(size_qs + size_qh + size_d == ggml_nbytes(tensor) && "Incorrect tensor size");
+ 
+         cl_int err;
+-        cl_mem data_device = clCreateBuffer(context, CL_MEM_READ_WRITE,
+-            ggml_nbytes(tensor), NULL, &err);
+-        CL_CHECK(err);
+-        CL_CHECK(clEnqueueWriteBuffer(
+-            queue, data_device, CL_TRUE, 0,
+-            ggml_nbytes(tensor), data, 0, NULL, NULL));
++        cl_mem data_device = ggml_cl_create_temp_upload_buffer(context, queue, ggml_nbytes(tensor), data, tensor->name);
++        GGML_ASSERT(data_device != NULL && "set_tensor: temp upload buffer alloc failed");
+ 
+         cl_buffer_region region;
+         region.origin = align_to(extra_orig->offset + tensor->view_offs + offset, backend_ctx->alignment);
+@@ -28046,12 +28037,8 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+         GGML_ASSERT(size_qs + size_sg + size_qh + size_sc + size_d == ggml_nbytes(tensor) && "Incorrect tensor size");
+ 
+         cl_int err;
+-        cl_mem data_device = clCreateBuffer(context, CL_MEM_READ_WRITE,
+-            ggml_nbytes(tensor), NULL, &err);
+-        CL_CHECK(err);
+-        CL_CHECK(clEnqueueWriteBuffer(
+-            queue, data_device, CL_TRUE, 0,
+-            ggml_nbytes(tensor), data, 0, NULL, NULL));
++        cl_mem data_device = ggml_cl_create_temp_upload_buffer(context, queue, ggml_nbytes(tensor), data, tensor->name);
++        GGML_ASSERT(data_device != NULL && "set_tensor: temp upload buffer alloc failed");
+ 
+         cl_buffer_region region;
+         region.origin = align_to(extra_orig->offset + tensor->view_offs + offset, backend_ctx->alignment);
+@@ -28134,12 +28121,8 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+         GGML_ASSERT(size_qs + size_sc + size_d == ggml_nbytes(tensor) && "Incorrect tensor size");
+ 
+         cl_int err;
+-        cl_mem data_device = clCreateBuffer(context, CL_MEM_READ_WRITE,
+-            ggml_nbytes(tensor), NULL, &err);
+-        CL_CHECK(err);
+-        CL_CHECK(clEnqueueWriteBuffer(
+-            queue, data_device, CL_TRUE, 0,
+-            ggml_nbytes(tensor), data, 0, NULL, NULL));
++        cl_mem data_device = ggml_cl_create_temp_upload_buffer(context, queue, ggml_nbytes(tensor), data, tensor->name);
++        GGML_ASSERT(data_device != NULL && "set_tensor: temp upload buffer alloc failed");
+ 
+         cl_buffer_region region;
+         region.origin = align_to(extra_orig->offset + tensor->view_offs + offset, backend_ctx->alignment);
+@@ -28208,12 +28191,8 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+         GGML_ASSERT(size_qs + size_sas + size_d == ggml_nbytes(tensor) && "Incorrect tensor size");
+ 
+         cl_int err;
+-        cl_mem data_device = clCreateBuffer(context, CL_MEM_READ_WRITE,
+-            ggml_nbytes(tensor), NULL, &err);
+-        CL_CHECK(err);
+-        CL_CHECK(clEnqueueWriteBuffer(
+-            queue, data_device, CL_TRUE, 0,
+-            ggml_nbytes(tensor), data, 0, NULL, NULL));
++        cl_mem data_device = ggml_cl_create_temp_upload_buffer(context, queue, ggml_nbytes(tensor), data, tensor->name);
++        GGML_ASSERT(data_device != NULL && "set_tensor: temp upload buffer alloc failed");
+ 
+         cl_buffer_region region;
+         region.origin = align_to(extra_orig->offset + tensor->view_offs + offset, backend_ctx->alignment);
+@@ -28302,12 +28281,8 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+         GGML_ASSERT(size_d + size_q == ggml_nbytes(tensor) && "Incorrect tensor size");
+ 
+         cl_int err;
+-        cl_mem data_device = clCreateBuffer(context, CL_MEM_READ_WRITE,
+-            ggml_nbytes(tensor), NULL, &err);
+-        CL_CHECK(err);
+-        CL_CHECK(clEnqueueWriteBuffer(
+-            queue, data_device, CL_TRUE, 0,
+-            ggml_nbytes(tensor), data, 0, NULL, NULL));
++        cl_mem data_device = ggml_cl_create_temp_upload_buffer(context, queue, ggml_nbytes(tensor), data, tensor->name);
++        GGML_ASSERT(data_device != NULL && "set_tensor: temp upload buffer alloc failed");
+ 
+         // The original tensor memory is divided into scales and quants, i.e.,
+         // we first store scales, then quants.
+@@ -28386,12 +28361,8 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+         GGML_ASSERT(size_qs + size_d == ggml_nbytes(tensor) && "Incorrect tensor size");
+ 
+         cl_int err;
+-        cl_mem data_device = clCreateBuffer(context, CL_MEM_READ_WRITE,
+-            ggml_nbytes(tensor), NULL, &err);
+-        CL_CHECK(err);
+-        CL_CHECK(clEnqueueWriteBuffer(
+-            queue, data_device, CL_TRUE, 0,
+-            ggml_nbytes(tensor), data, 0, NULL, NULL));
++        cl_mem data_device = ggml_cl_create_temp_upload_buffer(context, queue, ggml_nbytes(tensor), data, tensor->name);
++        GGML_ASSERT(data_device != NULL && "set_tensor: temp upload buffer alloc failed");
+ 
+         cl_buffer_region region;
+         region.origin = align_to(extra_orig->offset + tensor->view_offs + offset, backend_ctx->alignment);
+@@ -29435,12 +29406,8 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+         GGML_ASSERT(size_qs + size_sl + size_sh + size_d == ggml_nbytes(tensor) && "Incorrect tensor size");
+ 
+         cl_int err;
+-        cl_mem data_device = clCreateBuffer(context, CL_MEM_READ_WRITE,
+-            ggml_nbytes(tensor), NULL, &err);
+-        CL_CHECK(err);
+-        CL_CHECK(clEnqueueWriteBuffer(
+-            queue, data_device, CL_TRUE, 0,
+-            ggml_nbytes(tensor), data, 0, NULL, NULL));
++        cl_mem data_device = ggml_cl_create_temp_upload_buffer(context, queue, ggml_nbytes(tensor), data, tensor->name);
++        GGML_ASSERT(data_device != NULL && "set_tensor: temp upload buffer alloc failed");
+ 
+         cl_buffer_region region;
+         region.origin = align_to(extra_orig->offset + tensor->view_offs + offset, backend_ctx->alignment);
+@@ -30179,10 +30146,8 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+         cl_ulong n_elements = size / sizeof(ggml_fp16_t);
+         cl_ulong off_dst = (extra->offset + tensor->view_offs + offset) / sizeof(ggml_fp16_t);
+ 
+-        cl_int err;
+-        cl_mem data_device = clCreateBuffer(context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+-            size, const_cast<void *>(data), &err);
+-        CL_CHECK(err);
++        cl_mem data_device = ggml_cl_create_temp_upload_buffer(context, queue, size, data, tensor->name);
++        GGML_ASSERT(data_device != NULL && "bf16 set_tensor: temp upload buffer alloc failed");
+ 
+         cl_kernel kernel = backend_ctx->kernel_convert_bf16_to_f16;
+         CL_CHECK(clSetKernelArg(kernel, 0, sizeof(cl_mem), &data_device));
+@@ -33087,7 +33052,190 @@ static void ggml_backend_opencl_reserve_gather(ggml_backend_dev_t dev, size_t q,
+ static void ggml_backend_opencl_cvtf_arm(int mask, int check, float thr);
+ static void ggml_backend_opencl_cvtf_stats(int64_t * out);
+ 
++static ggml_cl_arcwell * ggml_cl_ensure_arcwell(ggml_backend_opencl_device_context * dev_ctx) {
++    if (dev_ctx == nullptr || dev_ctx->backend_ctx == nullptr) {
++        return nullptr;
++    }
++    ggml_backend_opencl_context * bctx = dev_ctx->backend_ctx;
++    if (!bctx->arcwell_probed) {
++        bctx->arcwell_probed = true;
++        bctx->arcwell = ggml_cl_arcwell_create(dev_ctx->platform, dev_ctx->device, bctx->context);
++    }
++    return bctx->arcwell;
++}
++
++static bool ggml_cl_arcwell_uses_gpu_convert(const ggml_tensor * tensor) {
++    switch (tensor->type) {
++#ifdef GGML_OPENCL_SOA_Q
++        case GGML_TYPE_Q2_K:
++        case GGML_TYPE_Q3_K:
++        case GGML_TYPE_IQ3_S:
++        case GGML_TYPE_IQ1_S:
++        case GGML_TYPE_IQ2_S:
++        case GGML_TYPE_IQ2_XS:
++        case GGML_TYPE_IQ2_XXS:
++        case GGML_TYPE_Q1_0:
++        case GGML_TYPE_Q2_0:
++        case GGML_TYPE_Q4_0:
++        case GGML_TYPE_Q4_1:
++        case GGML_TYPE_Q5_0:
++        case GGML_TYPE_Q5_1:
++        case GGML_TYPE_MXFP4:
++        case GGML_TYPE_Q8_0:
++        case GGML_TYPE_IQ4_NL:
++        case GGML_TYPE_Q4_K:
++        case GGML_TYPE_Q5_K:
++        case GGML_TYPE_Q6_K:
++            return true;
++        case GGML_TYPE_IQ3_XXS:
++        case GGML_TYPE_IQ1_M:
++        case GGML_TYPE_IQ4_XS:
++            return ggml_cl_upstream_iq_planes(tensor->type);
++#endif
++        case GGML_TYPE_BF16:
++            return true;
++        default:
++            return false;
++    }
++}
++
++static bool ggml_cl_arcwell_tensor_eligible(ggml_backend_opencl_context * bctx, ggml_tensor * tensor, size_t size) {
++    if (tensor == nullptr || tensor->buffer == nullptr || tensor->extra == nullptr) {
++        return false;
++    }
++    if (tensor->view_src != nullptr || !ggml_is_contiguous(tensor)) {
++        return false;
++    }
++    if (size < 65536 || size != ggml_nbytes(tensor)) {
++        return false;
++    }
++    auto * buf_ctx = (ggml_backend_opencl_buffer_context *) tensor->buffer->context;
++    if (buf_ctx == nullptr || buf_ctx->usm != nullptr) {
++        return false;
++    }
++    if (ggml_cl_lb_planar(tensor)) {
++        return false; // CPU-side planar block transpose
++    }
++    if (tensor->type == GGML_TYPE_F32 &&
++        ggml_cl_f16_copy_mode() != 0 &&
++        ggml_backend_buffer_get_usage(tensor->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
++        ggml_cl_f16_copy_shape(bctx, tensor)) {
++        return false; // needs CPU range scan for optional f16 mirror
++    }
++    if ((tensor->type == GGML_TYPE_Q8_0 || tensor->type == GGML_TYPE_Q4_0) &&
++        ggml_cl_soa_route2_of(tensor->buffer, tensor, 0, size) != GGML_CL_SOA_CONVERT) {
++        return false;
++    }
++    return true;
++}
++
++static bool ggml_backend_opencl_arcwell_set_tensor_from_file(
++    ggml_tensor * tensor, int fd, uint64_t file_off, size_t size)
++{
++    if (tensor == nullptr || tensor->buffer == nullptr || tensor->buffer->buft == nullptr ||
++        tensor->buffer->buft->device == nullptr) {
++        return false;
++    }
++    auto * dev_ctx = (ggml_backend_opencl_device_context *) tensor->buffer->buft->device->context;
++    ggml_cl_arcwell * aw = ggml_cl_ensure_arcwell(dev_ctx);
++    if (aw == nullptr) {
++        return false;
++    }
++    ggml_backend_opencl_context * bctx = dev_ctx->backend_ctx;
++    if (!ggml_cl_arcwell_tensor_eligible(bctx, tensor, size)) {
++        return false;
++    }
++
++    if (ggml_cl_arcwell_uses_gpu_convert(tensor)) {
++        cl_mem preloaded = nullptr;
++        if (!ggml_cl_arcwell_read_to_cl_mem(aw, bctx->queue, fd, file_off, size, &preloaded)) {
++            return false;
++        }
++        g_cl_arcwell_preloaded = preloaded;
++        ggml_backend_opencl_buffer_set_tensor(tensor->buffer, tensor, nullptr, 0, size);
++        if (g_cl_arcwell_preloaded != nullptr) {
++            clReleaseMemObject(g_cl_arcwell_preloaded);
++            g_cl_arcwell_preloaded = nullptr;
++            return false;
++        }
++        return true;
++    }
++
++    // Plain (non-converted) weight tensor: chunked P2P DMA straight into extra->data_device.
++    ggml_tensor_extra_cl * extra = (ggml_tensor_extra_cl *) tensor->extra;
++    return ggml_cl_arcwell_copy_to_cl_mem(
++        aw, bctx->queue, fd, file_off, size, extra->data_device, extra->offset + tensor->view_offs);
++}
++
++static bool ggml_backend_opencl_arcwell_fill_slices_from_file(
++    ggml_tensor * tensor, int fd,
++    const uint64_t * slice_file_offs, const int32_t * slice_present,
++    size_t n_slices, size_t slice_bytes)
++{
++    if (tensor == nullptr || tensor->buffer == nullptr || tensor->buffer->buft == nullptr ||
++        tensor->buffer->buft->device == nullptr) {
++        return false;
++    }
++    const size_t total = n_slices * slice_bytes;
++    auto * dev_ctx = (ggml_backend_opencl_device_context *) tensor->buffer->buft->device->context;
++    ggml_cl_arcwell * aw = ggml_cl_ensure_arcwell(dev_ctx);
++    if (aw == nullptr) {
++        return false;
++    }
++    ggml_backend_opencl_context * bctx = dev_ctx->backend_ctx;
++    if (!ggml_cl_arcwell_tensor_eligible(bctx, tensor, total)) {
++        return false;
++    }
++
++    cl_mem assembled = nullptr;
++    if (!ggml_cl_arcwell_read_slices_to_cl_mem(
++            aw, bctx->queue, fd, slice_file_offs, slice_present, n_slices, slice_bytes, &assembled)) {
++        return false;
++    }
++
++    if (ggml_cl_arcwell_uses_gpu_convert(tensor)) {
++        g_cl_arcwell_preloaded = assembled;
++        ggml_backend_opencl_buffer_set_tensor(tensor->buffer, tensor, nullptr, 0, total);
++        if (g_cl_arcwell_preloaded != nullptr) {
++            clReleaseMemObject(g_cl_arcwell_preloaded);
++            g_cl_arcwell_preloaded = nullptr;
++            return false;
++        }
++        return true;
++    }
++
++    ggml_tensor_extra_cl * extra = (ggml_tensor_extra_cl *) tensor->extra;
++    cl_event ev = nullptr;
++    cl_int err = clEnqueueCopyBuffer(
++        bctx->queue, assembled, extra->data_device, 0, extra->offset + tensor->view_offs, total, 0, nullptr, &ev);
++    if (err == CL_SUCCESS && ev != nullptr) {
++        err = clWaitForEvents(1, &ev);
++        clReleaseEvent(ev);
++    }
++    clReleaseMemObject(assembled);
++    return err == CL_SUCCESS;
++}
++
++static void ggml_backend_opencl_arcwell_finish(ggml_backend_dev_t dev) {
++    if (dev == nullptr || dev->context == nullptr) {
++        return;
++    }
++    auto * dev_ctx = (ggml_backend_opencl_device_context *) dev->context;
++    if (dev_ctx->backend_ctx != nullptr && dev_ctx->backend_ctx->arcwell != nullptr) {
++        ggml_cl_arcwell_finish(dev_ctx->backend_ctx->arcwell);
++    }
++}
++
+ static void * ggml_backend_opencl_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
++    if (strcmp(name, "ggml_backend_opencl_arcwell_set_tensor_from_file") == 0) {
++        return (void *) ggml_backend_opencl_arcwell_set_tensor_from_file;
++    }
++    if (strcmp(name, "ggml_backend_opencl_arcwell_fill_slices_from_file") == 0) {
++        return (void *) ggml_backend_opencl_arcwell_fill_slices_from_file;
++    }
++    if (strcmp(name, "ggml_backend_opencl_arcwell_finish") == 0) {
++        return (void *) ggml_backend_opencl_arcwell_finish;
++    }
+     if (strcmp(name, GGML_LOOP_CONTROL_CAPABILITY_PROC) == 0) {
+         // 0221: this backend serves GGML_OP_LOOP_CONTROL; the model emits the op only on a
+         // layer whose backend declares it (a declaration, not something to call)
+diff --git a/src/llama-expert-cache.cpp b/src/llama-expert-cache.cpp
+index 2a8de6c..834d9e8 100644
+--- a/src/llama-expert-cache.cpp
++++ b/src/llama-expert-cache.cpp
+@@ -921,6 +921,15 @@ bool llama_expert_cache::init(llama_model & model, const llama_model_loader & ml
+         LLAMA_LOG_INFO("%s: the misses of %d of %zu layers on the CPU (%d threads)\n", __func__, n_reg, layers.size(), n_th);
+     }
+ 
++    // Optional direct NVMe->VRAM P2P fill for card-side expert slots (zero host RAM bounce).
++    using arcwell_fill_slices_fn = bool (*)(ggml_tensor *, int, const uint64_t *, const int32_t *, size_t, size_t);
++    using arcwell_finish_fn      = void (*)(ggml_backend_dev_t);
++    auto arcwell_fill_slices = reinterpret_cast<arcwell_fill_slices_fn>(
++        ggml_backend_reg_get_proc_address(reg, "ggml_backend_opencl_arcwell_fill_slices_from_file"));
++    auto arcwell_finish = reinterpret_cast<arcwell_finish_fn>(
++        ggml_backend_reg_get_proc_address(reg, "ggml_backend_opencl_arcwell_finish"));
++    bool arcwell_used = false;
++
+     // fill: each tensor whole (a converted layout is set up by its first write)
+     const int64_t t_fill = ggml_time_us();
+     int64_t n_slots_all = 0, lo = INT64_MAX, hi = 0;
+@@ -929,6 +938,21 @@ bool llama_expert_cache::init(llama_model & model, const llama_model_loader & ml
+             for (int part = 0; part < 2; ++part) {
+                 const std::vector<int32_t> & who = part == 0 ? L.expert_of : L.bexpert_of;   // -1: zeros (the zero slot / entry, spares)
+                 ggml_tensor * t = part == 0 ? L.slot[k] : L.bank[k];
++                const bool card_only = (part == 0 && !L.lendable) || (part == 1 && L.src[k]->type == GGML_TYPE_Q8_0);
++                if (card_only && arcwell_fill_slices != nullptr) {
++                    std::vector<uint64_t> offs(who.size(), 0);
++                    std::vector<int32_t>  pres(who.size(), 0);
++                    for (size_t s = 0; s < who.size(); ++s) {
++                        if (who[s] >= 0) {
++                            offs[s] = L.file_offs[k] + (size_t) who[s] * L.nb2[k];
++                            pres[s] = 1;
++                        }
++                    }
++                    if (arcwell_fill_slices(t, fds[L.file_idx[k]], offs.data(), pres.data(), who.size(), L.nb2[k])) {
++                        arcwell_used = true;
++                        continue;
++                    }
++                }
+                 std::vector<uint8_t> host(who.size() * L.nb2[k], 0);
+                 for (size_t s = 0; s < who.size(); ++s) {
+                     if (who[s] >= 0 && !read_expert(L, who[s], k, host.data() + s * L.nb2[k])) {
+@@ -949,6 +973,9 @@ bool llama_expert_cache::init(llama_model & model, const llama_model_loader & ml
+         lo = std::min<int64_t>(lo, L.n_slots);
+         hi = std::max<int64_t>(hi, L.n_slots);
+     }
++    if (arcwell_used && arcwell_finish != nullptr) {
++        arcwell_finish(dev);
++    }
+     flush_tables();
+     LLAMA_LOG_INFO("%s: table check, %s: %d of %d rows differ (written as one)\n", __func__, ggml_backend_dev_name(dev),
+                    check_tables(), (int) tab_all->ne[2]);
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index ea06c63..7d6fc84 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -1910,6 +1910,18 @@ bool llama_model_loader::load_all_data(
+ 
+     // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load
+     // allocated from the CPU buffer type, which uses vm_allocate on Apple platforms, so freeing it returns its pages to the OS right away
++    using arcwell_set_tensor_fn = bool (*)(ggml_tensor *, int, uint64_t, size_t);
++    using arcwell_finish_fn     = void (*)(ggml_backend_dev_t);
++    arcwell_set_tensor_fn arcwell_set_tensor = nullptr;
++    arcwell_finish_fn     arcwell_finish     = nullptr;
++    if (ggml_backend_reg_t ocl_reg = ggml_backend_reg_by_name("OpenCL")) {
++        arcwell_set_tensor = reinterpret_cast<arcwell_set_tensor_fn>(
++            ggml_backend_reg_get_proc_address(ocl_reg, "ggml_backend_opencl_arcwell_set_tensor_from_file"));
++        arcwell_finish = reinterpret_cast<arcwell_finish_fn>(
++            ggml_backend_reg_get_proc_address(ocl_reg, "ggml_backend_opencl_arcwell_finish"));
++    }
++    std::vector<ggml_backend_dev_t> arcwell_devs;
++
+     ggml_backend_buffer_ptr read_buf;
+     for (struct ggml_tensor * cur : tensors) {
+         const auto * weight = get_weight(ggml_get_name(cur));
+@@ -1926,6 +1938,26 @@ bool llama_model_loader::load_all_data(
+ 
+         size_t n_size = ggml_nbytes(cur);
+ 
++        // Direct NVMe->VRAM P2P load via arcwell when the tensor lives on an eligible
++        // OpenCL device and file sits on arcwell's NVMe: bypasses host mmap page faults
++        // and staging buffers completely.
++        if (!check_tensors && !lazy.has(cur) && arcwell_set_tensor != nullptr &&
++            cur->buffer != nullptr && !ggml_backend_buffer_is_host(cur->buffer) && cur->data != nullptr) {
++            ggml_backend_buffer_type_t cur_buft = ggml_backend_buffer_get_type(cur->buffer);
++            ggml_backend_dev_t cur_dev = cur_buft != nullptr ? ggml_backend_buft_get_device(cur_buft) : nullptr;
++            if (cur_dev != nullptr &&
++                strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(cur_dev)), "OpenCL") == 0) {
++                const auto & aw_file = files.at(weight->idx);
++                if (arcwell_set_tensor(cur, aw_file->file_id(), weight->offs, n_size)) {
++                    if (std::find(arcwell_devs.begin(), arcwell_devs.end(), cur_dev) == arcwell_devs.end()) {
++                        arcwell_devs.push_back(cur_dev);
++                    }
++                    size_done += n_size;
++                    continue;
++                }
++            }
++        }
++
+         const bool from_mapping = use_mmap || lazy.has(cur);
+ 
+         if (from_mapping) {
+@@ -2063,6 +2095,12 @@ bool llama_model_loader::load_all_data(
+         size_done += n_size;
+     }
+ 
++    if (arcwell_finish != nullptr) {
++        for (ggml_backend_dev_t d : arcwell_devs) {
++            arcwell_finish(d);
++        }
++    }
++
+     // free temporary resources used for async uploads
+     for (auto * event : events) {
+         ggml_backend_event_synchronize(event);

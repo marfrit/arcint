@@ -1,10 +1,14 @@
 #include "core/chat.h"
 #include "core/dialect.h"
 #include "core/markers.h"
+#include "core/reasoning.h"
+#include "core/toolcall.h"
 #include "exec/chat_json.h"
 #include "harness.h"
 
 #include <exception>
+#include <fstream>
+#include <sstream>
 #include <string>
 
 // minja declares `using json = nlohmann::ordered_json` at global scope, which
@@ -835,4 +839,350 @@ TEST(harmony_template_refuses_an_unmatched_tool_result) {
         CHECK(std::string(e.what()).find("no previous assistant message with a tool call") != std::string::npos);
     }
     CHECK(threw);
+}
+
+// ---- Dory 2.0-4B: the artifact's own template, the medium_effort map and the bracketed call ----
+//
+// The template is the GGUF's `tokenizer.chat_template` metadata, extracted
+// unchanged into third_party/model-templates/dory2-4b/chat_template.jinja
+// (10,152 bytes, sha256 82753bef5cedc4932c1ed509b5c9a12be680fd86d1adb65bc3f7398d11c8eebc;
+// third_party/ is vendored as shipped, outside test_markers.cpp's scan). The
+// expected strings below are Python Jinja2 3.1.6's renders of that file, set up
+// as transformers' apply_chat_template sets it up (trim_blocks, lstrip_blocks,
+// loopcontrols, tojson with ensure_ascii=False), on the messages
+// chat_messages_json and chat_tools_json build here.
+#include <core/reasoning.h>
+#include <core/toolcall.h>
+
+#include <core/reasoning.h>
+#include <core/toolcall.h>
+
+namespace {
+
+std::string dory2_template() {
+    std::ifstream in(std::string(ARCINT_SOURCE_DIR) + "/third_party/model-templates/dory2-4b/chat_template.jinja");
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+}
+
+// The llama backend's render_chat for Dory 2.0 (exec/backend_llama.cpp): the
+// dialect from the template, the arguments as an object (the dialect's rule and
+// the template's probe), the context, minja with polyfills off.
+std::string render_dory2(const ChatRequest& req, bool add_generation_prompt = true) {
+    const std::string    src = dory2_template();
+    CHECK(!src.empty());
+    std::string          err;
+    const nlohmann::json ctx = template_context(req, err, src);
+    CHECK(err.empty());
+    minja::chat_template tmpl(src, "", "");
+    const ChatDialect    d = dialect_from_template(src, ChatDialect(ChatDialect::Neutral));
+    CHECK(d == ChatDialect::Dory2);
+    const bool object_arguments = tmpl.original_caps().requires_object_arguments || d.replays_arguments_as_object();
+    minja::chat_template_inputs in;
+    in.messages = nlohmann::ordered_json(
+        chat_messages_json(req, object_arguments, d.names_tool_results(), d.replays_reasoning_as_thinking()));
+    in.add_generation_prompt = add_generation_prompt;
+    const nlohmann::ordered_json tools = chat_tools_json(req);
+    if (!tools.is_null()) in.tools = tools;
+    if (!ctx.empty()) in.extra_context = nlohmann::ordered_json(ctx);
+    minja::chat_template_options opts;
+    opts.apply_polyfills = false;
+    try {
+        return tmpl.apply(in, opts);
+    } catch (const std::exception& e) {
+        t::fail(__FILE__, __LINE__, std::string("the Dory2 template rejected the render: ") + e.what());
+        return std::string();
+    }
+}
+
+// Expected text for the Dory 2.0 renders, with its markers built from the table
+// (core/markers.h): the ChatML turn framing, the think pair and the tool
+// response pair. `@S@` turn start, `@E@` turn end, `@T@` think open,
+// `@/T@` think close, `@RO@` / `@RC@` tool response open/close.
+std::string dory_expand(std::string s) {
+    const std::pair<const char*, std::string_view> subs[] = {
+        {"@S@", markers::kTurnStart}, {"@E@", markers::kTurnEnd},
+        {"@T@", markers::kThinkOpen}, {"@/T@", markers::kThinkClose},
+        {"@RO@", markers::kDory2ToolResponseOpen}, {"@RC@", markers::kDory2ToolResponseClose}};
+    for (const auto& [from, to] : subs) {
+        const std::string f(from);
+        for (size_t at = s.find(f); at != std::string::npos; at = s.find(f, at + to.size()))
+            s.replace(at, f.size(), to);
+    }
+    return s;
+}
+ChatMessage cmsg(const char* role, const char* content) {
+    ChatMessage m;
+    m.role    = role;
+    m.content = content;
+    return m;
+}
+
+}  // namespace
+
+TEST(dory2_template_probe_reads_the_artifact_and_its_dialect) {
+    const std::string src = dory2_template();
+    CHECK_EQ(src.size(), size_t(10152));
+    CHECK(is_dory2_template(src));
+    CHECK(dialect_from_template(src, ChatDialect(ChatDialect::Neutral)) == ChatDialect::Dory2);
+    CHECK(dialect_from_template(src, ChatDialect(ChatDialect::Qwen)) == ChatDialect::Dory2);
+    CHECK(ChatDialect(ChatDialect::Dory2).dory2());
+    CHECK(ChatDialect(ChatDialect::Dory2).thinks_by_default());            // the template defaults enable_thinking True
+    CHECK(ChatDialect(ChatDialect::Dory2).replays_arguments_as_object());  // `arguments|items` iterates a mapping
+    CHECK(!ChatDialect(ChatDialect::Dory2).names_tool_results());          // the template reads no name for a result
+    CHECK(!ChatDialect(ChatDialect::Dory2).replays_reasoning_as_thinking());
+    // the template's own capability probe agrees on the arguments object
+    minja::chat_template tmpl(src, "", "");
+    CHECK(tmpl.original_caps().requires_object_arguments);
+    // a plain template is still not Dory 2.0 (red: a guess would name the dialect)
+    CHECK(!is_dory2_template("a template with no switches"));
+}
+
+TEST(dory2_template_system_user_and_thinking_prompt) {
+    // no system message: the template still writes the empty system turn (it sets
+    // system_message to "" and tests `is defined`), then the user turn, then the
+    // generation prompt opens the think block with its layout.
+    {
+        ChatRequest req;
+        req.model = "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16";
+        req.messages.push_back(cmsg("user", "Hi"));
+        CHECK_EQ(render_dory2(req),
+                 dory_expand("@S@system\n@E@\n@S@user\nHi@E@\n@S@assistant\n@T@\n"));
+    }
+    // system message fills the same turn
+    {
+        ChatRequest req;
+        req.model = "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16";
+        req.messages.push_back(cmsg("system", "SYS"));
+        req.messages.push_back(cmsg("user", "HI"));
+        CHECK_EQ(render_dory2(req),
+                 dory_expand("@S@system\nSYS@E@\n@S@user\nHI@E@\n@S@assistant\n@T@\n"));
+    }
+}
+
+TEST(dory2_template_thinking_off_closes_the_bare_pair_without_layout) {
+    ChatRequest req;
+    req.model = "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16";
+    req.messages.push_back(cmsg("user", "HI"));
+    req.chat_template_kwargs["enable_thinking"] = false;
+    // the template's off prompt is the bare pair with no trailing newline, so the
+    // lead rule (core/reasoning.cpp) sees a closed block at the prompt's end.
+    CHECK_EQ(render_dory2(req),
+             dory_expand("@S@system\n@E@\n@S@user\nHI@E@\n@S@assistant\n@T@@/T@"));
+}
+
+TEST(dory2_template_truncates_history_thinking_and_preserve_thinking_keeps_it) {
+    ChatRequest req;
+    req.model = "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16";
+    req.messages.push_back(cmsg("user", "q1"));
+    ChatMessage a;
+    a.role      = "assistant";
+    a.content   = "ANS";
+    a.reasoning = "TH";
+    req.messages.push_back(a);
+    req.messages.push_back(cmsg("user", "q2"));
+    // the template's default truncate_history_thinking=True: the earlier turn keeps
+    // only the answer after the think closer
+    CHECK_EQ(render_dory2(req),
+             dory_expand("@S@system\n@E@\n@S@user\nq1@E@\n@S@assistant\n@T@@/T@ANS@E@\n"
+                         "@S@user\nq2@E@\n@S@assistant\n@T@\n"));
+    // the template's own kwarg keeps it, with no layout between the closer and the answer
+    {
+        ChatRequest keep = req;
+        keep.chat_template_kwargs["truncate_history_thinking"] = false;
+        CHECK_EQ(render_dory2(keep),
+                 dory_expand("@S@system\n@E@\n@S@user\nq1@E@\n@S@assistant\n@T@\nTH@/T@ANS@E@\n"
+                             "@S@user\nq2@E@\n@S@assistant\n@T@\n"));
+    }
+    // arcint's fleet switch preserve_thinking=true translates to truncate_history_thinking=false
+    {
+        ChatRequest keep = req;
+        keep.has_preserve_thinking = true;
+        keep.preserve_thinking     = true;
+        CHECK_EQ(render_dory2(keep),
+                 dory_expand("@S@system\n@E@\n@S@user\nq1@E@\n@S@assistant\n@T@\nTH@/T@ANS@E@\n"
+                             "@S@user\nq2@E@\n@S@assistant\n@T@\n"));
+    }
+    // an explicit truncate_history_thinking=false wins over preserve_thinking=false
+    {
+        ChatRequest keep = req;
+        keep.has_preserve_thinking                 = true;
+        keep.preserve_thinking                     = false;
+        keep.chat_template_kwargs["truncate_history_thinking"] = false;
+        CHECK(render_dory2(keep).find(dory_expand("@T@\nTH@/T@ANS")) != std::string::npos);
+    }
+}
+
+TEST(dory2_template_medium_effort_maps_from_reasoning_effort_and_kwarg) {
+    // reasoning_effort medium: thinking on + medium_effort=true; only the LAST user
+    // message carries the template's efficient suffix (loop.index0 == last_user_idx)
+    {
+        ChatRequest req;
+        req.model = "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16";
+        req.messages.push_back(cmsg("user", "first"));
+        req.messages.push_back(cmsg("assistant", "ok"));
+        req.messages.push_back(cmsg("user", "last"));
+        req.reasoning_effort                 = "medium";
+        req.has_enable_thinking              = true;
+        req.enable_thinking                  = true;
+        CHECK_EQ(render_dory2(req),
+                 dory_expand("@S@system\n@E@\n@S@user\nfirst@E@\n@S@assistant\n@T@@/T@ok@E@\n"
+                             "@S@user\nlast\n\n{reasoning effort: efficient}@E@\n@S@assistant\n@T@\n"));
+    }
+    // the direct kwarg does the same (template's own variable)
+    {
+        ChatRequest req;
+        req.model = "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16";
+        req.messages.push_back(cmsg("user", "last"));
+        req.chat_template_kwargs["medium_effort"] = true;
+        CHECK(render_dory2(req).find(dory_expand("@S@user\nlast\n\n{reasoning effort: efficient}@E@\n")) !=
+              std::string::npos);
+    }
+    // high/xhigh: thinking on, NO efficient suffix
+    for (const char* lvl : {"high", "xhigh"}) {
+        ChatRequest req;
+        req.model = "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16";
+        req.messages.push_back(cmsg("user", "last"));
+        req.reasoning_effort = lvl;
+        req.has_enable_thinking = true;
+        req.enable_thinking     = true;
+        const std::string got = render_dory2(req);
+        CHECK(got.find("{reasoning effort: efficient}") == std::string::npos);
+        CHECK(got.find(dory_expand("@S@assistant\n@T@\n")) != std::string::npos);
+    }
+    // minimal/low: the template's shorter mode (medium_effort=true), thinking on
+    for (const char* lvl : {"minimal", "low"}) {
+        ChatRequest req;
+        req.model = "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16";
+        req.messages.push_back(cmsg("user", "last"));
+        req.reasoning_effort = lvl;
+        req.has_enable_thinking = true;
+        req.enable_thinking     = true;
+        CHECK(render_dory2(req).find("{reasoning effort: efficient}") != std::string::npos);
+    }
+    // off/none: thinking off, no suffix
+    for (const char* lvl : {"none", "off"}) {
+        ChatRequest req;
+        req.model = "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16";
+        req.messages.push_back(cmsg("user", "last"));
+        req.reasoning_effort = lvl;
+        req.has_enable_thinking = true;
+        req.enable_thinking     = false;
+        const std::string got = render_dory2(req);
+        CHECK(got.find("{reasoning effort: efficient}") == std::string::npos);
+        CHECK(got.find(dory_expand("@S@assistant\n@T@@/T@")) != std::string::npos);
+    }
+    // an explicit kwarg wins over the map: medium_effort=false beside reasoning_effort=medium
+    {
+        ChatRequest req;
+        req.model = "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16";
+        req.messages.push_back(cmsg("user", "last"));
+        req.reasoning_effort                 = "medium";
+        req.has_enable_thinking              = true;
+        req.enable_thinking                  = true;
+        req.chat_template_kwargs["medium_effort"] = false;
+        CHECK(render_dory2(req).find("{reasoning effort: efficient}") == std::string::npos);
+    }
+    // and medium_effort=true beside reasoning_effort=high
+    {
+        ChatRequest req;
+        req.model = "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16";
+        req.messages.push_back(cmsg("user", "last"));
+        req.reasoning_effort                 = "high";
+        req.has_enable_thinking              = true;
+        req.enable_thinking                  = true;
+        req.chat_template_kwargs["medium_effort"] = true;
+        CHECK(render_dory2(req).find("{reasoning effort: efficient}") != std::string::npos);
+    }
+    // a Qwen template is untouched: no medium_effort kwarg ever reaches its context
+    {
+        ChatRequest req;
+        req.model            = "qwen3.8-27b";
+        req.reasoning_effort = "medium";
+        std::string err;
+        const nlohmann::json ctx = template_context(req, err, kQwen38Fragment);
+        CHECK(err.empty());
+        CHECK(!ctx.contains("medium_effort"));
+        CHECK_EQ(ctx.value("reasoning_effort", std::string()), std::string("medium"));
+    }
+}
+
+TEST(dory2_template_tool_call_replay_and_tool_results) {
+    // one call: reasoning + preamble in a think block, the content concatenated (the
+    // template emits no newline between the closer and content), the XML call block
+    // from an OBJECT's items, then a tool result in one user turn
+    ChatMessage t = cmsg("tool", "7C sunny");
+    t.tool_call_id = "call_0";
+    {
+        ChatRequest req;
+        req.model = "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16";
+        req.messages.push_back(cmsg("user", "Weather?"));
+        ChatMessage a;
+        a.role      = "assistant";
+        a.content   = "Let me check.";
+        a.reasoning = "The user wants weather.";
+        a.tool_calls = {{"call_0", "get_weather", R"({"city":"Kassel"})"}};
+        req.messages.push_back(a);
+        req.messages.push_back(t);
+        const std::string want = dory_expand(
+            "@S@system\n@E@\n@S@user\nWeather?@E@\n"
+            "@S@assistant\n@T@\nThe user wants weather.@/T@Let me check.\n"
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nKassel\n</parameter>\n</function>\n</tool_call>\n"
+            "@E@\n@S@user\n@RO@\n7C sunny\n@RC@\n@E@\n@S@assistant\n@T@\n");
+        CHECK_EQ(render_dory2(req), want);
+    }
+    // multiple calls in one turn, a number and an empty object, and two results grouped
+    // in ONE user turn with consecutive tool-response blocks
+    {
+        ChatRequest req;
+        req.model = "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16";
+        req.messages.push_back(cmsg("user", "Two calls"));
+        ChatMessage a;
+        a.role       = "assistant";
+        a.tool_calls = {{"call_0", "get_weather", R"({"city":"A","days":3})"},
+                        {"call_1", "ping", "{}"}};
+        req.messages.push_back(a);
+        ChatMessage r1 = cmsg("tool", "one");
+        r1.tool_call_id = "call_0";
+        ChatMessage r2 = cmsg("tool", "two");
+        r2.tool_call_id = "call_1";
+        req.messages.push_back(r1);
+        req.messages.push_back(r2);
+        const std::string want = dory_expand(
+            "@S@system\n@E@\n@S@user\nTwo calls@E@\n"
+            "@S@assistant\n@T@@/T@\n"
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nA\n</parameter>\n<parameter=days>\n3\n</parameter>\n"
+            "</function>\n</tool_call>\n"
+            "<tool_call>\n<function=ping>\n</function>\n</tool_call>\n"
+            "@E@\n@S@user\n@RO@\none\n@RC@\n@RO@\ntwo\n@RC@\n@E@\n@S@assistant\n@T@\n");
+        CHECK_EQ(render_dory2(req), want);
+    }
+}
+
+TEST(dory2_template_renders_the_tools_block_and_the_xml_instruction) {
+    ChatRequest req;
+    req.model = "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16";
+    req.messages.push_back(cmsg("system", "SYS"));
+    req.messages.push_back(cmsg("user", "Hi"));
+    ToolSpec t;
+    t.name        = "get_weather";
+    t.description = "Current weather in a city";
+    t.parameters  = nlohmann::json::parse(
+        R"({"type":"object","properties":{"city":{"type":"string","description":"City name"}},"required":["city"]})");
+    req.tools.push_back(t);
+    const std::string got = render_dory2(req);
+    // the tools block hangs off the system turn, with the XML call instruction the
+    // template teaches (its example uses the `<tool_call>`/`<function=` tags)
+    const std::string head = dory_expand(
+        "@S@system\nSYS\n\n# Tools\n\nYou have access to the following functions:\n\n<tools>\n"
+        "<function>\n<name>get_weather</name>\n<description>Current weather in a city</description>\n"
+        "<parameters>\n<parameter>\n<name>city</name>\n<type>string</type>\n<description>City name</description>\n"
+        "</parameter>\n<required>[\"city\"]</required>\n</parameters>\n</function>\n</tools>\n\n");
+    CHECK(got.rfind(head, 0) == 0);
+    CHECK(got.find("<tool_call>\n<function=example_function_name>\n") != std::string::npos);
+    CHECK(got.find(std::string(markers::kDory2ToolResponseOpen)) == std::string::npos);
+    CHECK(got.find(std::string(markers::kDory2ToolResponseClose)) == std::string::npos);
+    const std::string tail = dory_expand("@S@user\nHi@E@\n@S@assistant\n@T@\n");
+    CHECK(got.size() > tail.size() && got.substr(got.size() - tail.size()) == tail);
 }
