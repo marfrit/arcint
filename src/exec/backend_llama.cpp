@@ -2462,7 +2462,7 @@ public:
                     // The template reads preserve_thinking, or Dory 2.0's inverse
                     // truncate_history_thinking which template_context translates from it.
                     {"supports_preserve_thinking", template_src_.find("preserve_thinking") != std::string::npos ||
-                                                        is_dory2_template(template_src_)};
+                                                        is_dory2_template(template_src_)},
                     // The reasoning_effort levels the template takes (the ones it
                     // quotes), from the scan the render maps a client's level with;
                     // empty for a template that does not read the variable.
