@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Deterministic writer for the tiny 'nanbeige' GGUF fixtures (tests/test_nanbeige.cpp).
 
-TQ #470: the pin's looped trunk (src/models/nanbeige.cpp, contrib/llama.cpp 0616) is tested
+TQ #470: the pin's looped trunk (src/models/nanbeige.cpp, contrib/llama.cpp 0618) is tested
 against files this script writes - all-f32, two physical blocks, four query heads over two KV
 heads, head dim 16, 260 vocabulary rows (the first 256 are the gpt-2 bytes 0..255 under their
 hex names, the last four the special tokens). Every tensor name and shape is the one

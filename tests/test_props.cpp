@@ -330,7 +330,7 @@ TEST(props_reports_the_dory_loops_and_kv_mode) {
     }
 }
 
-// Nanbeige 4.3 3B (contrib/llama.cpp 0616): the loops the file declares, the physical blocks,
+// Nanbeige 4.3 3B (contrib/llama.cpp 0618): the loops the file declares, the physical blocks,
 // the KV layers they imply (block_count * loops, one slot per execution layer) and the norm flag
 // the graph runs - and null for every other model.
 TEST(props_reports_the_nanbeige_loops_and_kv) {

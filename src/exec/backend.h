@@ -235,7 +235,7 @@ struct ModelStatus {
     int    loop_passes = 0, loop_passes_max = 0, loop_passes_reserved = 0, loop_passes_file = 0;
     int    loop_state_rows     = 0;
 
-    // Nanbeige 4.3 3B (arch 'nanbeige', the pin's looped trunk, contrib/llama.cpp 0616): the loop
+    // Nanbeige 4.3 3B (arch 'nanbeige', the pin's looped trunk, contrib/llama.cpp 0618): the loop
     // count and block count the file declares, the KV layers they imply (core/nanbeige.h: one
     // slot per execution layer) and the norm flag the graph runs. present is false for every
     // other model and for the stub, which /props prints as null.

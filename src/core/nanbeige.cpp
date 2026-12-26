@@ -15,7 +15,7 @@ std::string nanbeige_check_loaded(int block_count, int num_loops, int kv_layers_
     }
     if (physical_built != block_count) {
         return "nanbeige: libllama built " + std::to_string(physical_built) + " physical blocks, the file declares " +
-               std::to_string(block_count) + " (contrib/llama.cpp patch 0616: llama_model_n_layer_physical answers the blocks)";
+               std::to_string(block_count) + " (contrib/llama.cpp patch 0618: llama_model_n_layer_physical answers the blocks)";
     }
     const int kv_want = nanbeige_kv_layers(block_count, num_loops);
     if (kv_layers_built != kv_want) {

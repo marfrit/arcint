@@ -1022,7 +1022,7 @@ public:
         if (admitted.model == AdmittedModel::Dory1_0_4B || admitted.model == AdmittedModel::Dory2_0_4B)
             throw std::runtime_error("a dory model: this build's llama.cpp lacks contrib/llama.cpp patch 0108");
 #endif
-        // Nanbeige 4.3 3B (arch 'nanbeige', the pin's looped trunk, contrib/llama.cpp 0616): the
+        // Nanbeige 4.3 3B (arch 'nanbeige', the pin's looped trunk, contrib/llama.cpp 0618): the
         // layers libllama built must be the ones the file's loop count implies - the KV cache
         // carries block_count * num_loops slots (44 for the shipped file's 22 blocks at 2 loops)
         // and the weights the block_count physical blocks - or the start is refused, never served

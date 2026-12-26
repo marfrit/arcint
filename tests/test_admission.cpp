@@ -165,7 +165,7 @@ TEST(admission_a_looped_file_is_not_matched_on_its_slot_space) {
     }
 }
 
-// Nanbeige 4.3 3B (`nanbeige`, the pin's looped trunk, contrib/llama.cpp 0616): 22 physical
+// Nanbeige 4.3 3B (`nanbeige`, the pin's looped trunk, contrib/llama.cpp 0618): 22 physical
 // blocks at 2 loops; the backend hands admission llama_model_n_layer_physical (22), the same
 // choice dory, inkling2_loop and qwen35_loop make - the executed count (44) is the KV space,
 // not the identity (core/nanbeige.h). No card row yet: the tier is not upgraded (TQ #470).

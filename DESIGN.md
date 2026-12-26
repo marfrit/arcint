@@ -447,7 +447,7 @@ measured on 2026-11-07.
   card rows owed, TQ #453).
 
 - **Nanbeige 4.3-3B** (`nanbeige`, Nanbeige4.3-3B, admitted 2026-12-26 at tier `runs`
-  until the card gate TQ #470; contrib/llama.cpp patch 0616; `src/core/nanbeige.h`).
+  until the card gate TQ #470; contrib/llama.cpp patch 0618; `src/core/nanbeige.h`).
   `code`, read from the GGUF's metadata: 22 physical blocks, 3072 wide, 48 query heads over
   8 KV heads, key length 128, vocabulary 166,144, and the 22 blocks run `nanbeige.num_loops`
   (2 in the shipped file) passes over the same weights, each pass with its own KV slot

@@ -3,7 +3,7 @@
 
 namespace lgc {
 
-// Nanbeige 4.3 3B ('nanbeige', the pin's looped trunk, contrib/llama.cpp 0616): block_count
+// Nanbeige 4.3 3B ('nanbeige', the pin's looped trunk, contrib/llama.cpp 0618): block_count
 // physical blocks run num_loops passes over one set of weights, each pass with its own KV slot,
 // and output_norm at the end of every loop when skip_loop_final_norm is false or absent, once
 // after the last loop when it is true (the pin's src/models/nanbeige.cpp, checked line against

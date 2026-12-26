@@ -62,7 +62,7 @@ bool is_inkling2_mini(std::string_view arch, const ModelGeometry& g) {
            g.head_dim == 128 && g.n_vocab == 200058;
 }
 
-// Nanbeige 4.3 3B ('nanbeige', the pin's looped trunk, contrib/llama.cpp 0616): 22 PHYSICAL
+// Nanbeige 4.3 3B ('nanbeige', the pin's looped trunk, contrib/llama.cpp 0618): 22 PHYSICAL
 // blocks, 3072 wide, 48 query heads over 8 KV heads, key length 128, 166,144 tokens (`code`: the
 // GGUF's header). The trunk runs num_loops passes (2 in the shipped file) over the same weights,
 // one KV slot per pass, so llama_model_n_layer reports the executed count (44 at 2 loops) and the

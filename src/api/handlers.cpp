@@ -659,7 +659,7 @@ json props(const Context& ctx) {
                          {"state_rows", st.loop_state_rows},
                          {"switch", cfg.llama_qwen35_loop_passes}};
          }()},
-        // Nanbeige 4.3 3B (arch 'nanbeige', the pin's looped trunk, contrib/llama.cpp 0616): the
+        // Nanbeige 4.3 3B (arch 'nanbeige', the pin's looped trunk, contrib/llama.cpp 0618): the
         // loops the file declares, the physical blocks, the KV layers they imply (block_count *
         // loops, one slot per execution layer) and the norm flag the graph runs. Null for every
         // other model.

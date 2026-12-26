@@ -1,4 +1,4 @@
-// Nanbeige 4.3 3B ('nanbeige', the pin's looped trunk, contrib/llama.cpp 0616): the KV sizing
+// Nanbeige 4.3 3B ('nanbeige', the pin's looped trunk, contrib/llama.cpp 0618): the KV sizing
 // rule, the load contract, and the looped graph's numerics - output_norm at the end of every
 // loop when skip_loop_final_norm is false or absent, once after the last loop when true, one KV
 // slot per execution layer (block_count * num_loops), multi-step decode included.
