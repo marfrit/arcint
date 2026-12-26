@@ -222,8 +222,10 @@ struct ModelStatus {
     // A Dory model (core/dory.h): the loop count and recurrent KV mode that serve, each with
     // where it came from, and the physical and executed layer counts. present is false for
     // every other model and the stub, which /props prints as null.
-    bool       dory_present = false;
+    bool       dory_present          = false;
     DoryServed dory;
+    int        dory_loop_draft       = 0;   // --llama-dory-loop-draft N (0: off)
+    int        dory_loop_draft_loops = 0;   // --llama-dory-loop-draft-loops D (0 when off)
 
     // The looped 27B (arch qwen35_loop, contrib/llama.cpp 0414-0422): the pass count the context
     // runs, the file's ceiling (loop.max_passes), the passes its cache rows cover and the count it

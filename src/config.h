@@ -253,6 +253,14 @@ struct Config {
     // that names none (or the unit's default effort's). 0: off, every request runs the unit's
     // count. Needs the last_loop recurrent KV (--llama-dory-kv, or the file's own).
     int         llama_dory_max_loops = 0;
+    // --llama-dory-loop-draft N (Dory 2.0 self-speculative loop decoding, TQ #454):
+    // draft N tokens (1..8; 0 = off, default) at --llama-dory-loop-draft-loops D
+    // (default 1) on a scratch sequence and verify in one batched pass at the lane's
+    // target loop count (2..4), rolling back rejected KV + GDP state via rs_replay.
+    int         llama_dory_loop_draft             = 0;
+    int         llama_dory_loop_draft_loops       = 1;
+    bool        llama_dory_loop_draft_loops_given = false;
+    double      llama_dory_loop_draft_min_p       = 0.0;
     // --llama-qwen35-loop-passes N (the looped 27B, arch 'qwen35_loop'; the loop series 0414-0422): run the
     // trunk's core blocks N times per token, the pass count of the whole context (1 to 4 served; the
     // engine's own maximum and reserved count are read at the load, exec/backend_llama.cpp). 0: the file's

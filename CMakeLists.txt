@@ -199,6 +199,7 @@ if(ARCINT_LLAMA)
   find_package(OpenCL REQUIRED)
   target_sources(arcint_core PRIVATE src/exec/backend_llama.cpp src/exec/llama_spec.cpp src/exec/llama_dflash.cpp
                                      src/exec/llama_dspark.cpp src/exec/llama_eagle3_v2.cpp
+                                     src/exec/llama_dory_loop_draft.cpp
                                      src/exec/llama_copy_lookup.cpp src/exec/llama_toolgrammar.cpp)
   # The DFlash2 drafter's red cases (tests/dflash/legs.sh): a build with a
   # mutant compiled in, which says so at load. 0 is the served build; the
@@ -423,6 +424,7 @@ if(ARCINT_TESTS)
     tests/test_dflash_mask.cpp
     tests/test_dspark.cpp
     tests/test_eagle3_v2.cpp
+    tests/test_dory_loop_draft.cpp
     tests/test_spec_state.cpp
     tests/test_bytes.cpp
     tests/test_token_ids.cpp

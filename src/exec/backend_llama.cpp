@@ -74,6 +74,7 @@ extern "C" int stbi_info_from_memory(unsigned char const* buffer, int len, int* 
 #include "exec/chat_json.h"
 #include "exec/llama_layer_split.h"
 #include "exec/opencl_card_select.h"
+#include "exec/dory_loop_draft_plan.h"
 #include "exec/llama_spec.h"
 #include "exec/dspark_ring.h"   // dspark_shortlist_resolve
 #include "exec/llama_toolgrammar.h"
@@ -1015,6 +1016,10 @@ public:
                 throw std::runtime_error(no);
             status_.dory_present = true;
             status_.dory         = ds;
+            if (const std::string no = dory_loop_draft_arch_refusal(
+                    ds.arch, cfg.llama_dory_loop_draft, ds.loops, ds.max_loops, cfg.llama_dory_loop_draft_loops);
+                !no.empty())
+                throw std::runtime_error(no);
             // --llama-swa-window with last_loop: the mode overwrites each loop
             // pass's KV, so a prompt's prefill depends on where the chunk
             // boundaries fall (upstream's own test compares such a model only
@@ -1065,6 +1070,9 @@ public:
             throw std::runtime_error("a nanbeige model: this build's llama.cpp lacks contrib/llama.cpp patch 0108 "
                                      "(llama_model_n_layer_physical); the looped trunk's KV sizing cannot be checked without it");
 #endif
+        if (cfg.llama_dory_loop_draft > 0 && !status_.dory_present)
+            throw std::runtime_error(dory_loop_draft_arch_refusal(a, cfg.llama_dory_loop_draft, 0, 0,
+                                                                   cfg.llama_dory_loop_draft_loops));
         // Neutrino-2 (arch 'inkling2_loop' with fv51=true, TQ #460): the layers libllama built must
         // be the ones the file's loop geometry implies - the KV cache carries one slot per execution
         // layer (48 for the bundled file: 24 blocks, core [6, 18) at 3 passes, the pin's expansion,
@@ -1249,10 +1257,13 @@ public:
             throw std::runtime_error("--llama-swa-window: this build's llama.cpp lacks contrib/llama.cpp patch 0153 "
                                      "(llama_memory_attn_seq_pos_min)");
 #endif
+        const bool dory_loop_draft_on = cfg.llama_dory_loop_draft > 0;
         llama_context_params cp = llama_context_default_params();
-        cp.n_ctx           = static_cast<uint32_t>(pool);
-        cp.n_seq_max       = static_cast<uint32_t>(lanes_);
-        cp.kv_unified      = named_;
+        // Self-speculative loop drafting forks a scratch sequence (seq_dft = lanes_)
+        // inside a unified KV pool (zero-copy seq_cp) with +256 scratch cell headroom.
+        cp.n_ctx           = static_cast<uint32_t>(dory_loop_draft_on ? pool + 256 : pool);
+        cp.n_seq_max       = static_cast<uint32_t>(dory_loop_draft_seq_max(lanes_, dory_loop_draft_on));
+        cp.kv_unified      = named_ || dory_loop_draft_on;
         cp.n_batch         = static_cast<uint32_t>(n_batch_);
         // with the expert cache a prefill ubatch gathers the bank's routed experts
         // over the link once: the whole batch in one ubatch reads them once per
@@ -1286,7 +1297,7 @@ public:
         // --llama-mtp / --llama-dflash / --llama-copy-lookup: per-token snapshots of the recurrent
         // state, so a rejected draft rolls back on the device
         // (llama_memory_seq_rm); a verify of N + 1 rows rolls back up to N
-        const int n_spec = std::max(cfg.llama_copy_lookup,
+        const int n_spec = std::max(std::max(cfg.llama_copy_lookup, cfg.llama_dory_loop_draft),
                                     cfg.llama_dflash_on() ? cfg.llama_dflash : std::max(cfg.llama_mtp, 0));
         if (n_spec > 0) cp.n_rs_seq = static_cast<uint32_t>(n_spec);
         // logits rows: the last token a step, or a verify's 1 + drafts, per
@@ -1535,6 +1546,23 @@ public:
                 log::warn("load", "named lanes: the DFlash draft context takes no cell windows (a sliding-window "
                                   "cache); its attention spans its own window");
         }
+        if (dory_loop_draft_on) {
+            std::string err;
+            auto loops_fn = [this](int seq) -> int {
+                if (dory_turn_ && seq >= 0 && static_cast<size_t>(seq) < slot_loops_.size())
+                    return slot_loops_[static_cast<size_t>(seq)];
+                return status_.dory.loops;
+            };
+            spec_ = make_llama_dory_loop_draft(ctx_, cfg.llama_dory_loop_draft, cfg.llama_dory_loop_draft_loops,
+                                               lanes_, cfg.llama_dory_loop_draft_min_p, std::move(loops_fn), err);
+            if (!spec_)
+                throw std::runtime_error(log::format("--llama-dory-loop-draft %d: %s", cfg.llama_dory_loop_draft, err.c_str()));
+            n_draft_                      = cfg.llama_dory_loop_draft;
+            dory_loop_draft_              = true;
+            mtp_min_p_                    = cfg.llama_dory_loop_draft_min_p;
+            status_.dory_loop_draft       = n_draft_;
+            status_.dory_loop_draft_loops = cfg.llama_dory_loop_draft_loops;
+        }
         if (cfg.llama_copy_lookup > 0) {
             if (spec_) {
                 spec_ = make_llama_copy_lookup_overlay(std::move(spec_), n_draft_, cfg.llama_copy_lookup, lanes_,
@@ -1557,7 +1585,7 @@ public:
         // --llama-dory-max-loops: the count each lane's cells were written at, and the one the context
         // is set to. Every request is served at one count (generate), a decode sets it under mu_
         if (status_.dory_present && status_.dory.max_loops > 0) {
-            if (spec_)
+            if (spec_ && !dory_loop_draft_)
                 throw std::runtime_error("--llama-dory-max-loops: a drafter shares the context's decodes; start without --llama-mtp/-dflash");
             dory_turn_       = true;
             dory_ctx_loops_  = status_.dory.loops;
@@ -3394,6 +3422,7 @@ private:
         const int              cap    = cap_[static_cast<size_t>(seq)];   // the lane's context
         const std::vector<int> prompt = prompt_tokens(in);
         stats.prompt_tokens = static_cast<int>(prompt.size());
+        if (dory_turn_) stats.dory_loops = dory_run_loops(in.dory_loops, status_.dory.loops);
         if (prompt.empty()) return FinishReason::Stop;
         if (static_cast<int>(prompt.size()) >= cap) {
             log::warn("slot", "lane %d: prompt of %zu tokens does not fit n_ctx %d", seq, prompt.size(), cap);
@@ -3448,6 +3477,8 @@ private:
                 throw std::runtime_error(log::format("the slot loan's state is %s; refusing this request (a lent slot must never be read as an expert)",
                                                      llama_context_slot_loan_state(ctx_) ? llama_context_slot_loan_state(ctx_) : "unusable"));
 #endif
+            dory_prepare_locked(seq, in, have, stats);
+            if (stats.dory_reprefill) spec_->reset(seq);
             size_t common = kv_prefix_common(have, prompt, n_pre, in.cache_prompt);
             // ARCINT_MTP_CAPTURE (exec/mtp_capture.h): every prompt token must decode, or its rows
             // are missing from the capture; the lane starts empty (the same cut a diverging prompt takes)
@@ -4628,7 +4659,8 @@ private:
     llama_model*                          dflash_model_ = nullptr;   // --llama-dflash-gguf
     bool                                  dflash_    = false;     // the drafter is a dflash GGUF's (DFlash2 or DSpark)
     bool                                  dspark_    = false;     // ... and that drafter is Inkling 2's DSpark
-    bool                                  eagle3_v2_ = false;     // ... or Neutrino-2's EAGLE-3 v2 NF4 head
+    bool                                  eagle3_v2_       = false;   // ... or Neutrino-2's EAGLE-3 v2 NF4
+    bool                                  dory_loop_draft_ = false;   // --llama-dory-loop-draft: Dory 2.0 self-speculation head
     llama_context*                        ctx_   = nullptr;
 #ifdef ARCINT_MTMD
     mtmd_context*                         mctx_  = nullptr;   // --mmproj (libmtmd)

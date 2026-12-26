@@ -1,4 +1,5 @@
 #include "config.h"
+#include "exec/dory_loop_draft_plan.h"
 
 #include "core/chat.h"
 #include "core/sampling.h"
@@ -495,6 +496,16 @@ std::string usage_text() {
         "                            serves per_loop too) and N >= --llama-dory-loops; a\n"
         "                            change of count re-prefills the slot. Default 0, off\n"
         "                            (contrib/llama.cpp 0118)\n"
+        "  --llama-dory-loop-draft N Dory 2.0 self-speculative loop decoding: draft N\n"
+        "                            tokens (1 to 8, default 0 = off) at fewer loops on a\n"
+        "                            scratch sequence, verify 1 + N at target loops (2..4)\n"
+        "                            with hybrid KV + GDP rs_replay rollback (patch 0622)\n"
+        "  --llama-dory-loop-draft-loops D\n"
+        "                            loop count for Dory 2.0 self-speculation drafting\n"
+        "                            (1 to 3, default 1; must be < target loops)\n"
+        "  --llama-dory-loop-draft-min-p P\n"
+        "                            stop Dory 2.0 self-speculation chain when top-1\n"
+        "                            draft prob < P in [0, 1) (default 0: off)\n"
         "  --llama-qwen35-loop-passes N\n"
         "                            a looped 27B (architecture 'qwen35_loop'): run the\n"
         "                            trunk's core blocks N times per token, 1 to 4 (the artifact's own\n"
@@ -672,6 +683,16 @@ ArgParse parse_args(int argc, char** argv, Config& cfg) {
         } else if (arg == "--llama-dory-max-loops") {
             if (!value(v) || !parse_int(v, cfg.llama_dory_max_loops) || cfg.llama_dory_max_loops < 0 || cfg.llama_dory_max_loops > 4)
                 return fail("--llama-dory-max-loops needs a loop count from 1 to 4 (0: off)");
+        } else if (arg == "--llama-dory-loop-draft") {
+            if (!value(v) || !parse_int(v, cfg.llama_dory_loop_draft) || cfg.llama_dory_loop_draft < 0 || cfg.llama_dory_loop_draft > kDoryLoopDraftMax)
+                return fail("--llama-dory-loop-draft needs 0 (off) or 1 to " + std::to_string(kDoryLoopDraftMax));
+        } else if (arg == "--llama-dory-loop-draft-loops") {
+            if (!value(v) || !parse_int(v, cfg.llama_dory_loop_draft_loops) || cfg.llama_dory_loop_draft_loops < 1 || cfg.llama_dory_loop_draft_loops >= kDoryMaxLoops)
+                return fail("--llama-dory-loop-draft-loops needs 1 to " + std::to_string(kDoryMaxLoops - 1));
+            cfg.llama_dory_loop_draft_loops_given = true;
+        } else if (arg == "--llama-dory-loop-draft-min-p") {
+            if (!value(v) || !parse_double(v, cfg.llama_dory_loop_draft_min_p) || cfg.llama_dory_loop_draft_min_p < 0.0 || cfg.llama_dory_loop_draft_min_p >= 1.0)
+                return fail("--llama-dory-loop-draft-min-p needs a probability in [0, 1)");
         } else if (arg == "--llama-qwen35-loop-passes") {
             // the looped 27B (arch 'qwen35_loop', the loop series 0414-0422): the pass count of the context,
             // 1 to 4 served. What the loaded file can actually do - its loop.max_passes and the reserve the
@@ -1291,6 +1312,14 @@ ArgParse parse_args(int argc, char** argv, Config& cfg) {
         if (cfg.tts || !cfg.mmproj_path.empty())
             return fail("--llama-dory-max-loops: a 'dory' model has no projector; start without --mmproj and --tts");
     }
+    if (const std::string no = dory_loop_draft_config_refusal(
+            cfg.llama_dory_loop_draft, cfg.llama_dory_loop_draft_loops, cfg.llama_dory_loop_draft_loops_given,
+            cfg.llama_dory_loop_draft_min_p, cfg.llama_dory_loops, cfg.llama_dory_max_loops,
+            cfg.llama_mtp > 0 || !cfg.llama_mtp_gguf.empty(), cfg.llama_dflash_on());
+        !no.empty())
+        return fail(no);
+    if (cfg.llama_dory_loop_draft > 0 && (cfg.tts || !cfg.mmproj_path.empty()))
+        return fail("--llama-dory-loop-draft: a 'dory2' model has no projector; start without --mmproj and --tts");
     // --tts: a mmproj with the audio-generation half and the enrolled voices'
     // directory. The flag without either is a boot error, not a request-time
     // one: the process could never answer the routes it was told to serve.
@@ -1391,8 +1420,10 @@ ArgParse parse_args(int argc, char** argv, Config& cfg) {
         if (cfg.llama_expert_cache_on() || !cfg.llama_expert_cache_mib_dev.empty() ||
             !cfg.llama_expert_profile.empty() || !cfg.llama_expert_cache_save.empty())
             card_only += ", --llama-expert-cache (-mib, -profile, -save)";
-        if (cfg.llama_dory_loops > 0 || !cfg.llama_dory_kv.empty() || cfg.llama_dory_max_loops > 0)
-            card_only += ", --llama-dory-loops/-kv/-max-loops";
+        if (cfg.llama_dory_loops > 0 || !cfg.llama_dory_kv.empty() || cfg.llama_dory_max_loops > 0 ||
+            cfg.llama_dory_loop_draft > 0 || cfg.llama_dory_loop_draft_loops_given ||
+            cfg.llama_dory_loop_draft_min_p > 0.0)
+            card_only += ", --llama-dory-loops/-kv/-max-loops/-loop-draft";
         if (cfg.llama_mtp > 0 || !cfg.llama_mtp_vocab.empty() || !cfg.llama_mtp_gguf.empty() ||
             cfg.llama_mtp_min_p > 0.0 || cfg.llama_mtp_policy || !cfg.llama_mtp_cost_seed.empty() ||
             cfg.llama_mtp_depth_max > 0 || cfg.llama_dflash_on() || cfg.llama_dflash > 0)

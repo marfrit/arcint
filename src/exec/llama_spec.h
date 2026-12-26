@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <ggml.h>
 #include <memory>
 #include <stdexcept>
@@ -225,6 +226,15 @@ std::unique_ptr<LlamaSpec> make_llama_copy_lookup(llama_context* ctx_tgt, int n_
 // Hybrid overlay: tries CPU N-gram copy-lookup first; misses delegate to `inner`.
 std::unique_ptr<LlamaSpec> make_llama_copy_lookup_overlay(std::unique_ptr<LlamaSpec> inner, int inner_n_draft,
                                                           int copy_max, int n_seq, int ngram, int min_hit);
+
+// Dory 2.0 self-speculative loop decoding (TQ #454, patch 0622): drafts at
+// `draft_loops` (default 1) on scratch sequence `seq_dft = n_seq` via zero-copy
+// KV / copy-on-write recurrent seq_cp, frees `seq_dft`, then verifies `1 + N`
+// tokens on the lane at its target loop count (`target_loops_fn(seq)`) with
+// rs_replay rollback. Steps aside cleanly when target_loops <= draft_loops.
+std::unique_ptr<LlamaSpec> make_llama_dory_loop_draft(llama_context* ctx_tgt, int n_draft, int draft_loops,
+                                                      int n_seq, double min_p,
+                                                      std::function<int(int)> target_loops_fn, std::string& err);
 
 }  // namespace lgc
 

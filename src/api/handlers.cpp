@@ -625,6 +625,8 @@ json props(const Context& ctx) {
                            // dory2 only: GDP recurrent+conv state layers per loop (23/34/45/56).
                            // null on dory1.
                            {"gdp_state_layers", d2 ? json(st.dory.gdp_state_layers) : json(nullptr)},
+                           {"loop_draft", st.dory_loop_draft},
+                           {"loop_draft_loops", st.dory_loop_draft > 0 ? json(st.dory_loop_draft_loops) : json(nullptr)},
                            {"effort_loops", [&]() {
                                 if (st.dory.max_loops <= 0) return json(nullptr);
                                 json m = json::object();
