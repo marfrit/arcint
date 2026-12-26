@@ -1442,6 +1442,425 @@ index c2a1210..5ce7909 100644
                  const int k4 = t << 2;
                  if (cnt == 1) {
                      acc[0] = mad(c.s0, x_s[0][k4 + 0], acc[0]);
+diff --git a/ggml/src/ggml-opencl/kernels/fv51_trellis_i8.cl b/ggml/src/ggml-opencl/kernels/fv51_trellis_i8.cl
+new file mode 100644
+index 0000000..47ff208
+--- /dev/null
++++ b/ggml/src/ggml-opencl/kernels/fv51_trellis_i8.cl
+@@ -0,0 +1,413 @@
++// 0624: SG16 Xe2 XMX INT8 DPAS kernels for Neutrino-2 FV51 tail-biting trellis
++// (GGML_OP_FV51_TRELLIS_MM_ID and GGML_OP_FV51_TRELLIS_MM).
++//
++// Uses L2-resident pre-expanded cb65k (65536 x int8x4 as uint32_t, 256 KB),
++// pure-register 8-step (K=32) trellis chunk extraction (zero tile SLM), optional
++// zero-padding SG16 big-endian ushort[9*r][16] coalesced weight layout, and
++// intel_sub_group_i8_i8_matrix_mad_k32 (one DPAS per K=32 chunk; weights share
++// a single per-row alpha / 36.0f scale).
++//
++// Built with -cl-intel-256-GRF-per-thread -DSG=16 (gated by GGML_OPENCL_FV51_I8).
++// fv51_ops.inc is prepended at build time.
++
++#ifndef FV51_I8_HOST_REPLAY
++#pragma OPENCL EXTENSION cl_khr_fp16 : enable
++#pragma OPENCL EXTENSION cl_intel_subgroups : enable
++#pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
++#pragma OPENCL EXTENSION cl_intel_subgroup_matrix_multiply_accumulate : enable
++#define FV51_I8_REQD __attribute__((intel_reqd_sub_group_size(16)))
++#else
++#define FV51_I8_REQD
++#endif
++
++#ifndef SG
++#define SG 16
++#endif
++
++#if SG == 16
++
++#define FV51_I8_XT   32
++#define FV51_I8_XSG  8
++#define FV51_I8_XTHR (FV51_I8_XSG * 16)
++
++static inline int fv51_i8_col(int p, int n_used, int ne11) {
++    const int t = n_used > 0 ? p / n_used : 0;
++    const int i = n_used > 0 ? p % n_used : 0;
++    return ne11 > 0 ? (i % ne11) + t * ne11 : t;
++}
++
++static inline int8 fv51_i8_load_bq(
++        FV51_GLOBAL const uint * cb65k,
++        const uint idx8[8]) {
++    return FV51_INT8(
++        as_int(cb65k[idx8[0]]),
++        as_int(cb65k[idx8[1]]),
++        as_int(cb65k[idx8[2]]),
++        as_int(cb65k[idx8[3]]),
++        as_int(cb65k[idx8[4]]),
++        as_int(cb65k[idx8[5]]),
++        as_int(cb65k[idx8[6]]),
++        as_int(cb65k[idx8[7]]));
++}
++
++// 1. M=1 direct MoE trellis INT8 DPAS decode (zero route_tiles, zero FillBuffer):
++//    lws = { 16, 4, 1 } (64 rows/WG), gws = { 16, ceil_div(R, 64) * 4, n_used }
++FV51_I8_REQD
++kernel void kernel_fv51_trellis_mv_id_i8(
++        FV51_GLOBAL const char * pay,   ulong off_pay,
++        FV51_GLOBAL const char * alpha, ulong off_al,  ulong nb_a1,
++        FV51_GLOBAL const char * meta,  ulong off_me,  ulong nb_m1,
++        FV51_GLOBAL const uint * cb65k,
++        FV51_GLOBAL const char * ids,   ulong off_ids, ulong nbi0,
++        FV51_GLOBAL const char * xq,
++        FV51_GLOBAL const float * xd,
++        FV51_GLOBAL char       * dst,   ulong off_dst, ulong nb_d1,
++        int R, int n_expert, int ne11, int n_used, int ntr, int is_dn, int repacked) {
++    FV51_LOCAL_VAR ushort xq_u16[288];
++    FV51_LOCAL_VAR float  xd_s[18];
++
++    const int lane = (int) get_sub_group_local_id();
++    const int sgi  = (int) get_sub_group_id();
++    const int lid  = sgi * 16 + lane;
++    const int used = (int) get_global_id(2);
++    if (used >= n_used) {
++        return;
++    }
++
++    const int rb  = (int) get_group_id(1) * 4 + sgi;
++    const int row = rb * 16 + lane;
++    const bool active = row < R;
++
++    const int ex = ((FV51_GLOBAL const int *) (ids + off_ids + (ulong) used * nbi0))[0];
++    FV51_GLOBAL float * out = (FV51_GLOBAL float *) (dst + off_dst + (ulong) used * nb_d1);
++    if (ex < 0 || ex >= n_expert) {
++        if (active) {
++            out[row] = 0.0f;
++        }
++        return;
++    }
++
++    const int col_r = is_dn ? 1 : 0;
++    const int col_o = is_dn ? 3 : 2;
++    FV51_GLOBAL const uint * meta_ex = (FV51_GLOBAL const uint *) (meta + off_me + (ulong) ex * nb_m1);
++    const int r = (int) meta_ex[col_r];
++    const ulong off = (ulong) meta_ex[col_o];
++
++    const int tile_bytes = 18 * r;
++    const int n_u16      = 9 * r;
++    const int K          = ntr * 576;
++    const int x_col      = (ne11 == 1) ? 0 : used;
++    FV51_GLOBAL const uchar * paid_raw = (FV51_GLOBAL const uchar *) (pay + off_pay) + off;
++    FV51_GLOBAL const ushort * paid_sg = (FV51_GLOBAL const ushort *) (pay + off_pay + off);
++    FV51_GLOBAL const ushort * xq_base = (FV51_GLOBAL const ushort *) (xq + (ulong) x_col * (ulong) K);
++    FV51_GLOBAL const float  * xd_base = xd + (ulong) x_col * (ulong) (ntr * 18);
++
++    float acc = 0.0f;
++    for (int tile = 0; tile < ntr; ++tile) {
++        for (int i = lid; i < 288; i += 64) {
++            xq_u16[i] = xq_base[(ulong) tile * 288ul + (ulong) i];
++        }
++        if (lid < 18) {
++            xd_s[lid] = xd_base[(ulong) tile * 18ul + (ulong) lid];
++        }
++        barrier(CLK_LOCAL_MEM_FENCE);
++
++        FV51_GLOBAL const uchar  * tp_raw = paid_raw + ((ulong) (active ? row : 0) * (ulong) ntr + (ulong) tile) * (ulong) tile_bytes;
++        FV51_GLOBAL const ushort * tp_sg  = paid_sg  + ((ulong) rb * (ulong) ntr + (ulong) tile) * (ulong) (n_u16 * 16);
++        uint prev16 = 0u;
++        uint odd_carry = 0u;
++        if (active) {
++            if (repacked) {
++                prev16 = (uint) tp_sg[(n_u16 - 1) * 16 + lane];
++            } else {
++                prev16 = ((uint) tp_raw[tile_bytes - 2] << 8) | (uint) tp_raw[tile_bytes - 1];
++            }
++        }
++
++        for (int j = 0; j < 18; ++j) {
++            int8 bq = FV51_INT8_ZERO;
++            if (active) {
++                const ulong lo64 = repacked
++                    ? fv51_load_chunk_sg16(tp_sg, lane, j, r, &odd_carry)
++                    : fv51_load_chunk_raw(tp_raw, j, r);
++                uint idx8[8];
++                fv51_trellis_chunk8_reg(&prev16, lo64, r, idx8);
++                bq = fv51_i8_load_bq(cb65k, idx8);
++            }
++            const short8 av = FV51_SHORT8(as_short(xq_u16[j * 16 + lane]), 0, 0, 0, 0, 0, 0, 0);
++            const int8 tf = intel_sub_group_i8_i8_matrix_mad_k32(av, bq, FV51_INT8_ZERO);
++            if (active) {
++                acc += (float) tf.s0 * xd_s[j];
++            }
++        }
++        barrier(CLK_LOCAL_MEM_FENCE);
++    }
++
++    if (active) {
++        const float scale = fv51_half_at((FV51_GLOBAL const uchar *) (
++            alpha + off_al + (ulong) ex * nb_a1) + (ulong) row * 2) * (1.0f / 36.0f);
++        out[row] = acc * scale;
++    }
++}
++
++// 2. Multi-token routed MoE trellis INT8 DPAS (EAGLE-3 verify & prefill):
++//    Reuses kernel_moe_route_tiles (tile=32) + kernel_kq_mm_id_quant_i8.
++//    lws = { 16, 8, 1 } (128 rows/WG), gws = { max_tiles * 16, ceil_div(R, 128) * 8, 1 }
++FV51_I8_REQD
++kernel void kernel_fv51_trellis_mm_id_i8(
++        FV51_GLOBAL const char  * pay,   ulong off_pay,
++        FV51_GLOBAL const char  * alpha, ulong off_al, ulong nb_a1,
++        FV51_GLOBAL const char  * meta,  ulong off_me, ulong nb_m1,
++        FV51_GLOBAL const uint  * cb65k,
++        FV51_GLOBAL const char  * xq,
++        FV51_GLOBAL const float * xd,
++        FV51_GLOBAL const int   * pairs,
++        FV51_GLOBAL const int4  * tiles,
++        FV51_GLOBAL const int   * n_tiles,
++        int n_used, int ne11,
++        FV51_GLOBAL char        * dst,   ulong off_dst, ulong nb_d1, ulong nb_d2,
++        int R, int ntr, int is_dn, int repacked) {
++    const int ti = (int) get_group_id(0);
++    if (ti >= *n_tiles) {
++        return;
++    }
++    const int4 te  = tiles[ti];
++    const int ex   = te.x;
++    const int lane = (int) get_sub_group_local_id();
++    const int sgi  = (int) get_sub_group_id();
++    const int lid  = sgi * 16 + lane;
++    const int rb   = (int) get_group_id(1) * FV51_I8_XSG + sgi;
++    const int row  = rb * 16 + lane;
++    const bool active = row < R;
++    const int ng   = (te.z + 7) >> 3;
++
++    const int col_r = is_dn ? 1 : 0;
++    const int col_o = is_dn ? 3 : 2;
++    FV51_GLOBAL const uint * meta_ex = (FV51_GLOBAL const uint *) (meta + off_me + (ulong) ex * nb_m1);
++    const int r = (int) meta_ex[col_r];
++    const ulong off = (ulong) meta_ex[col_o];
++
++    const int tile_bytes = 18 * r;
++    const int n_u16      = 9 * r;
++    const int K          = ntr * 576;
++    const int n32        = ntr * 18;
++    FV51_GLOBAL const uchar  * paid_raw = (FV51_GLOBAL const uchar *)  (pay + off_pay) + off;
++    FV51_GLOBAL const ushort * paid_sg  = (FV51_GLOBAL const ushort *) (pay + off_pay + off);
++
++    float8 acc[FV51_I8_XT / 8];
++    _Pragma("unroll")
++    for (int g = 0; g < FV51_I8_XT / 8; ++g) {
++        acc[g] = FV51_FLOAT8_ZERO;
++    }
++
++    FV51_LOCAL_VAR uchar xa[9 * FV51_I8_XT * 32];
++    FV51_LOCAL_VAR float xs[9 * FV51_I8_XT];
++
++    for (int tile = 0; tile < ntr; ++tile) {
++        FV51_GLOBAL const uchar  * tp_raw = paid_raw + ((ulong) (active ? row : 0) * (ulong) ntr + (ulong) tile) * (ulong) tile_bytes;
++        FV51_GLOBAL const ushort * tp_sg  = paid_sg  + ((ulong) rb * (ulong) ntr + (ulong) tile) * (ulong) (n_u16 * 16);
++        uint prev16 = 0u;
++        uint odd_carry = 0u;
++        if (active) {
++            if (repacked) {
++                prev16 = (uint) tp_sg[(n_u16 - 1) * 16 + lane];
++            } else {
++                prev16 = ((uint) tp_raw[tile_bytes - 2] << 8) | (uint) tp_raw[tile_bytes - 1];
++            }
++        }
++
++        // Two 9-chunk (288-element) sub-batches per 576-element tile (10.4 KB SLM).
++        for (int sb = 0; sb < 2; ++sb) {
++            const int j_base = sb * 9;
++            const int k0     = tile * 576 + j_base * 32;
++            const int n_rows = ng * 8;
++            barrier(CLK_LOCAL_MEM_FENCE);
++            for (int u = lid; u < n_rows * 9 * 2; u += FV51_I8_XTHR) {
++                const int m_row = u / 18;
++                const int unit  = u % 18;
++                const int jj    = unit >> 1;
++                const int hpart = unit & 1;
++                uchar16 v = FV51_UCHAR16_ZERO;
++                if (m_row < te.z) {
++                    const int col = fv51_i8_col(pairs[te.y + m_row], n_used, ne11);
++                    v = vload16(0, (FV51_GLOBAL const uchar *) (
++                        xq + (ulong) col * (ulong) K + (ulong) k0 + (ulong) jj * 32ul + (ulong) hpart * 16ul));
++                }
++                vstore16(v, 0, xa + (jj * FV51_I8_XT + m_row) * 32 + hpart * 16);
++            }
++            for (int u = lid; u < n_rows * 9; u += FV51_I8_XTHR) {
++                const int jj    = u / n_rows;
++                const int m_row = u % n_rows;
++                xs[jj * FV51_I8_XT + m_row] = (m_row < te.z)
++                    ? xd[(ulong) fv51_i8_col(pairs[te.y + m_row], n_used, ne11) * (ulong) n32
++                         + (ulong) (tile * 18 + j_base + jj)]
++                    : 0.0f;
++            }
++            barrier(CLK_LOCAL_MEM_FENCE);
++
++            for (int jj = 0; jj < 9; ++jj) {
++                const int j = j_base + jj;
++                int8 bq = FV51_INT8_ZERO;
++                if (active) {
++                    const ulong lo64 = repacked
++                        ? fv51_load_chunk_sg16(tp_sg, lane, j, r, &odd_carry)
++                        : fv51_load_chunk_raw(tp_raw, j, r);
++                    uint idx8[8];
++                    fv51_trellis_chunk8_reg(&prev16, lo64, r, idx8);
++                    bq = fv51_i8_load_bq(cb65k, idx8);
++                }
++                for (int g = 0; g < ng; ++g) {
++                    const short8 av = as_short8(intel_sub_group_block_read_us8(
++                        (FV51_LOCAL const ushort *) (xa + (jj * FV51_I8_XT + g * 8) * 32)));
++                    const float8 xsv = vload8(0, xs + jj * FV51_I8_XT + g * 8);
++                    const int8 tf = intel_sub_group_i8_i8_matrix_mad_k32(av, bq, FV51_INT8_ZERO);
++                    if (active) {
++                        acc[g] += convert_float8(tf) * xsv;
++                    }
++                }
++            }
++        }
++    }
++
++    if (active) {
++        const float scale = fv51_half_at((FV51_GLOBAL const uchar *) (
++            alpha + off_al + (ulong) ex * nb_a1) + (ulong) row * 2) * (1.0f / 36.0f);
++        for (int g = 0; g < ng; ++g) {
++            const float8 sv = acc[g] * FV51_FLOAT8_SPLAT(scale);
++            const float vv[8] = { sv.s0, sv.s1, sv.s2, sv.s3, sv.s4, sv.s5, sv.s6, sv.s7 };
++            _Pragma("unroll")
++            for (int m = 0; m < 8; ++m) {
++                const int slot = te.y + g * 8 + m;
++                if (slot >= te.y + te.z) {
++                    continue;
++                }
++                const int pp = pairs[slot];
++                const int t  = pp / n_used;
++                const int i  = pp % n_used;
++                ((FV51_GLOBAL float *) (dst + off_dst + (ulong) t * nb_d2 + (ulong) i * nb_d1))[row] = vv[m];
++            }
++        }
++    }
++}
++
++// 3. Fixed-rate dense trellis INT8 DPAS (LM head tier 3 rate 8; any rate 4..8):
++//    lws = { 16, 8, 1 } (128 rows/WG), gws = { ceil_div(N, 32) * 16, ceil_div(R, 128) * 8, 1 }
++FV51_I8_REQD
++kernel void kernel_fv51_trellis_mm_i8(
++        FV51_GLOBAL const char  * pay,   ulong off_pay, ulong nb_pay1,
++        FV51_GLOBAL const char  * alpha, ulong off_al,
++        FV51_GLOBAL const uint  * cb65k,
++        FV51_GLOBAL const char  * xq,
++        FV51_GLOBAL const float * xd,
++        FV51_GLOBAL char        * dst,   ulong off_dst, ulong nb_d1,
++        int R, int ntr, int r, int N, int repacked) {
++    const int n0   = (int) get_group_id(0) * FV51_I8_XT;
++    if (n0 >= N) {
++        return;
++    }
++    const int cnt  = (N - n0) < FV51_I8_XT ? (N - n0) : FV51_I8_XT;
++    const int ng   = (cnt + 7) >> 3;
++    const int lane = (int) get_sub_group_local_id();
++    const int sgi  = (int) get_sub_group_id();
++    const int lid  = sgi * 16 + lane;
++    const int rb   = (int) get_group_id(1) * FV51_I8_XSG + sgi;
++    const int row  = rb * 16 + lane;
++    const bool active = row < R;
++
++    const int tile_bytes = 18 * r;
++    const int n_u16      = 9 * r;
++    const int K          = ntr * 576;
++    const int n32        = ntr * 18;
++    FV51_GLOBAL const uchar  * prow_raw = (FV51_GLOBAL const uchar *)  (pay + off_pay + (ulong) (active ? row : 0) * nb_pay1);
++    FV51_GLOBAL const ushort * paid_sg  = (FV51_GLOBAL const ushort *) (pay + off_pay);
++
++    float8 acc[FV51_I8_XT / 8];
++    _Pragma("unroll")
++    for (int g = 0; g < FV51_I8_XT / 8; ++g) {
++        acc[g] = FV51_FLOAT8_ZERO;
++    }
++
++    FV51_LOCAL_VAR uchar xa[9 * FV51_I8_XT * 32];
++    FV51_LOCAL_VAR float xs[9 * FV51_I8_XT];
++
++    for (int tile = 0; tile < ntr; ++tile) {
++        FV51_GLOBAL const uchar  * tp_raw = prow_raw + (ulong) tile * (ulong) tile_bytes;
++        FV51_GLOBAL const ushort * tp_sg  = paid_sg  + ((ulong) rb * (ulong) ntr + (ulong) tile) * (ulong) (n_u16 * 16);
++        uint prev16 = 0u;
++        uint odd_carry = 0u;
++        if (active) {
++            if (repacked) {
++                prev16 = (uint) tp_sg[(n_u16 - 1) * 16 + lane];
++            } else {
++                prev16 = ((uint) tp_raw[tile_bytes - 2] << 8) | (uint) tp_raw[tile_bytes - 1];
++            }
++        }
++
++        for (int sb = 0; sb < 2; ++sb) {
++            const int j_base = sb * 9;
++            const int k0     = tile * 576 + j_base * 32;
++            const int n_rows = ng * 8;
++            barrier(CLK_LOCAL_MEM_FENCE);
++            for (int u = lid; u < n_rows * 9 * 2; u += FV51_I8_XTHR) {
++                const int m_row = u / 18;
++                const int unit  = u % 18;
++                const int jj    = unit >> 1;
++                const int hpart = unit & 1;
++                uchar16 v = FV51_UCHAR16_ZERO;
++                if (m_row < cnt) {
++                    v = vload16(0, (FV51_GLOBAL const uchar *) (
++                        xq + (ulong) (n0 + m_row) * (ulong) K + (ulong) k0 + (ulong) jj * 32ul + (ulong) hpart * 16ul));
++                }
++                vstore16(v, 0, xa + (jj * FV51_I8_XT + m_row) * 32 + hpart * 16);
++            }
++            for (int u = lid; u < n_rows * 9; u += FV51_I8_XTHR) {
++                const int jj    = u / n_rows;
++                const int m_row = u % n_rows;
++                xs[jj * FV51_I8_XT + m_row] = (m_row < cnt)
++                    ? xd[(ulong) (n0 + m_row) * (ulong) n32 + (ulong) (tile * 18 + j_base + jj)]
++                    : 0.0f;
++            }
++            barrier(CLK_LOCAL_MEM_FENCE);
++
++            for (int jj = 0; jj < 9; ++jj) {
++                const int j = j_base + jj;
++                int8 bq = FV51_INT8_ZERO;
++                if (active) {
++                    const ulong lo64 = repacked
++                        ? fv51_load_chunk_sg16(tp_sg, lane, j, r, &odd_carry)
++                        : fv51_load_chunk_raw(tp_raw, j, r);
++                    uint idx8[8];
++                    fv51_trellis_chunk8_reg(&prev16, lo64, r, idx8);
++                    bq = fv51_i8_load_bq(cb65k, idx8);
++                }
++                for (int g = 0; g < ng; ++g) {
++                    const short8 av = as_short8(intel_sub_group_block_read_us8(
++                        (FV51_LOCAL const ushort *) (xa + (jj * FV51_I8_XT + g * 8) * 32)));
++                    const float8 xsv = vload8(0, xs + jj * FV51_I8_XT + g * 8);
++                    const int8 tf = intel_sub_group_i8_i8_matrix_mad_k32(av, bq, FV51_INT8_ZERO);
++                    if (active) {
++                        acc[g] += convert_float8(tf) * xsv;
++                    }
++                }
++            }
++        }
++    }
++
++    if (active) {
++        const float scale = fv51_half_at((FV51_GLOBAL const uchar *) (alpha + off_al) + (ulong) row * 2)
++                          * (1.0f / 36.0f);
++        for (int g = 0; g < ng; ++g) {
++            const float8 sv = acc[g] * FV51_FLOAT8_SPLAT(scale);
++            const float vv[8] = { sv.s0, sv.s1, sv.s2, sv.s3, sv.s4, sv.s5, sv.s6, sv.s7 };
++            _Pragma("unroll")
++            for (int m = 0; m < 8; ++m) {
++                if (g * 8 + m >= cnt) {
++                    continue;
++                }
++                ((FV51_GLOBAL float *) (dst + off_dst + (ulong) (n0 + g * 8 + m) * nb_d1))[row] = vv[m];
++            }
++        }
++    }
++}
++
++#endif // SG == 16
 diff --git a/ggml/src/ggml-opencl/kernels/loop_control.cl b/ggml/src/ggml-opencl/kernels/loop_control.cl
 index cf9d100..b084922 100644
 --- a/ggml/src/ggml-opencl/kernels/loop_control.cl
