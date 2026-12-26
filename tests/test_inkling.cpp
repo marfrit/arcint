@@ -164,10 +164,6 @@ constexpr const char* kInklingTemplate = R"JINJA({%- set effort_map = {"none": 0
 {%- endif -%}
 )JINJA";
 
-nlohmann::ordered_json message_of(const char* role, const char* content) {
-    return nlohmann::ordered_json{{"role", role}, {"content", content}};
-}
-
 // The same three steps the llama backend takes: a request's messages and tools
 // as the template's JSON (chat_json.h), the template's context (template_context),
 // and minja with polyfills off. `name_tool_results` is chat_messages_json's third
@@ -599,8 +595,8 @@ TEST(inkling_render_two_turn_tool_ids_do_not_merge_names) {
     ChatRequest req;
     req.model = "inkling2-mini";
     req.messages.push_back({"user", "Read it, then run it.", {}, {}, {}, {}, {}});
-    req.tools.push_back({"read", "Read a file", nlohmann::json::parse(R"({"type":"object","properties":{}})")});
-    req.tools.push_back({"bash", "Run a command", nlohmann::json::parse(R"({"type":"object","properties":{}})")});
+    req.tools.push_back({"read", "Read a file", nlohmann::json::parse(R"({"type":"object","properties":{}})"), {}});
+    req.tools.push_back({"bash", "Run a command", nlohmann::json::parse(R"({"type":"object","properties":{}})"), {}});
     for (const char* name : {"read", "bash"}) {
         ToolCallParse p = parse_tool_calls(model_call(name), ChatDialect::Inkling);
         CHECK_EQ(p.calls.size(), 1u);
@@ -645,8 +641,8 @@ TEST(inkling_render_repeated_tool_ids_do_not_merge_names) {
     ChatRequest req;
     req.model = "inkling2-mini";
     req.messages.push_back({"user", "Read it, then run it.", {}, {}, {}, {}, {}});
-    req.tools.push_back({"read", "Read a file", nlohmann::json::parse(R"({"type":"object","properties":{}})")});
-    req.tools.push_back({"bash", "Run a command", nlohmann::json::parse(R"({"type":"object","properties":{}})")});
+    req.tools.push_back({"read", "Read a file", nlohmann::json::parse(R"({"type":"object","properties":{}})"), {}});
+    req.tools.push_back({"bash", "Run a command", nlohmann::json::parse(R"({"type":"object","properties":{}})"), {}});
     for (const char* name : {"read", "bash"}) {
         ChatMessage assistant;
         assistant.role       = "assistant";
@@ -696,8 +692,8 @@ TEST(inkling_render_duplicate_ids_in_one_turn_pair_by_position) {
     ChatRequest req;
     req.model = "inkling2-mini";
     req.messages.push_back({"user", "Read it and run it.", {}, {}, {}, {}, {}});
-    req.tools.push_back({"read", "Read a file", nlohmann::json::parse(R"({"type":"object","properties":{}})")});
-    req.tools.push_back({"bash", "Run a command", nlohmann::json::parse(R"({"type":"object","properties":{}})")});
+    req.tools.push_back({"read", "Read a file", nlohmann::json::parse(R"({"type":"object","properties":{}})"), {}});
+    req.tools.push_back({"bash", "Run a command", nlohmann::json::parse(R"({"type":"object","properties":{}})"), {}});
     ChatMessage assistant;
     assistant.role       = "assistant";
     assistant.tool_calls = {{"call_0", "read", "{}"}, {"call_0", "bash", "{}"}};

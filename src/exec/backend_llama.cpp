@@ -3630,11 +3630,18 @@ private:
                 // (llama.cpp's server drafts and batches its slots the same way);
                 // the rows leave the context under the lock, before another
                 // decode overwrites them
-                StepReq req{ seq, id_last, have.size(), n_max, &draft, &batch, &rows, &probs,
-                             false, 0, 0.0, 0.0, false, 0, {}, {} };
-                req.topk   = use_topk && n_max > 0;   // a one-row verify has no top-k graph result
-                req.topk_k = topk_k;
-                req.vwalk  = use_vwalk && n_max > 0 && sampler.hint_eligible();   // a one-row verify is a plain decode
+                StepReq req;
+                req.seq     = seq;
+                req.id_last = id_last;
+                req.pos     = have.size();
+                req.n_max   = n_max;
+                req.draft   = &draft;
+                req.batch   = &batch;
+                req.rows    = &rows;
+                req.probs   = &probs;
+                req.topk    = use_topk && n_max > 0;   // a one-row verify has no top-k graph result
+                req.topk_k  = topk_k;
+                req.vwalk   = use_vwalk && n_max > 0 && sampler.hint_eligible();   // a one-row verify is a plain decode
                 if (step_combined(req) != 0) throw std::runtime_error("llama_decode failed during verify");
                 stats.draft_propose_seconds += req.t_propose;
                 stats.draft_verify_seconds += req.t_verify;
