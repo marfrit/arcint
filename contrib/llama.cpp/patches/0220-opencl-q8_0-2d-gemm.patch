@@ -1,4 +1,4 @@
-0220: dense Q8_0 x F32 products of 16 or more columns on the 2D-block GEMM of mul_mm_kq_2d.cl behind GGML_OPENCL_Q8_2D (0 off, the default: nothing is built and the 0058 tile takes Q8_0 as before; 1 fp16, kernel_mul_mm_kq2d_q8_0; 2 int8, kernel_mul_mm_kq2d_q8_0_i8, the Q4_0 int8 kernel with the decode removed: Q8_0's codes are the DPAS operand). A program of its own from the same text (Q8_2D_ONLY: the K-quants' program is unchanged), the work-group sized to the rows, a pure gate (ggml-opencl-q8-2d.h: Q8_0 SoA, F32, K % 256, contiguous, no view, at most 8,192 rows, the 2D limits) with a DOWNGRADE line on refusal and one TAKEN line a process, the int8 activations in GGML_OPENCL_Q8_2D_SLOTS slots (default 4), bounds under GGML_OPENCL_BOUNDS, three reds through GGML_OPENCL_KQ_2D_OPTS (-DQ8_2D_RED=1 / 2 / 3: a block's codes, the block scales' row, the activation scales' token), an inline-vISA decode for the fp16 arm behind GGML_OPENCL_Q8_2D_VISA=1 (the C form the fallback), and the served shapes as op and perf cases, with op cases on a fill that tells the scales apart (test_mul_mat_spread: the uniform fill cannot see red 3); every Q8_0 x F32 MUL_MAT case prints its NMSE, pass or fail.
+0220: dense Q8_0 x F32 products of 16 or more columns on the 2D-block GEMM of mul_mm_kq_2d.cl behind GGML_OPENCL_Q8_2D (0 off, the default: nothing is built and the 0058 tile takes Q8_0 as before; 1 fp16, kernel_mul_mm_kq2d_q8_0; 2 int8, kernel_mul_mm_kq2d_q8_0_i8, the Q4_0 int8 kernel with the decode removed: Q8_0's codes are the DPAS operand). A program of its own from the same text (Q8_2D_ONLY: the K-quants' program is unchanged), the work-group sized to the rows, a pure gate (ggml-opencl-q8-2d.h: Q8_0 SoA, F32, K % 256, contiguous, no view, at most 32,768 rows, the 2D limits) with a DOWNGRADE line on refusal (k and m named) and one TAKEN line a process, the int8 activations in GGML_OPENCL_Q8_2D_SLOTS slots (default 4), bounds under GGML_OPENCL_BOUNDS, three reds through GGML_OPENCL_KQ_2D_OPTS (-DQ8_2D_RED=1 / 2 / 3: a block's codes, the block scales' row, the activation scales' token), an inline-vISA decode for the fp16 arm behind GGML_OPENCL_Q8_2D_VISA=1 (the C form the fallback), and the served shapes as op and perf cases, with op cases on a fill that tells the scales apart (test_mul_mat_spread: the uniform fill cannot see red 3); every Q8_0 x F32 MUL_MAT case prints its NMSE, pass or fail.
 
 diff --git a/ggml/src/ggml-opencl/ggml-opencl-q8-2d.h b/ggml/src/ggml-opencl/ggml-opencl-q8-2d.h
 new file mode 100644
@@ -24,7 +24,7 @@ index 000000000..d7a8c892a
 +//   - the 2D block limits: a surface at most 2^24 bytes wide and 2^24 rows high (the
 +//     fp16 activations are 2 * K bytes a row), and K x columns under 2^31 (the host keys
 +//     and sizes the activations by that int);
-+//   - at most `max_rows` rows (8,192 from the host): the big output head stays where it
++//   - at most `max_rows` rows (32,768 from the host): the big output head stays where it
 +//     is.
 +// The verdict names the first refusal; GGML_CL_Q8_2D_TAKE (0) is the only take. A
 +// product that is not this path's (not Q8_0 x F32 -> F32, or under 16 columns) is
@@ -410,19 +410,19 @@ index bdb5a9e68..88d53d957 100644
 +    in.view0     = src0->view_src != nullptr;
 +    in.soa0      = src0->type == GGML_TYPE_Q8_0 && ggml_cl_is_q8_0_soa(src0);
 +    in.alignment = backend_ctx->alignment;
-+    in.max_rows  = 8192;
++    in.max_rows  = 32768;
 +    const int v = ggml_cl_q8_2d_gate(in);
 +    const int ne00 = (int) src0->ne[0], ne01 = (int) src0->ne[1], ncols = (int) src1->ne[1];
 +    if (v != GGML_CL_Q8_2D_TAKE) {
 +        if (v > GGML_CL_Q8_2D_NOT_MINE) {
-+            ggml_cl_downgrade("op=MUL_MAT type=q8_0 k=%d cols=16+ path=tile reason=q8-2d-%s", ne00, ggml_cl_q8_2d_reason(v));
++            ggml_cl_downgrade("op=MUL_MAT type=q8_0 k=%d m=%d cols=16+ path=tile reason=q8-2d-%s", ne00, ne01, ggml_cl_q8_2d_reason(v));
 +        }
 +        return false;
 +    }
 +    cl_kernel k = mode == 2 ? backend_ctx->kernel_mul_mm_kq2d_q8_0_i8 : backend_ctx->kernel_mul_mm_kq2d_q8_0;
 +    if (k == nullptr || (mode == 2 && backend_ctx->kernel_q8_2d_quant_i8 == nullptr) ||
 +        (mode == 1 && backend_ctx->kernel_kq_cvt_f32_f16 == nullptr)) {
-+        ggml_cl_downgrade("op=MUL_MAT type=q8_0 k=%d cols=16+ path=tile reason=q8-2d-not-built", ne00);
++        ggml_cl_downgrade("op=MUL_MAT type=q8_0 k=%d m=%d cols=16+ path=tile reason=q8-2d-not-built", ne00, ne01);
 +        return false;
 +    }
 +    int sg = 0, nwg = 0;
