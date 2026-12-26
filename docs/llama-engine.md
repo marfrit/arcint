@@ -37,6 +37,10 @@ Block-diffusion drafter (`--llama-dflash N`, `--llama-dflash-min-p P`, `--llama-
 
 Opt-in drafter for Inkling 2 Mini (`--llama-dflash-kv f16|q8_0|q8_0:q4_0`, `--llama-dflash-shortlist K`, default `512`). Adds +22–28% decode speed on B60. Convert Unsloth's NVFP4 Markov drafter with `tools/inkling2_dspark_to_gguf.py` (F32 Markov weights) for fast OpenCL lookup.
 
+### Neutrino-2 FV51 & EAGLE-3 v2 (`--llama-dflash-gguf FILE`)
+
+Neutrino-2 (`FermionResearch/Neutrino-2`, ~4.6 GiB) and its optional 131 MiB EAGLE-3 v2 NF4 draft head (`FermionResearch/Neutrino-2-Draft`) are repacked losslessly from `FV51MAC1`/`FEAG3M01` into native `arcint` GGUFs with `tools/convert_neutrino2_to_gguf.py` and `tools/convert_neutrino2_draft_to_gguf.py`. See [docs/neutrino2-howto.md](neutrino2-howto.md) for the step-by-step recipe.
+
 ## Quantized KV, SWA Windows & Context Checkpoints
 
 - **Quantized KV (`--llama-kv K[:V]`):** supports `f16`, `q8_0`, and asymmetric `q8_0:q4_0` (e.g. 245,760 tokens on B60 for Qwen3.8-27B at 0.0057 nats KL vs Q8_0).
