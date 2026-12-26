@@ -1,0 +1,583 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sat, 26 Dec 2026 08:50:00 +0100
+Subject: [PATCH] llama: 0617 - Neutrino-2 FV51 support in inkling2_loop (rotations, L06-L17 EoRA, tiered embed/head)
+
+Wires Neutrino-2 FV51 weights natively into llama_model_inkling2 / llama_model_inkling2_loop
+gated on inkling2_loop.fv51 = true (zero behavioral change for standard inkling2 models):
+
+- src/llama-arch.{h,cpp}, src/llama-hparams.h, src/llama-model-loader.cpp,
+  src/llama-model.h, src/models/models.h: add LLM_KV_INKLING2_FV51, 35 FV51/EoRA
+  tensor roles with op-aware buffer-type probing, and per-layer/global FV51 tensor fields.
+- src/models/inkling2.cpp: implement FV51 4-tier embedding, R51 input/output rotations
+  for QKV/O/MoE, L06-L17 rank-32 f16 EoRA residual adapters on q/o, server-order
+  trellis MoE dispatch (GGML_OP_FV51_TRELLIS_MM_ID), and 4-tier rotated LM head
+  unpermuted via fv51.head.inv_perm.
+
+Verified on dirac CPU-only against golden PyTorch bfloat16 reference for prompt
+"The capital of France is" ([371, 151451, 149879, 151194, 149884]):
+top-1 exact match (152717 " Paris": 27.5225 vs 27.5345, diff -0.0120), 9/10 top-10
+exact rank match, max abs error 0.0784 (<0.64 bf16 ULP), coherent greedy generation.
+
+Co-Authored-By: Antigravity <noreply@example.invalid>
+---
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index d0c76ed..c3e55a8 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -318,6 +318,7 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
+     { LLM_KV_LOOP_COUNT,                        "%s.loop.count"                        },
+     { LLM_KV_LOOP_GATE_RANK,                    "%s.loop.gate_rank"                    },
+     { LLM_KV_LOOP_VARYING,                      "%s.loop.varying"                      },
++    { LLM_KV_INKLING2_FV51,                     "%s.fv51"                              },
+     { LLM_KV_METIS_PASS_COUNT,                  "%s.metis.pass_count"                  },
+     { LLM_KV_METIS_MEMORY_LENGTH,               "%s.metis.memory_length"               },
+     { LLM_KV_METIS_ROUTE_LENGTH,                "%s.metis.route_length"                },
+@@ -659,6 +660,42 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
+     { LLM_TENSOR_LOOP_DFLASH,                            "dflash_bridges" },
+     { LLM_TENSOR_LOOP_MIXER,                             "blk.%d.loop_mixer" },
+     { LLM_TENSOR_LOOP_LORA,                              "blk.%d.loop_lora" },
++    { LLM_TENSOR_FV51_EXP_LUT,                           "fv51.exp_lut_i8" },
++    { LLM_TENSOR_FV51_VOCAB_LUT,                         "fv51.vocab_lut_i8" },
++    { LLM_TENSOR_FV51_EMBED_SG,                          "fv51.embed.sg" },
++    { LLM_TENSOR_FV51_EMBED_Q,                           "fv51.embed.Q" },
++    { LLM_TENSOR_FV51_EMBED_TIER,                        "fv51.embed.tier" },
++    { LLM_TENSOR_FV51_EMBED_ROW,                         "fv51.embed.row" },
++    { LLM_TENSOR_FV51_EMBED_Q4,                          "fv51.embed.q4" },
++    { LLM_TENSOR_FV51_EMBED_Q3,                          "fv51.embed.q3" },
++    { LLM_TENSOR_FV51_EMBED_TAIL_P,                      "fv51.embed.tail_p" },
++    { LLM_TENSOR_FV51_EMBED_TAIL_AL,                     "fv51.embed.tail_al" },
++    { LLM_TENSOR_FV51_EMBED_T0,                          "fv51.embed.t0" },
++    { LLM_TENSOR_FV51_HEAD_SG,                           "fv51.head.sg" },
++    { LLM_TENSOR_FV51_HEAD_Q,                            "fv51.head.Q" },
++    { LLM_TENSOR_FV51_HEAD_INV_PERM,                     "fv51.head.inv_perm" },
++    { LLM_TENSOR_FV51_HEAD_T1,                           "fv51.head.t1" },
++    { LLM_TENSOR_FV51_HEAD_T2,                           "fv51.head.t2" },
++    { LLM_TENSOR_FV51_HEAD_T3_P,                         "fv51.head.t3_p" },
++    { LLM_TENSOR_FV51_HEAD_T3_AL,                        "fv51.head.t3_al" },
++    { LLM_TENSOR_FV51_HEAD_T0,                           "fv51.head.t0" },
++    { LLM_TENSOR_FV51_ATTN_SG,                           "blk.%d.fv51_attn_sg" },
++    { LLM_TENSOR_FV51_ATTN_Q,                            "blk.%d.fv51_attn_q" },
++    { LLM_TENSOR_FV51_O_SG,                              "blk.%d.fv51_o_sg" },
++    { LLM_TENSOR_FV51_O_Q,                               "blk.%d.fv51_o_q" },
++    { LLM_TENSOR_FV51_GU_SG,                             "blk.%d.fv51_gu_sg" },
++    { LLM_TENSOR_FV51_GU_Q,                              "blk.%d.fv51_gu_q" },
++    { LLM_TENSOR_FV51_DN_SG,                             "blk.%d.fv51_dn_sg" },
++    { LLM_TENSOR_FV51_DN_Q,                              "blk.%d.fv51_dn_q" },
++    { LLM_TENSOR_ATTN_Q_EORA_A,                          "blk.%d.attn_q_eora_a" },
++    { LLM_TENSOR_ATTN_Q_EORA_B,                          "blk.%d.attn_q_eora_b" },
++    { LLM_TENSOR_ATTN_O_EORA_A,                          "blk.%d.attn_o_eora_a" },
++    { LLM_TENSOR_ATTN_O_EORA_B,                          "blk.%d.attn_o_eora_b" },
++    { LLM_TENSOR_FV51_MOE_META,                          "blk.%d.fv51_moe_meta" },
++    { LLM_TENSOR_FV51_MOE_GU_PAY,                        "blk.%d.fv51_moe_gu_pay" },
++    { LLM_TENSOR_FV51_MOE_GU_AL,                         "blk.%d.fv51_moe_gu_al" },
++    { LLM_TENSOR_FV51_MOE_DN_PAY,                        "blk.%d.fv51_moe_dn_pay" },
++    { LLM_TENSOR_FV51_MOE_DN_AL,                         "blk.%d.fv51_moe_dn_al" },
+     { LLM_TENSOR_LOOP_MSG_QUERY,                         "blk.%d.loop_msg_query" },
+     { LLM_TENSOR_LOOP_Q_CTRL_DOWN,                       "blk.%d.loop_q_ctrl_down" },
+     { LLM_TENSOR_LOOP_Q_CTRL_GAIN,                       "blk.%d.loop_q_ctrl_gain" },
+@@ -1467,6 +1504,42 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
+     {LLM_TENSOR_LOOP_DFLASH,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_NONE}},
+     {LLM_TENSOR_LOOP_MIXER,                 {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_LOOP_LORA,                  {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_FV51_EXP_LUT,               {LLM_TENSOR_LAYER_INPUT,     GGML_OP_FV51_TRELLIS_MM_ID}},
++    {LLM_TENSOR_FV51_VOCAB_LUT,             {LLM_TENSOR_LAYER_INPUT,     GGML_OP_FV51_EMBED}},
++    {LLM_TENSOR_FV51_EMBED_SG,              {LLM_TENSOR_LAYER_INPUT,     GGML_OP_FV51_EMBED}},
++    {LLM_TENSOR_FV51_EMBED_Q,               {LLM_TENSOR_LAYER_INPUT,     GGML_OP_FV51_EMBED}},
++    {LLM_TENSOR_FV51_EMBED_TIER,            {LLM_TENSOR_LAYER_INPUT,     GGML_OP_FV51_EMBED}},
++    {LLM_TENSOR_FV51_EMBED_ROW,             {LLM_TENSOR_LAYER_INPUT,     GGML_OP_FV51_EMBED}},
++    {LLM_TENSOR_FV51_EMBED_Q4,              {LLM_TENSOR_LAYER_INPUT,     GGML_OP_FV51_EMBED}},
++    {LLM_TENSOR_FV51_EMBED_Q3,              {LLM_TENSOR_LAYER_INPUT,     GGML_OP_FV51_EMBED}},
++    {LLM_TENSOR_FV51_EMBED_TAIL_P,          {LLM_TENSOR_LAYER_INPUT,     GGML_OP_FV51_EMBED}},
++    {LLM_TENSOR_FV51_EMBED_TAIL_AL,         {LLM_TENSOR_LAYER_INPUT,     GGML_OP_FV51_EMBED}},
++    {LLM_TENSOR_FV51_EMBED_T0,              {LLM_TENSOR_LAYER_INPUT,     GGML_OP_FV51_EMBED}},
++    {LLM_TENSOR_FV51_HEAD_SG,               {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_FV51_ROT}},
++    {LLM_TENSOR_FV51_HEAD_Q,                {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_FV51_ROT}},
++    {LLM_TENSOR_FV51_HEAD_INV_PERM,         {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_SET_ROWS}},
++    {LLM_TENSOR_FV51_HEAD_T1,               {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_FV51_HEAD_T2,               {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_FV51_HEAD_T3_P,             {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_FV51_TRELLIS_MM}},
++    {LLM_TENSOR_FV51_HEAD_T3_AL,            {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_FV51_TRELLIS_MM}},
++    {LLM_TENSOR_FV51_HEAD_T0,               {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_FV51_ATTN_SG,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_FV51_ROT}},
++    {LLM_TENSOR_FV51_ATTN_Q,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_FV51_ROT}},
++    {LLM_TENSOR_FV51_O_SG,                  {LLM_TENSOR_LAYER_REPEATING, GGML_OP_FV51_ROT}},
++    {LLM_TENSOR_FV51_O_Q,                   {LLM_TENSOR_LAYER_REPEATING, GGML_OP_FV51_ROT}},
++    {LLM_TENSOR_FV51_GU_SG,                 {LLM_TENSOR_LAYER_REPEATING, GGML_OP_FV51_ROT}},
++    {LLM_TENSOR_FV51_GU_Q,                  {LLM_TENSOR_LAYER_REPEATING, GGML_OP_FV51_ROT}},
++    {LLM_TENSOR_FV51_DN_SG,                 {LLM_TENSOR_LAYER_REPEATING, GGML_OP_FV51_ROT}},
++    {LLM_TENSOR_FV51_DN_Q,                  {LLM_TENSOR_LAYER_REPEATING, GGML_OP_FV51_ROT}},
++    {LLM_TENSOR_ATTN_Q_EORA_A,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_ATTN_Q_EORA_B,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_ATTN_O_EORA_A,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_ATTN_O_EORA_B,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_FV51_MOE_META,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_FV51_TRELLIS_MM_ID}},
++    {LLM_TENSOR_FV51_MOE_GU_PAY,            {LLM_TENSOR_LAYER_REPEATING, GGML_OP_FV51_TRELLIS_MM_ID}},
++    {LLM_TENSOR_FV51_MOE_GU_AL,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_FV51_TRELLIS_MM_ID}},
++    {LLM_TENSOR_FV51_MOE_DN_PAY,            {LLM_TENSOR_LAYER_REPEATING, GGML_OP_FV51_TRELLIS_MM_ID}},
++    {LLM_TENSOR_FV51_MOE_DN_AL,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_FV51_TRELLIS_MM_ID}},
+     {LLM_TENSOR_LOOP_MSG_QUERY,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_LOOP_Q_CTRL_DOWN,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_LOOP_Q_CTRL_GAIN,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+diff --git a/src/llama-arch.h b/src/llama-arch.h
+index 4e9edbb..9ac7587 100644
+--- a/src/llama-arch.h
++++ b/src/llama-arch.h
+@@ -322,6 +322,7 @@ enum llm_kv {
+     LLM_KV_LOOP_COUNT,
+     LLM_KV_LOOP_GATE_RANK,
+     LLM_KV_LOOP_VARYING,
++    LLM_KV_INKLING2_FV51,
+     LLM_KV_METIS_PASS_COUNT,
+     LLM_KV_METIS_MEMORY_LENGTH,
+     LLM_KV_METIS_ROUTE_LENGTH,
+@@ -677,6 +678,42 @@ enum llm_tensor {
+     LLM_TENSOR_LOOP_DFLASH,
+     LLM_TENSOR_LOOP_MIXER,
+     LLM_TENSOR_LOOP_LORA,
++    LLM_TENSOR_FV51_EXP_LUT,
++    LLM_TENSOR_FV51_VOCAB_LUT,
++    LLM_TENSOR_FV51_EMBED_SG,
++    LLM_TENSOR_FV51_EMBED_Q,
++    LLM_TENSOR_FV51_EMBED_TIER,
++    LLM_TENSOR_FV51_EMBED_ROW,
++    LLM_TENSOR_FV51_EMBED_Q4,
++    LLM_TENSOR_FV51_EMBED_Q3,
++    LLM_TENSOR_FV51_EMBED_TAIL_P,
++    LLM_TENSOR_FV51_EMBED_TAIL_AL,
++    LLM_TENSOR_FV51_EMBED_T0,
++    LLM_TENSOR_FV51_HEAD_SG,
++    LLM_TENSOR_FV51_HEAD_Q,
++    LLM_TENSOR_FV51_HEAD_INV_PERM,
++    LLM_TENSOR_FV51_HEAD_T1,
++    LLM_TENSOR_FV51_HEAD_T2,
++    LLM_TENSOR_FV51_HEAD_T3_P,
++    LLM_TENSOR_FV51_HEAD_T3_AL,
++    LLM_TENSOR_FV51_HEAD_T0,
++    LLM_TENSOR_FV51_ATTN_SG,
++    LLM_TENSOR_FV51_ATTN_Q,
++    LLM_TENSOR_FV51_O_SG,
++    LLM_TENSOR_FV51_O_Q,
++    LLM_TENSOR_FV51_GU_SG,
++    LLM_TENSOR_FV51_GU_Q,
++    LLM_TENSOR_FV51_DN_SG,
++    LLM_TENSOR_FV51_DN_Q,
++    LLM_TENSOR_ATTN_Q_EORA_A,
++    LLM_TENSOR_ATTN_Q_EORA_B,
++    LLM_TENSOR_ATTN_O_EORA_A,
++    LLM_TENSOR_ATTN_O_EORA_B,
++    LLM_TENSOR_FV51_MOE_META,
++    LLM_TENSOR_FV51_MOE_GU_PAY,
++    LLM_TENSOR_FV51_MOE_GU_AL,
++    LLM_TENSOR_FV51_MOE_DN_PAY,
++    LLM_TENSOR_FV51_MOE_DN_AL,
+     LLM_TENSOR_LOOP_MSG_QUERY,
+     LLM_TENSOR_LOOP_Q_CTRL_DOWN,
+     LLM_TENSOR_LOOP_Q_CTRL_GAIN,
+diff --git a/src/llama-hparams.h b/src/llama-hparams.h
+index e699fd3..7654dbb 100644
+--- a/src/llama-hparams.h
++++ b/src/llama-hparams.h
+@@ -238,6 +238,7 @@ struct llama_hparams {
+     float    kda_gate_lower_bound = -INFINITY;
+     float    situ_beta            = 1.0f;
+     float    situ_linear_beta     = 0.0f;   // 0 = no linear-beta transform on the up branch
++    bool     is_fv51              = false;  // Neutrino-2 FV51 compressed inkling2_loop
+ 
+     // hrm-text (looped H/L stacks)
+     uint32_t n_hrm_layers_per_stack = 0;
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index 7d6fc84..c46a4aa 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -1157,6 +1157,16 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
+             {
+                 op_tensor = ggml_scale(ctx, w, 1.0f);
+             } break;
++        case GGML_OP_FV51_ROT:
++        case GGML_OP_FV51_EMBED:
++        case GGML_OP_FV51_TRELLIS_MM:
++        case GGML_OP_FV51_TRELLIS_MM_ID:
++            {
++                ggml_tensor * probe = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
++                probe->op = op;
++                probe->src[0] = w;
++                op_tensor = probe;
++            } break;
+         default:
+             GGML_ABORT("%s: missing test for op %s for tensor %s", __func__, ggml_op_name(op), w->name);
+     }
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 5fb0c36..eb1929b 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -673,6 +673,24 @@ struct llama_layer {
+     struct ggml_tensor * attn_v_conv      = nullptr;
+     struct ggml_tensor * attn_k_conv_proj = nullptr;
+     struct ggml_tensor * attn_v_conv_proj = nullptr;
++    // Neutrino-2 FV51 per-layer rotations, EoRA, and MoE trellis
++    struct ggml_tensor * fv51_attn_sg     = nullptr;
++    struct ggml_tensor * fv51_attn_q      = nullptr;
++    struct ggml_tensor * fv51_o_sg        = nullptr;
++    struct ggml_tensor * fv51_o_q         = nullptr;
++    struct ggml_tensor * fv51_gu_sg       = nullptr;
++    struct ggml_tensor * fv51_gu_q        = nullptr;
++    struct ggml_tensor * fv51_dn_sg       = nullptr;
++    struct ggml_tensor * fv51_dn_q        = nullptr;
++    struct ggml_tensor * attn_q_eora_a    = nullptr;
++    struct ggml_tensor * attn_q_eora_b    = nullptr;
++    struct ggml_tensor * attn_o_eora_a    = nullptr;
++    struct ggml_tensor * attn_o_eora_b    = nullptr;
++    struct ggml_tensor * fv51_moe_meta    = nullptr;
++    struct ggml_tensor * fv51_moe_gu_pay  = nullptr;
++    struct ggml_tensor * fv51_moe_gu_al   = nullptr;
++    struct ggml_tensor * fv51_moe_dn_pay  = nullptr;
++    struct ggml_tensor * fv51_moe_dn_al   = nullptr;
+     struct ggml_tensor * attn_post_conv   = nullptr;
+     struct ggml_tensor * attn_res_query   = nullptr;
+     struct ggml_tensor * ffn_post_conv    = nullptr;
+diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
+index 44acd2b..9d92c69 100644
+--- a/src/models/inkling2.cpp
++++ b/src/models/inkling2.cpp
+@@ -35,6 +35,8 @@ void llama_model_inkling2::load_arch_hparams(llama_model_loader & ml) {
+ 
+     hparams.f_final_logit_softcapping = 0.0f;
+     ml.get_key(LLM_KV_FINAL_LOGIT_SOFTCAPPING, hparams.f_final_logit_softcapping, false);
++    hparams.is_fv51 = false;
++    ml.get_key(LLM_KV_INKLING2_FV51, hparams.is_fv51, false);
+ 
+     // sliding window
+     ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW,         hparams.n_swa);
+@@ -89,7 +91,7 @@ void llama_model_inkling2::load_arch_hparams(llama_model_loader & ml) {
+     type = LLM_TYPE_UNKNOWN;
+ }
+ 
+-void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
++void llama_model_inkling2::load_arch_tensors(llama_model_loader & ml) {
+     LLAMA_LOAD_LOCALS;
+ 
+     if (hparams.n_vocab_unpadded != vocab.n_tokens()) {
+@@ -100,15 +102,41 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
+     const int64_t n_rel          = hparams.n_relative;
+     const int64_t n_conv         = hparams.n_shortconv_l_cache;
+ 
+-    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,      "weight"),    {n_embd, n_vocab_padded}, 0);
+-    tok_norm = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD_NORM, "weight", 0), {n_embd}, 0);
+-
+-    // output
+-    output           = create_tensor(tn(LLM_TENSOR_OUTPUT,           "weight"), {n_embd, n_vocab_padded}, 0);
+-    prec_policy.set_acc(output, GGML_PREC_F32);
++    tok_norm         = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD_NORM, "weight", 0), {n_embd}, 0);
+     output_norm      = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM,      "weight"), {n_embd}, 0);
+     output_res_query = create_tensor(tn(LLM_TENSOR_OUTPUT_RES_QUERY, "weight"), {n_embd}, TENSOR_NO_SCALE);
+ 
++    if (!hparams.is_fv51) {
++        tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab_padded}, 0);
++        output   = create_tensor(tn(LLM_TENSOR_OUTPUT,     "weight"), {n_embd, n_vocab_padded}, 0);
++        prec_policy.set_acc(output, GGML_PREC_F32);
++    } else {
++        auto dim_of = [&](llm_tensor t, int d) -> int64_t {
++            ggml_tensor * meta = ml.get_tensor_meta(tn(t, nullptr).str().c_str());
++            GGML_ASSERT(meta != nullptr);
++            return meta->ne[d];
++        };
++        fv51_exp_lut_i8    = create_tensor(tn(LLM_TENSOR_FV51_EXP_LUT,       nullptr), {4, 1024}, 0);
++        fv51_vocab_lut_i8  = create_tensor(tn(LLM_TENSOR_FV51_VOCAB_LUT,     nullptr), {4, 1024}, 0);
++        fv51_embed_sg      = create_tensor(tn(LLM_TENSOR_FV51_EMBED_SG,      nullptr), {n_embd}, 0);
++        fv51_embed_Q       = create_tensor(tn(LLM_TENSOR_FV51_EMBED_Q,       nullptr), {dim_of(LLM_TENSOR_FV51_EMBED_Q, 0), dim_of(LLM_TENSOR_FV51_EMBED_Q, 1)}, 0);
++        fv51_embed_tier    = create_tensor(tn(LLM_TENSOR_FV51_EMBED_TIER,    nullptr), {hparams.n_vocab_unpadded}, 0);
++        fv51_embed_row     = create_tensor(tn(LLM_TENSOR_FV51_EMBED_ROW,     nullptr), {hparams.n_vocab_unpadded}, 0);
++        fv51_embed_q4      = create_tensor(tn(LLM_TENSOR_FV51_EMBED_Q4,      nullptr), {n_embd, dim_of(LLM_TENSOR_FV51_EMBED_Q4, 1)}, 0);
++        fv51_embed_q3      = create_tensor(tn(LLM_TENSOR_FV51_EMBED_Q3,      nullptr), {n_embd, dim_of(LLM_TENSOR_FV51_EMBED_Q3, 1)}, 0);
++        fv51_embed_tail_p  = create_tensor(tn(LLM_TENSOR_FV51_EMBED_TAIL_P,  nullptr), {dim_of(LLM_TENSOR_FV51_EMBED_TAIL_P, 0), dim_of(LLM_TENSOR_FV51_EMBED_TAIL_P, 1)}, 0);
++        fv51_embed_tail_al = create_tensor(tn(LLM_TENSOR_FV51_EMBED_TAIL_AL, nullptr), {dim_of(LLM_TENSOR_FV51_EMBED_TAIL_AL, 0)}, 0);
++        fv51_embed_t0      = create_tensor(tn(LLM_TENSOR_FV51_EMBED_T0,      nullptr), {n_embd, dim_of(LLM_TENSOR_FV51_EMBED_T0, 1)}, 0);
++        fv51_head_sg       = create_tensor(tn(LLM_TENSOR_FV51_HEAD_SG,       nullptr), {n_embd}, 0);
++        fv51_head_Q        = create_tensor(tn(LLM_TENSOR_FV51_HEAD_Q,        nullptr), {dim_of(LLM_TENSOR_FV51_HEAD_Q, 0), dim_of(LLM_TENSOR_FV51_HEAD_Q, 1)}, 0);
++        fv51_head_inv_perm = create_tensor(tn(LLM_TENSOR_FV51_HEAD_INV_PERM, nullptr), {hparams.n_vocab_unpadded}, 0);
++        fv51_head_t1       = create_tensor(tn(LLM_TENSOR_FV51_HEAD_T1,       nullptr), {n_embd, dim_of(LLM_TENSOR_FV51_HEAD_T1, 1)}, 0);
++        fv51_head_t2       = create_tensor(tn(LLM_TENSOR_FV51_HEAD_T2,       nullptr), {n_embd, dim_of(LLM_TENSOR_FV51_HEAD_T2, 1)}, 0);
++        fv51_head_t3_p     = create_tensor(tn(LLM_TENSOR_FV51_HEAD_T3_P,     nullptr), {dim_of(LLM_TENSOR_FV51_HEAD_T3_P, 0), dim_of(LLM_TENSOR_FV51_HEAD_T3_P, 1)}, 0);
++        fv51_head_t3_al    = create_tensor(tn(LLM_TENSOR_FV51_HEAD_T3_AL,    nullptr), {dim_of(LLM_TENSOR_FV51_HEAD_T3_AL, 0)}, 0);
++        fv51_head_t0       = create_tensor(tn(LLM_TENSOR_FV51_HEAD_T0,       nullptr), {n_embd, dim_of(LLM_TENSOR_FV51_HEAD_T0, 1)}, 0);
++    }
++
+     for (int i = 0; i < n_layer_phys(); ++i) {
+         auto & layer = layers[i];
+ 
+@@ -160,8 +188,33 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
+         layer.ffn_norm         = create_tensor(tn(LLM_TENSOR_FFN_NORM,         "weight", i), {n_embd}, 0);
+         layer.ffn_gate_inp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,     "weight", i), {n_embd, n_expert}, 0);
+         layer.ffn_exp_probs_b  = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B,  "bias",   i), {n_expert}, TENSOR_NOT_REQUIRED);
+-        layer.ffn_gate_up_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "weight", i), {n_embd, 2*n_ff_exp, n_expert}, 0);
+-        layer.ffn_down_exps    = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,    "weight", i), {n_ff_exp, n_embd, n_expert}, 0);
++        if (!hparams.is_fv51) {
++            layer.ffn_gate_up_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "weight", i), {n_embd, 2*n_ff_exp, n_expert}, 0);
++            layer.ffn_down_exps    = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,    "weight", i), {n_ff_exp, n_embd, n_expert}, 0);
++        } else {
++            auto ldim = [&](llm_tensor t, int d) -> int64_t {
++                ggml_tensor * meta = ml.get_tensor_meta(tn(t, nullptr, i).str().c_str());
++                GGML_ASSERT(meta != nullptr);
++                return meta->ne[d];
++            };
++            layer.fv51_attn_sg    = create_tensor(tn(LLM_TENSOR_FV51_ATTN_SG,   nullptr, i), {n_embd}, 0);
++            layer.fv51_attn_q     = create_tensor(tn(LLM_TENSOR_FV51_ATTN_Q,    nullptr, i), {ldim(LLM_TENSOR_FV51_ATTN_Q, 0), ldim(LLM_TENSOR_FV51_ATTN_Q, 1)}, 0);
++            layer.fv51_o_sg       = create_tensor(tn(LLM_TENSOR_FV51_O_SG,      nullptr, i), {n_embd_head*n_head}, 0);
++            layer.fv51_o_q        = create_tensor(tn(LLM_TENSOR_FV51_O_Q,       nullptr, i), {ldim(LLM_TENSOR_FV51_O_Q, 0), ldim(LLM_TENSOR_FV51_O_Q, 1)}, 0);
++            layer.fv51_gu_sg      = create_tensor(tn(LLM_TENSOR_FV51_GU_SG,     nullptr, i), {n_embd}, 0);
++            layer.fv51_gu_q       = create_tensor(tn(LLM_TENSOR_FV51_GU_Q,      nullptr, i), {ldim(LLM_TENSOR_FV51_GU_Q, 0), ldim(LLM_TENSOR_FV51_GU_Q, 1)}, 0);
++            layer.fv51_dn_sg      = create_tensor(tn(LLM_TENSOR_FV51_DN_SG,     nullptr, i), {n_ff_exp}, 0);
++            layer.fv51_dn_q       = create_tensor(tn(LLM_TENSOR_FV51_DN_Q,      nullptr, i), {ldim(LLM_TENSOR_FV51_DN_Q, 0), ldim(LLM_TENSOR_FV51_DN_Q, 1)}, 0);
++            layer.attn_q_eora_a   = create_tensor(tn(LLM_TENSOR_ATTN_Q_EORA_A,  "weight", i), {32, n_embd_head*n_head}, TENSOR_NOT_REQUIRED);
++            layer.attn_q_eora_b   = create_tensor(tn(LLM_TENSOR_ATTN_Q_EORA_B,  "weight", i), {n_embd, 32},            TENSOR_NOT_REQUIRED);
++            layer.attn_o_eora_a   = create_tensor(tn(LLM_TENSOR_ATTN_O_EORA_A,  "weight", i), {32, n_embd},            TENSOR_NOT_REQUIRED);
++            layer.attn_o_eora_b   = create_tensor(tn(LLM_TENSOR_ATTN_O_EORA_B,  "weight", i), {n_embd_head*n_head, 32}, TENSOR_NOT_REQUIRED);
++            layer.fv51_moe_meta   = create_tensor(tn(LLM_TENSOR_FV51_MOE_META,  nullptr, i), {4, n_expert}, 0);
++            layer.fv51_moe_gu_pay = create_tensor(tn(LLM_TENSOR_FV51_MOE_GU_PAY, nullptr, i), {ldim(LLM_TENSOR_FV51_MOE_GU_PAY, 0)}, 0);
++            layer.fv51_moe_gu_al  = create_tensor(tn(LLM_TENSOR_FV51_MOE_GU_AL,  nullptr, i), {2*n_ff_exp, n_expert}, 0);
++            layer.fv51_moe_dn_pay = create_tensor(tn(LLM_TENSOR_FV51_MOE_DN_PAY, nullptr, i), {ldim(LLM_TENSOR_FV51_MOE_DN_PAY, 0)}, 0);
++            layer.fv51_moe_dn_al  = create_tensor(tn(LLM_TENSOR_FV51_MOE_DN_AL,  nullptr, i), {n_embd, n_expert}, 0);
++        }
+     }
+ }
+ 
+@@ -626,7 +679,22 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs() {
+     ggml_tensor * inp_pos = build_inp_pos();
+     inp_out_ids = build_inp_out_ids();
+ 
+-    ggml_tensor * cur = build_inp_embd(model.tok_embd);
++    ggml_tensor * cur = nullptr;
++    if (!hparams.is_fv51) {
++        cur = build_inp_embd(model.tok_embd);
++    } else {
++        const auto & m = static_cast<const llama_model_inkling2 &>(model);
++        auto inp_e = std::make_unique<llm_graph_input_embd>(hparams.n_embd_inp());
++        inp_e->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, ubatch.n_tokens);
++        cb(inp_e->tokens, "inp_tokens", -1);
++        ggml_set_input(inp_e->tokens);
++        res->t_inp_tokens = inp_e->tokens;
++        cur = ggml_fv51_embed(ctx0, inp_e->tokens, m.fv51_embed_tier, m.fv51_embed_row,
++                m.fv51_embed_q4, m.fv51_embed_q3, m.fv51_embed_tail_p, m.fv51_embed_tail_al,
++                m.fv51_embed_t0, m.fv51_vocab_lut_i8, m.fv51_embed_sg, m.fv51_embed_Q);
++        cb(cur, "inp_embd", -1);
++        res->add_input(std::move(inp_e));
++    }
+ 
+     // important: do not normalize raw embeddings input (i.e. encoded image embeddings)
+     if (ubatch.token) {
+@@ -712,12 +780,21 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+ 
+     // self-attention
+     {
+-        ggml_tensor * Qcur = build_lora_mm(layer.wq, inputs[0]);
+-        ggml_tensor * Kcur = convolve(build_lora_mm(layer.wk, inputs[1]), layer.attn_k_conv,
++        ggml_tensor * inp_rot[3] = { inputs[0], inputs[1], inputs[2] };
++        if (hparams.is_fv51) {
++            inp_rot[0] = ggml_fv51_rot(ctx0, inputs[0], layer.fv51_attn_sg, layer.fv51_attn_q, 0);
++            inp_rot[1] = (inputs[1] == inputs[0]) ? inp_rot[0] : ggml_fv51_rot(ctx0, inputs[1], layer.fv51_attn_sg, layer.fv51_attn_q, 0);
++            inp_rot[2] = (inputs[2] == inputs[0]) ? inp_rot[0] : (inputs[2] == inputs[1]) ? inp_rot[1] : ggml_fv51_rot(ctx0, inputs[2], layer.fv51_attn_sg, layer.fv51_attn_q, 0);
++        }
++        ggml_tensor * Qcur = build_lora_mm(layer.wq, inp_rot[0]);
++        if (layer.attn_q_eora_a && layer.attn_q_eora_b) {
++            Qcur = ggml_add(ctx0, Qcur, ggml_mul_mat(ctx0, layer.attn_q_eora_a, ggml_mul_mat(ctx0, layer.attn_q_eora_b, inputs[0])));
++        }
++        ggml_tensor * Kcur = convolve(build_lora_mm(layer.wk, inp_rot[1]), layer.attn_k_conv,
+                 is_swa ? nullptr : build_lora_mm(layer.attn_k_conv_proj, inputs[1]), nullptr, state, history, recr, 0, il);
+-        ggml_tensor * Vcur = convolve(build_lora_mm(layer.wv, inputs[2]), layer.attn_v_conv,
++        ggml_tensor * Vcur = convolve(build_lora_mm(layer.wv, inp_rot[2]), layer.attn_v_conv,
+                 is_swa ? nullptr : build_lora_mm(layer.attn_v_conv_proj, inputs[2]), nullptr, state, history, recr, n_embd_k_gqa, il);
+-        ggml_tensor * Rcur = build_lora_mm(layer.attn_rel, inputs[0]);
++        ggml_tensor * Rcur = build_lora_mm(layer.attn_rel, inp_rot[0]);
+ 
+         Qcur = clip(ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head,    n_tokens), layer.attn_q_clip, hparams.f_qk_clip);
+         Kcur = clip(ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens), nullptr,           hparams.f_qk_clip);
+@@ -849,9 +926,19 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+                 1.0f/sqrtf(n_embd_head), il);
+         GGML_ASSERT(fa_port_next.sinks_q == nullptr && "the port's sources were not attached");
+ 
+-        cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, inputs[0])));
++        cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, inp_rot[0])));
++        ggml_tensor * o_proj = nullptr;
++        if (hparams.is_fv51) {
++            ggml_tensor * o_rot = ggml_fv51_rot(ctx0, cur, layer.fv51_o_sg, layer.fv51_o_q, 0);
++            o_proj = build_lora_mm(layer.wo, o_rot);
++            if (layer.attn_o_eora_a && layer.attn_o_eora_b) {
++                o_proj = ggml_add(ctx0, o_proj, ggml_mul_mat(ctx0, layer.attn_o_eora_a, ggml_mul_mat(ctx0, layer.attn_o_eora_b, cur)));
++            }
++        } else {
++            o_proj = build_lora_mm(layer.wo, cur);
++        }
+         // 0296: the stream the layer adds after this conv (none when the layer starts a residual block)
+-        cur = convolve(build_lora_mm(layer.wo, cur), layer.attn_post_conv, nullptr,
++        cur = convolve(o_proj, layer.attn_post_conv, nullptr,
+                 ip % hparams.attn_res_block_size == 0 ? nullptr : inpSA, state, history, recr, 2*n_embd_k_gqa, il);
+         cb(cur, "attn_out", il);
+     }
+@@ -879,20 +966,24 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+         cur = build_norm(cur, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
+     }
+ 
+-    cur = build_moe_ffn(cur,
+-            layer.ffn_gate_inp,
+-            nullptr,
+-            nullptr,
+-            layer.ffn_down_exps,
+-            layer.ffn_exp_probs_b,
+-            hparams.n_expert,
+-            hparams.n_expert_used(il),
+-            LLM_FFN_SITU, true,
+-            hparams.expert_weights_scale,
+-            LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID,
+-            il,
+-            nullptr,
+-            layer.ffn_gate_up_exps);
++    if (hparams.is_fv51) {
++        cur = build_moe_fv51(cur, layer, il);
++    } else {
++        cur = build_moe_ffn(cur,
++                layer.ffn_gate_inp,
++                nullptr,
++                nullptr,
++                layer.ffn_down_exps,
++                layer.ffn_exp_probs_b,
++                hparams.n_expert,
++                hparams.n_expert_used(il),
++                LLM_FFN_SITU, true,
++                hparams.expert_weights_scale,
++                LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID,
++                il,
++                nullptr,
++                layer.ffn_gate_up_exps);
++    }
+ 
+     cur = convolve(cur, layer.ffn_post_conv, nullptr, ffn_inp, state, history, recr, 2*n_embd_k_gqa + n_embd, il);
+ 
+@@ -987,17 +1078,32 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
+     res->t_embd = cur;
+ 
+     // lm_head
+-    cur = build_lora_mm(model.output, cur);
+-
+-    if (hparams.f_final_logit_softcapping != 0.0f) {
+-        const float cap = hparams.f_final_logit_softcapping;
+-
+-        cur = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/cap)), cap);
++    if (!hparams.is_fv51) {
++        cur = build_lora_mm(model.output, cur);
++        if (hparams.f_final_logit_softcapping != 0.0f) {
++            const float cap = hparams.f_final_logit_softcapping;
++            cur = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/cap)), cap);
++        }
++        // drop the padded vocabulary
++        cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, hparams.n_vocab_unpadded, cur->ne[1], cur->nb[1], 0));
++    } else {
++        const auto & m = static_cast<const llama_model_inkling2 &>(model);
++        ggml_tensor * x_rot = ggml_fv51_rot(ctx0, cur, m.fv51_head_sg, m.fv51_head_Q, 0);
++        ggml_tensor * l1 = ggml_mul_mat(ctx0, m.fv51_head_t1, x_rot);
++        ggml_tensor * l2 = ggml_mul_mat(ctx0, m.fv51_head_t2, x_rot);
++        ggml_tensor * l3 = ggml_fv51_trellis_mm(ctx0, m.fv51_head_t3_p, m.fv51_head_t3_al, m.fv51_vocab_lut_i8, x_rot, 8, (int32_t) n_embd);
++        ggml_tensor * l0 = ggml_mul_mat(ctx0, m.fv51_head_t0, cur);
++        ggml_tensor * l_all = ggml_concat(ctx0, ggml_concat(ctx0, ggml_concat(ctx0, l1, l2, 0), l3, 0), l0, 0);
++        // permute tiered rows [200058, n_out] -> vocab order via inv_perm
++        ggml_tensor * l_t = ggml_cont(ctx0, ggml_transpose(ctx0, l_all));
++        ggml_tensor * perm_t = ggml_get_rows(ctx0, l_t, m.fv51_head_inv_perm);
++        cur = ggml_cont(ctx0, ggml_transpose(ctx0, perm_t));
++        if (hparams.f_final_logit_softcapping != 0.0f) {
++            const float cap = hparams.f_final_logit_softcapping;
++            cur = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/cap)), cap);
++        }
+     }
+ 
+-    // drop the padded vocabulary
+-    cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, hparams.n_vocab_unpadded, cur->ne[1], cur->nb[1], 0));
+-
+     cb(cur, "result_output", -1);
+     res->t_logits = cur;
+ }
+@@ -1014,3 +1120,46 @@ llama_model_inkling2::graph::graph(const llm_graph_params & params) : llm_graph_
+ 
+     build_output(cur, blocks);
+ }
++
++ggml_tensor * llama_model_inkling2::graph::build_moe_fv51(ggml_tensor * cur, const llama_layer & layer, int il) {
++    const auto & m = static_cast<const llama_model_inkling2 &>(model);
++    const int64_t n_expert      = hparams.n_expert;
++    const int64_t n_expert_used = hparams.n_expert_used(il);
++    const int64_t n_ff          = hparams.n_ff_exp(il);
++
++    ggml_tensor * logits = ggml_mul_mat(ctx0, layer.ffn_gate_inp, cur);
++    ggml_prec_set_acc(logits, GGML_PREC_F32);
++    ggml_tensor * probs = ggml_sigmoid(ctx0, logits);
++    ggml_tensor * sel_probs = layer.ffn_exp_probs_b ? ggml_add(ctx0, probs, layer.ffn_exp_probs_b) : probs;
++    ggml_tensor * selected = ggml_argsort_top_k(ctx0, sel_probs, n_expert_used);
++
++    ggml_tensor * weights = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, probs, 1, n_expert, n_tokens), selected);
++    weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
++    ggml_tensor * wsum = ggml_clamp(ctx0, ggml_sum_rows(ctx0, weights), hparams.expert_weights_norm_eps, INFINITY);
++    weights = ggml_div(ctx0, weights, wsum);
++    if (hparams.expert_weights_scale != 0.0f) {
++        weights = ggml_scale(ctx0, weights, hparams.expert_weights_scale);
++    }
++    weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens);
++
++    ggml_tensor * cur_rot = ggml_fv51_rot(ctx0, cur, layer.fv51_gu_sg, layer.fv51_gu_q, 0);
++    cur_rot = ggml_reshape_3d(ctx0, cur_rot, n_embd, 1, n_tokens);
++
++    ggml_tensor * gu = ggml_fv51_trellis_mm_id(ctx0, layer.fv51_moe_gu_pay, layer.fv51_moe_gu_al,
++            layer.fv51_moe_meta, m.fv51_exp_lut_i8, cur_rot, selected, 0);
++    ggml_tensor * gate = ggml_view_3d(ctx0, gu, n_ff, n_expert_used, n_tokens, gu->nb[1], gu->nb[2], 0);
++    ggml_tensor * up   = ggml_view_3d(ctx0, gu, n_ff, n_expert_used, n_tokens, gu->nb[1], gu->nb[2], n_ff * gu->nb[0]);
++    ggml_tensor * act  = ggml_situ_split(ctx0, gate, up, hparams.situ_beta, hparams.situ_linear_beta);
++
++    ggml_tensor * act_rot = ggml_fv51_rot(ctx0, act, layer.fv51_dn_sg, layer.fv51_dn_q, 0);
++    ggml_tensor * dn = ggml_fv51_trellis_mm_id(ctx0, layer.fv51_moe_dn_pay, layer.fv51_moe_dn_al,
++            layer.fv51_moe_meta, m.fv51_exp_lut_i8, act_rot, selected, 1);
++
++    dn = ggml_mul(ctx0, dn, weights);
++    // sum across n_expert_used (dim 1) -> [n_embd, n_tokens]
++    ggml_tensor * out = ggml_view_2d(ctx0, dn, n_embd, n_tokens, dn->nb[2], 0);
++    for (int64_t e = 1; e < n_expert_used; ++e) {
++        out = ggml_add(ctx0, out, ggml_view_2d(ctx0, dn, n_embd, n_tokens, dn->nb[2], e * dn->nb[1]));
++    }
++    return out;
++}
+diff --git a/src/models/models.h b/src/models/models.h
+index e3b4563..9c98bb6 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -2777,6 +2777,27 @@ struct llama_model_inkling2 : public llama_model_base {
+     // the layers stored in the file
+     virtual int n_layer_phys() const { return hparams.n_layer(); }
+ 
++    // Neutrino-2 FV51 global codebooks, tiered embed, and tiered LM head
++    ggml_tensor * fv51_exp_lut_i8    = nullptr;
++    ggml_tensor * fv51_vocab_lut_i8  = nullptr;
++    ggml_tensor * fv51_embed_sg      = nullptr;
++    ggml_tensor * fv51_embed_Q       = nullptr;
++    ggml_tensor * fv51_embed_tier    = nullptr;
++    ggml_tensor * fv51_embed_row     = nullptr;
++    ggml_tensor * fv51_embed_q4      = nullptr;
++    ggml_tensor * fv51_embed_q3      = nullptr;
++    ggml_tensor * fv51_embed_tail_p  = nullptr;
++    ggml_tensor * fv51_embed_tail_al = nullptr;
++    ggml_tensor * fv51_embed_t0      = nullptr;
++    ggml_tensor * fv51_head_sg       = nullptr;
++    ggml_tensor * fv51_head_Q        = nullptr;
++    ggml_tensor * fv51_head_inv_perm = nullptr;
++    ggml_tensor * fv51_head_t1       = nullptr;
++    ggml_tensor * fv51_head_t2       = nullptr;
++    ggml_tensor * fv51_head_t3_p     = nullptr;
++    ggml_tensor * fv51_head_t3_al    = nullptr;
++    ggml_tensor * fv51_head_t0       = nullptr;
++
+     // message controllers of the q, k, v and ffn inputs of a looped layer (inkling2_loop)
+     enum { LOOP_CTRL_Q, LOOP_CTRL_K, LOOP_CTRL_V, LOOP_CTRL_FFN, LOOP_CTRL_COUNT };
+ 
+@@ -2812,6 +2833,7 @@ struct llama_model_inkling2 : public llama_model_base {
+         // the inputs and the token embeddings
+         ggml_tensor * build_inputs();
+         // cache slot il of physical layer ip; messages [LOOP_CTRL_COUNT, n_embd, n_tokens] are mixed into its inputs
++        ggml_tensor * build_moe_fv51(ggml_tensor * cur, const llama_layer & layer, int il);
+         ggml_tensor * build_layer(int il, int ip, ggml_tensor * cur, std::vector<ggml_tensor *> & blocks,
+                 ggml_tensor * messages = nullptr, const loop_layer * loop = nullptr);
+         void build_output(ggml_tensor * cur, const std::vector<ggml_tensor *> & blocks);

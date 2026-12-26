@@ -1217,6 +1217,14 @@ if(ARCINT_TESTS)
     target_compile_options(arcint-depth-mix PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME depth-mix COMMAND arcint-depth-mix)
     set_tests_properties(depth-mix PROPERTIES LABELS unit)
+    # patches 0616-0617: Neutrino-2 FV51 quant types (NF4/NF5/NF3), R51 rotations, and trellis matmul (CPU)
+    add_executable(arcint-fv51 tests/test_fv51.cpp)
+    target_link_libraries(arcint-fv51 PRIVATE arcint_core)
+    target_include_directories(arcint-fv51 PRIVATE
+        "${ARCINT_LLAMA_DIR}/ggml/include")
+    target_compile_options(arcint-fv51 PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME fv51 COMMAND arcint-fv51)
+    set_tests_properties(fv51 PROPERTIES LABELS unit)
     # patch 0211: the depth mix's TAKEN line at the FA port's level, once a process, and that
     # level one route_llama_log shows outside -v (read out of the patched tree and src/exec)
     add_test(NAME depth-mix-taken-line
