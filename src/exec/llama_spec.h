@@ -211,6 +211,13 @@ std::unique_ptr<LlamaSpec> make_llama_dspark(llama_model* model_dft, llama_conte
                                              const std::string& kv_k, const std::string& kv_v, int shortlist,
                                              bool shortlist_given, const std::string& probe_path, std::string& err);
 
+// Neutrino-2 EAGLE-3 v2 NF4 drafter (llama_model_is_eagle3_v2, patch 0621):
+// 3-layer causal drafter sharing target FV51 embeddings and LM head (fast
+// sub-vocab t1||t0 when d2t is present), stepping aside above max_draft_ctx.
+std::unique_ptr<LlamaSpec> make_llama_eagle3_v2(llama_model* model_dft, llama_context* ctx_tgt, int& n_draft,
+                                                int n_seq, int n_ubatch, int threads, double min_p, bool kv_unified,
+                                                const std::string& kv_k, const std::string& kv_v, std::string& err);
+
 // Standalone lossless CPU N-gram copy-lookup drafter (zero VRAM).
 std::unique_ptr<LlamaSpec> make_llama_copy_lookup(llama_context* ctx_tgt, int n_draft, int n_seq, int ngram,
                                                   int min_hit, std::string& err);

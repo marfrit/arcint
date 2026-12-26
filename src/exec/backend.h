@@ -217,7 +217,7 @@ struct ModelStatus {
     std::string pooling;
     bool        dflash_enabled = false;   // --llama-dflash-gguf: the DFlash2 or DSpark drafter loaded
     int         dflash_drafts  = 0;       // its drafts a verify: --llama-dflash capped by its block
-    std::string dflash_kind;              // "dflash2" or "dspark" (Inkling 2's Markov drafter); empty when none
+    std::string dflash_kind;              // "dflash2", "dspark" (Inkling 2), or "eagle3_v2" (Neutrino-2); empty when none
     uint64_t    weights_bytes = 0;
     // A Dory model (core/dory.h): the loop count and recurrent KV mode that serve, each with
     // where it came from, and the physical and executed layer counts. present is false for

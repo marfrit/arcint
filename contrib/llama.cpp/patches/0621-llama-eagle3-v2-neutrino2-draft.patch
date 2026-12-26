@@ -1,0 +1,743 @@
+From: Antigravity <noreply@google.com>
+Subject: [PATCH 0621] llama: add eagle3_v2 architecture for Neutrino-2 NF4 draft head (TQ #459)
+
+Add LLM_ARCH_EAGLE3_V2 ("eagle3_v2") supporting Neutrino-2-Draft FEAG3M01
+converted losslessly to NF4_FV51 GGUF:
+- Dual-mode graph (inject target taps -> per-layer context K/V + carried_0 via
+  t_h_nextn; autoregressive draft step taking token + carried embd_state ->
+  3-layer causal GQA+SwiGLU -> carried_next + shared target FV51 LM head).
+- Fast sub-vocab path when d2t (vocab_ids[32826]) matches head.t1 || head.t0,
+  skipping head.t2 and head.t3 trellis matmuls (6.1x fewer head rows).
+- Post-layer tap capture in inkling2-loop.cpp when hparams.is_fv51 is set
+  (core_exit_post_l17_plus_final_norm, target_layers=[17, 29, 41, 48]), leaving
+  non-FV51 Inkling-2-Mini DSpark tap positions unchanged.
+
+Co-Authored-By: Antigravity <noreply@google.com>
+
+---
+diff --git a/include/llama.h b/include/llama.h
+index 4f587b8..7e47707 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -796,6 +796,10 @@ extern "C" {
+     // returns the number of extracted layers from target model
+     LLAMA_API uint32_t        llama_model_target_layer_ids_n(const struct llama_model * model);
+ 
++    // EAGLE-3 v2 (Neutrino-2 NF4 draft head) queries
++    LLAMA_API bool     llama_model_is_eagle3_v2     (const struct llama_model * model);
++    LLAMA_API uint32_t llama_model_eagle3_v2_max_ctx(const struct llama_model * model);
++
+     //
+     // Adapters
+     //
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index c3e55a8..aaf1321 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -164,6 +164,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
+     { LLM_ARCH_PANGU_EMBED,      "pangu-embedded"   },
+     { LLM_ARCH_MISTRAL3,         "mistral3"         },
+     { LLM_ARCH_EAGLE3,           "eagle3"           },
++    { LLM_ARCH_EAGLE3_V2,        "eagle3_v2"        },
+     { LLM_ARCH_DFLASH,           "dflash"           },
+     { LLM_ARCH_MISTRAL4,         "mistral4"         },
+     { LLM_ARCH_MISTRAL_LARGE4,   "mistral-large4"   },
+@@ -489,8 +490,11 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
+     { LLM_KV_DECISION_HEAD_COUNT,          "%s.decision.head_count"          },
+     { LLM_KV_DECISION_LABELS,              "%s.decision.labels"              },
+ 
+-    { LLM_KV_TARGET_LAYERS,         "%s.target_layers"        },
+-    { LLM_KV_TARGET_HIDDEN_SIZE,    "%s.target_hidden_size"   },
++    { LLM_KV_TARGET_LAYERS,             "%s.target_layers"        },
++    { LLM_KV_TARGET_HIDDEN_SIZE,        "%s.target_hidden_size"   },
++    { LLM_KV_EAGLE3_V2_LAYER_WINDOWS,   "%s.layer_windows"        },
++    { LLM_KV_EAGLE3_V2_MAX_DRAFT_CTX,   "%s.max_draft_context"    },
++    { LLM_KV_EAGLE3_V2_TAP_CAPTURE_MODE,"%s.tap_capture_mode"     },
+     { LLM_KV_NORM_BEFORE_RESIDUAL,  "%s.norm_before_residual" },
+     { LLM_KV_NORM_BEFORE_FC,        "%s.norm_before_fc"       },
+ 
+@@ -1086,6 +1090,15 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
+     { LLM_TENSOR_FC,                                     "fc" },
+     { LLM_TENSOR_D2T,                                    "d2t" },
+     { LLM_TENSOR_D2T_F32,                                "d2t_f32" },
++    { LLM_TENSOR_EAGLE3_V2_TAP_NORM,                     "eagle3_v2.tap_norm" },
++    { LLM_TENSOR_EAGLE3_V2_FUSE_CH,                      "eagle3_v2.fuse_ch_weight" },
++    { LLM_TENSOR_EAGLE3_V2_STEP_BIAS,                    "eagle3_v2.step_bias" },
++    { LLM_TENSOR_EAGLE3_V2_GATE_TGT,                     "eagle3_v2.gate_tgt" },
++    { LLM_TENSOR_EAGLE3_V2_GATE_REC,                     "eagle3_v2.gate_rec" },
++    { LLM_TENSOR_EAGLE3_V2_INPUT_DFLARE_NORM,            "eagle3_v2.input_dflare_norm" },
++    { LLM_TENSOR_EAGLE3_V2_REC_NORM,                     "eagle3_v2.rec_norm" },
++    { LLM_TENSOR_EAGLE3_V2_CONF_W0,                      "eagle3_v2.conf_w0" },
++    { LLM_TENSOR_EAGLE3_V2_CONF_W2,                      "eagle3_v2.conf_w2" },
+     { LLM_TENSOR_DSPARK_MARKOV_W1,                       "markov_w1" },
+     { LLM_TENSOR_DSPARK_MARKOV_W2,                       "markov_w2" },
+     { LLM_TENSOR_DSPARK_CONF_PROJ,                       "conf_proj" },
+@@ -1655,6 +1668,16 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
+     {LLM_TENSOR_FC,                         {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_D2T,                        {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_SET_ROWS}},
+     {LLM_TENSOR_D2T_F32,                    {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_GET_ROWS}},
++    // eagle3_v2 (Neutrino-2 NF4 draft head)
++    {LLM_TENSOR_EAGLE3_V2_TAP_NORM,         {LLM_TENSOR_LAYER_INPUT,     GGML_OP_MUL}},
++    {LLM_TENSOR_EAGLE3_V2_FUSE_CH,          {LLM_TENSOR_LAYER_INPUT,     GGML_OP_MUL}},
++    {LLM_TENSOR_EAGLE3_V2_STEP_BIAS,        {LLM_TENSOR_LAYER_INPUT,     GGML_OP_ADD}},
++    {LLM_TENSOR_EAGLE3_V2_GATE_TGT,         {LLM_TENSOR_LAYER_INPUT,     GGML_OP_MUL}},
++    {LLM_TENSOR_EAGLE3_V2_GATE_REC,         {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
++    {LLM_TENSOR_EAGLE3_V2_INPUT_DFLARE_NORM,{LLM_TENSOR_LAYER_INPUT,     GGML_OP_MUL}},
++    {LLM_TENSOR_EAGLE3_V2_REC_NORM,         {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
++    {LLM_TENSOR_EAGLE3_V2_CONF_W0,          {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_EAGLE3_V2_CONF_W2,          {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+     // dspark
+     {LLM_TENSOR_DSPARK_MARKOV_W1,           {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_GET_ROWS}},
+     {LLM_TENSOR_DSPARK_MARKOV_W2,           {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+@@ -1873,6 +1896,7 @@ bool llm_arch_supports_mixed_batch(const llm_arch & arch) {
+         case LLM_ARCH_DEEPSEEK41:
+         case LLM_ARCH_GRANITE_SWITCH:
+         case LLM_ARCH_EAGLE3:
++        case LLM_ARCH_EAGLE3_V2:
+         case LLM_ARCH_DFLASH:
+         case LLM_ARCH_GEMMA4_ASSISTANT:
+         case LLM_ARCH_LIMITE:
+diff --git a/src/llama-arch.h b/src/llama-arch.h
+index 9ac7587..4ab1fb4 100644
+--- a/src/llama-arch.h
++++ b/src/llama-arch.h
+@@ -180,6 +180,7 @@ enum llm_arch {
+     LLM_ARCH_TALKIE,
+     LLM_ARCH_MELLUM,
+     LLM_ARCH_EAGLE3,
++    LLM_ARCH_EAGLE3_V2,
+     LLM_ARCH_MINIMAX_M3,
+     LLM_ARCH_DFLASH,
+     LLM_ARCH_NANBEIGE,
+@@ -539,6 +540,9 @@ enum llm_kv {
+ 
+     LLM_KV_TARGET_LAYERS,
+     LLM_KV_TARGET_HIDDEN_SIZE,
++    LLM_KV_EAGLE3_V2_LAYER_WINDOWS,
++    LLM_KV_EAGLE3_V2_MAX_DRAFT_CTX,
++    LLM_KV_EAGLE3_V2_TAP_CAPTURE_MODE,
+     LLM_KV_DFLASH_BLOCK_SIZE,
+     LLM_KV_DFLASH_CONV_KERNEL_SIZE,
+     LLM_KV_DFLASH_CONV_GROUP_SIZE,
+@@ -1088,6 +1092,15 @@ enum llm_tensor {
+     LLM_TENSOR_FC,
+     LLM_TENSOR_D2T,
+     LLM_TENSOR_D2T_F32,
++    LLM_TENSOR_EAGLE3_V2_TAP_NORM,
++    LLM_TENSOR_EAGLE3_V2_FUSE_CH,
++    LLM_TENSOR_EAGLE3_V2_STEP_BIAS,
++    LLM_TENSOR_EAGLE3_V2_GATE_TGT,
++    LLM_TENSOR_EAGLE3_V2_GATE_REC,
++    LLM_TENSOR_EAGLE3_V2_INPUT_DFLARE_NORM,
++    LLM_TENSOR_EAGLE3_V2_REC_NORM,
++    LLM_TENSOR_EAGLE3_V2_CONF_W0,
++    LLM_TENSOR_EAGLE3_V2_CONF_W2,
+     LLM_TENSOR_DSPARK_MARKOV_W1,
+     LLM_TENSOR_DSPARK_MARKOV_W2,
+     LLM_TENSOR_DSPARK_CONF_PROJ,
+diff --git a/src/llama-batch.cpp b/src/llama-batch.cpp
+index 0b4a713..d11c547 100644
+--- a/src/llama-batch.cpp
++++ b/src/llama-batch.cpp
+@@ -1269,7 +1269,7 @@ void llama_batch_free(struct llama_batch batch) {
+ 
+ size_t llama_batch_ext_select_n_embd_inp(llama_context_type ctx_type, llm_arch arch, const llama_hparams & hparams) {
+     GGML_UNUSED(ctx_type);
+-    if (arch == LLM_ARCH_DFLASH) {
++    if (arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_EAGLE3_V2) {
+         return hparams.n_embd_inp_enc();
+     }
+     return hparams.n_embd_inp();
+@@ -1283,8 +1283,8 @@ size_t llama_batch_ext_select_n_embd_state(llama_context_type ctx_type, const ll
+     if (hparams.lilicorr_candidate_topk > 0) {
+         return hparams.n_embd_inp();
+     }
+-    if (hparams.dspark_f_rnn) {
+-        // Inkling2 DSpark rnn head: f_rnn on the anchor row, [uniform | 1/temp] on the draft rows
++    if (hparams.dspark_f_rnn || hparams.eagle3_v2_max_draft_ctx > 0) {
++        // Inkling2 DSpark rnn head / Neutrino-2 EAGLE-3 v2: per-row carried state embedding
+         return hparams.n_embd;
+     }
+     if (hparams.dspark_f_rnn) {
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 7542a17..a97bc72 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -260,13 +260,13 @@ llama_context::llama_context(
+         cparams.ctx_other = params.ctx_other;
+     }
+ 
+-    if (model.arch == LLM_ARCH_EAGLE3 || model.arch == LLM_ARCH_DFLASH) {
++    if (model.arch == LLM_ARCH_EAGLE3 || model.arch == LLM_ARCH_EAGLE3_V2 || model.arch == LLM_ARCH_DFLASH) {
+         if (model.tok_embd == nullptr || model.output == nullptr) {
+             if (params.ctx_other == nullptr) {
+                 throw std::runtime_error(model.arch_name() + " requires ctx_other to be set (this warning is normal during memory fitting)");
+             }
+             cparams.ctx_other = params.ctx_other;
+-        } else if (model.arch == LLM_ARCH_DFLASH) {
++        } else if (model.arch == LLM_ARCH_DFLASH || model.arch == LLM_ARCH_EAGLE3_V2) {
+             // used to read the target's layer input device buffer
+             cparams.ctx_other = params.ctx_other;
+         }
+@@ -2446,8 +2446,8 @@ void llama_context::set_embeddings_layer_inp_hc_mixed(bool value) {
+ }
+ 
+ bool llama_context::supports_embd_row() const {
+-    // the DFlash/DSpark decoder graphs read the device buffer
+-    if (model.arch != LLM_ARCH_DFLASH) {
++    // the DFlash/DSpark/EAGLE3_V2 decoder graphs read the device buffer
++    if (model.arch != LLM_ARCH_DFLASH && model.arch != LLM_ARCH_EAGLE3_V2) {
+         return false;
+     }
+ 
+@@ -5992,6 +5992,7 @@ llama_context * llama_init_from_model(
+             model->arch == LLM_ARCH_HY_V4 ||
+             model->arch == LLM_ARCH_MINIMAX_M3 ||
+             model->arch == LLM_ARCH_QWEN4EXP ||
++            model->arch == LLM_ARCH_EAGLE3_V2 ||
+             model->arch == LLM_ARCH_DFLASH)) {
+         LLAMA_LOG_ERROR("%s: FP8 cache is not supported for architecture '%s'\n", __func__, llm_arch_name(model->arch));
+         return nullptr;
+diff --git a/src/llama-hparams.h b/src/llama-hparams.h
+index 7654dbb..a829291 100644
+--- a/src/llama-hparams.h
++++ b/src/llama-hparams.h
+@@ -317,6 +317,8 @@ struct llama_hparams {
+     bool     dflash_softcap_post     = false; // DFlash2 softcaps the selector scores instead of the logits
+     bool     dflash_hc_mixed        = false; // the drafter was trained on hc_mixed features (attn_mix.cur)
+     bool     dspark_f_rnn            = false; // rnn markov head reads f_rnn from embd_state
++    uint32_t eagle3_v2_max_draft_ctx = 0;     // >0 for EAGLE-3 v2 draft models (Neutrino-2)
++    std::array<uint32_t, LLAMA_MAX_LAYERS> eagle3_v2_layer_windows = {};
+     uint32_t lilicorr_hidden_size    = 0;
+     uint32_t lilicorr_candidate_topk = 0;
+     uint32_t lilicorr_num_heads      = 0;
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 204630e..c5113f2 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -396,6 +396,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
+             return new llama_model_mistral3(params);
+         case LLM_ARCH_EAGLE3:
+             return new llama_model_eagle3(params);
++        case LLM_ARCH_EAGLE3_V2:
++            return new llama_model_eagle3_v2(params);
+         case LLM_ARCH_DFLASH:
+             return new llama_model_dflash(params);
+         case LLM_ARCH_MIMO2:
+@@ -4168,6 +4170,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
+         case LLM_ARCH_BEAM:
+         case LLM_ARCH_KOLIBRI1:
+         case LLM_ARCH_DOMYN_EDGE:
++        case LLM_ARCH_EAGLE3_V2:
+             return LLAMA_ROPE_TYPE_NEOX;
+ 
+         case LLM_ARCH_DFLASH:
+@@ -4490,6 +4493,14 @@ uint32_t llama_model_target_layer_ids_n(const struct llama_model * model) {
+     return (uint32_t) model->target_layer_ids.size();
+ }
+ 
++bool llama_model_is_eagle3_v2(const struct llama_model * model) {
++    return model != nullptr && model->arch == LLM_ARCH_EAGLE3_V2;
++}
++
++uint32_t llama_model_eagle3_v2_max_ctx(const struct llama_model * model) {
++    return model != nullptr ? model->hparams.eagle3_v2_max_draft_ctx : 0;
++}
++
+ // read rows [row0, row0 + n_rows) of a 2D tensor as F32
+ static void llama_tensor_rows_to_f32(const ggml_tensor * tensor, int64_t row0, int64_t n_rows, float * out) {
+     const size_t   nelements = (size_t) n_rows * tensor->ne[0];
+diff --git a/src/llama-model.h b/src/llama-model.h
+index eb1929b..0c81152 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -947,6 +947,19 @@ struct llama_model {
+     struct ggml_tensor * d2t = nullptr;  // draft to target vocabulary mapping
+     struct ggml_tensor * d2t_f32 = nullptr;  // the same ids as f32 [1, n_vocab_draft]: a DFlash2 compact head maps its top-k through it
+ 
++    // eagle3_v2 (Neutrino-2 NF4 draft head)
++    struct ggml_tensor * eagle3_v2_tap_norm          = nullptr;
++    struct ggml_tensor * eagle3_v2_fuse_ch           = nullptr;
++    struct ggml_tensor * eagle3_v2_step_bias         = nullptr;
++    struct ggml_tensor * eagle3_v2_gate_tgt          = nullptr;
++    struct ggml_tensor * eagle3_v2_gate_rec          = nullptr;
++    struct ggml_tensor * eagle3_v2_input_dflare_norm = nullptr;
++    struct ggml_tensor * eagle3_v2_rec_norm          = nullptr;
++    struct ggml_tensor * eagle3_v2_conf_w0           = nullptr;
++    struct ggml_tensor * eagle3_v2_conf_b0           = nullptr;
++    struct ggml_tensor * eagle3_v2_conf_w2           = nullptr;
++    struct ggml_tensor * eagle3_v2_conf_b2           = nullptr;
++
+     // dspark
+     struct ggml_tensor * dspark_markov_w1   = nullptr;
+     struct ggml_tensor * dspark_markov_w2   = nullptr;
+diff --git a/src/models/eagle3-v2.cpp b/src/models/eagle3-v2.cpp
+new file mode 100644
+index 0000000..d5085f5
+--- /dev/null
++++ b/src/models/eagle3-v2.cpp
+@@ -0,0 +1,369 @@
++#include "models.h"
++
++#include "llama-impl.h"
++#include "llama-kv-cache.h"
++#include "llama-kv-cache-iswa.h"
++
++#include <cmath>
++
++void llama_model_eagle3_v2::load_arch_hparams(llama_model_loader & ml) {
++    ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
++
++    hparams.f_final_logit_softcapping = 0.0f;
++    ml.get_key(LLM_KV_FINAL_LOGIT_SOFTCAPPING, hparams.f_final_logit_softcapping, false);
++
++    if (!ml.get_arr(LLM_KV_TARGET_LAYERS, target_layer_ids, false) || target_layer_ids.empty()) {
++        throw std::runtime_error("EAGLE3_V2 model requires non-empty 'target_layers' in GGUF metadata");
++    }
++
++    uint32_t n_embd_tgt = hparams.n_embd;
++    ml.get_key(LLM_KV_TARGET_HIDDEN_SIZE, n_embd_tgt, false);
++    if (n_embd_tgt != hparams.n_embd) {
++        throw std::runtime_error(format("EAGLE3_V2 target_hidden_size (%u) != embedding_length (%u)",
++                n_embd_tgt, hparams.n_embd));
++    }
++
++    hparams.n_embd_inp_enc_impl = (uint32_t) target_layer_ids.size() * n_embd_tgt;
++
++    hparams.eagle3_v2_max_draft_ctx = 32768;
++    ml.get_key(LLM_KV_EAGLE3_V2_MAX_DRAFT_CTX, hparams.eagle3_v2_max_draft_ctx, false);
++    if (hparams.eagle3_v2_max_draft_ctx == 0) {
++        hparams.eagle3_v2_max_draft_ctx = 32768;
++    }
++
++    ml.get_key_or_arr(LLM_KV_EAGLE3_V2_LAYER_WINDOWS, hparams.eagle3_v2_layer_windows, hparams.n_layer(), false);
++
++    if (ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa, false) && hparams.n_swa > 0) {
++        hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
++        ml.get_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.is_swa_impl);
++        hparams.rope_freq_base_train_swa  = hparams.rope_freq_base_train;
++        hparams.rope_freq_scale_train_swa = hparams.rope_freq_scale_train;
++    }
++
++    {
++        std::string layers_s;
++        const char * sep = "";
++        for (const auto id : target_layer_ids) {
++            layers_s += sep;
++            layers_s += std::to_string(id);
++            sep = ", ";
++        }
++        LLAMA_LOG_INFO("%s: EAGLE3_V2 target_layers = [%s], max_draft_ctx = %u, n_swa = %u\n",
++                __func__, layers_s.c_str(), hparams.eagle3_v2_max_draft_ctx, hparams.n_swa);
++    }
++
++    type = LLM_TYPE_UNKNOWN;
++}
++
++void llama_model_eagle3_v2::load_arch_tensors(llama_model_loader &) {
++    LLAMA_LOAD_LOCALS;
++
++    const int64_t n_taps = (int64_t) target_layer_ids.size();
++
++    eagle3_v2_tap_norm          = create_tensor(tn(LLM_TENSOR_EAGLE3_V2_TAP_NORM,          "weight"), { n_embd, n_taps }, 0);
++    eagle3_v2_fuse_ch           = create_tensor(tn(LLM_TENSOR_EAGLE3_V2_FUSE_CH,           "weight"), { n_embd, n_taps, n_layer + 1 }, 0);
++    eagle3_v2_step_bias         = create_tensor(tn(LLM_TENSOR_EAGLE3_V2_STEP_BIAS,         nullptr),  { n_embd }, 0);
++    eagle3_v2_gate_tgt          = create_tensor(tn(LLM_TENSOR_EAGLE3_V2_GATE_TGT,          nullptr),  { n_embd }, 0);
++    eagle3_v2_gate_rec          = create_tensor(tn(LLM_TENSOR_EAGLE3_V2_GATE_REC,          nullptr),  { n_embd }, 0);
++    eagle3_v2_input_dflare_norm = create_tensor(tn(LLM_TENSOR_EAGLE3_V2_INPUT_DFLARE_NORM, "weight"), { n_embd }, 0);
++    eagle3_v2_rec_norm          = create_tensor(tn(LLM_TENSOR_EAGLE3_V2_REC_NORM,          "weight"), { n_embd }, 0);
++    output_norm                 = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM,                 "weight"), { n_embd }, 0);
++
++    // Optional confidence head (MLP 2307 -> 128 -> 1)
++    const struct ggml_tensor * conf_w0_meta = ml->get_tensor_meta(tn(LLM_TENSOR_EAGLE3_V2_CONF_W0, "weight").str().c_str());
++    if (conf_w0_meta) {
++        const int64_t conf_in  = conf_w0_meta->ne[0];
++        const int64_t conf_hid = conf_w0_meta->ne[1];
++        eagle3_v2_conf_w0 = create_tensor(tn(LLM_TENSOR_EAGLE3_V2_CONF_W0, "weight"), { conf_in, conf_hid }, 0);
++        eagle3_v2_conf_b0 = create_tensor(tn(LLM_TENSOR_EAGLE3_V2_CONF_W0, "bias"),   { conf_hid }, 0);
++        eagle3_v2_conf_w2 = create_tensor(tn(LLM_TENSOR_EAGLE3_V2_CONF_W2, "weight"), { conf_hid, 1 }, 0);
++        eagle3_v2_conf_b2 = create_tensor(tn(LLM_TENSOR_EAGLE3_V2_CONF_W2, "bias"),   { 1 }, 0);
++    }
++
++    // Optional reduced-vocab direct target token id table (I64 [n_vocab_draft])
++    const struct ggml_tensor * d2t_meta = ml->get_tensor_meta("d2t");
++    if (d2t_meta) {
++        const int64_t n_vocab_draft = d2t_meta->ne[0];
++        d2t = create_tensor(tn(LLM_TENSOR_D2T), { n_vocab_draft }, 0);
++        LLAMA_LOG_INFO("%s: EAGLE3_V2 using d2t sub-vocab (draft_vocab_size = %lld)\n",
++                __func__, (long long) n_vocab_draft);
++    }
++
++    for (int i = 0; i < n_layer; ++i) {
++        auto & layer = layers[i];
++
++        layer.dflash_ctx_norm        = create_tensor(tn(LLM_TENSOR_DFLASH_CTX_NORM,    "weight", i), { n_embd }, 0);
++        layer.attn_norm              = create_tensor(tn(LLM_TENSOR_ATTN_NORM,          "weight", i), { n_embd }, 0);
++        layer.ffn_norm               = create_tensor(tn(LLM_TENSOR_FFN_NORM,           "weight", i), { n_embd }, 0);
++        layer.attn_q_norm            = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM,        "weight", i), { n_embd_head_k }, 0);
++        layer.attn_k_norm            = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM,        "weight", i), { n_embd_head_k }, 0);
++        layer.dflash_attn_k_ctx_norm = create_tensor(tn(LLM_TENSOR_DFLASH_ATTN_K_CTX_NORM, "weight", i), { n_embd_head_k }, 0);
++
++        layer.wq            = create_tensor(tn(LLM_TENSOR_ATTN_Q,        "weight", i), { n_embd, n_head * n_embd_head_k }, 0);
++        layer.wk            = create_tensor(tn(LLM_TENSOR_ATTN_K,        "weight", i), { n_embd, n_embd_k_gqa }, 0);
++        layer.wv            = create_tensor(tn(LLM_TENSOR_ATTN_V,        "weight", i), { n_embd, n_embd_v_gqa }, 0);
++        layer.dflash_wk_ctx = create_tensor(tn(LLM_TENSOR_DFLASH_ATTN_K_CTX, "weight", i), { n_embd, n_embd_k_gqa }, 0);
++        layer.dflash_wv_ctx = create_tensor(tn(LLM_TENSOR_DFLASH_ATTN_V_CTX, "weight", i), { n_embd, n_embd_v_gqa }, 0);
++        layer.wo            = create_tensor(tn(LLM_TENSOR_ATTN_OUT,      "weight", i), { n_head * n_embd_head_v, n_embd }, 0);
++
++        layer.ffn_gate      = create_tensor(tn(LLM_TENSOR_FFN_GATE,      "weight", i), { n_embd, n_ff }, 0);
++        layer.ffn_up        = create_tensor(tn(LLM_TENSOR_FFN_UP,        "weight", i), { n_embd, n_ff }, 0);
++        layer.ffn_down      = create_tensor(tn(LLM_TENSOR_FFN_DOWN,      "weight", i), { n_ff,   n_embd }, 0);
++    }
++}
++
++ggml_tensor * llama_model_eagle3_v2::graph::build_rope(ggml_tensor * cur, ggml_tensor * pos, int il) const {
++    GGML_UNUSED(il);
++    return ggml_rope_ext(ctx0, cur, pos, nullptr,
++            n_rot, rope_type, n_ctx_orig, freq_base, freq_scale,
++            ext_factor, attn_factor, beta_fast, beta_slow);
++}
++
++void llama_model_eagle3_v2::graph::store_inject_kv(ggml_tensor * Kcur, ggml_tensor * Vcur, int il) {
++    if (use_iswa) {
++        const bool    is_swa = hparams.is_swa(il);
++        const auto  * kv     = is_swa ? inp_attn_iswa->mctx->get_swa() : inp_attn_iswa->mctx->get_base();
++        ggml_tensor * k_idxs = is_swa ? inp_attn_iswa->get_k_idxs_swa() : inp_attn_iswa->get_k_idxs();
++        ggml_tensor * v_idxs = is_swa ? inp_attn_iswa->get_v_idxs_swa() : inp_attn_iswa->get_v_idxs();
++        ggml_build_forward_expand(gf, kv->cpy_k(ctx0, Kcur, k_idxs, il));
++        ggml_build_forward_expand(gf, kv->cpy_v(ctx0, Vcur, v_idxs, il));
++    } else {
++        ggml_build_forward_expand(gf, inp_attn->mctx->cpy_k(ctx0, Kcur, inp_attn->get_k_idxs(), il));
++        ggml_build_forward_expand(gf, inp_attn->mctx->cpy_v(ctx0, Vcur, inp_attn->get_v_idxs(), il));
++    }
++}
++
++// Phase 1 (embd / embd_row batch): inject target tap features into per-layer context K/V cache
++// and emit carried_0 = gate_tgt * _mix(taps, n_layer, input_dflare_norm) as res->t_h_nextn.
++void llama_model_eagle3_v2::graph::build_inject() {
++    const int64_t n_embd_inp = hparams.n_embd_inp_enc();
++    const int64_t n_taps     = n_embd_inp / n_embd;
++
++    auto inp = std::make_unique<llm_graph_input_embd>(n_embd_inp);
++    ggml_tensor * feats = nullptr;
++    if (ubatch.embd_row) {
++        GGML_ASSERT(layer_inp_src != nullptr && layer_inp_src->ne[0] == n_embd_inp);
++        inp->embd_rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
++        ggml_set_input(inp->embd_rows);
++        feats = ggml_get_rows(ctx0, layer_inp_src, inp->embd_rows);
++    } else {
++        inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd_inp, n_tokens);
++        ggml_set_input(inp->embd);
++        feats = inp->embd;
++    }
++    res->add_input(std::move(inp));
++
++    // Per-tap RMSNorm * tap_norm[k]: [n_embd, n_taps, n_tokens]
++    ggml_tensor * taps_3d = ggml_reshape_3d(ctx0, feats, n_embd, n_taps, n_tokens);
++    ggml_tensor * taps_norm = ggml_rms_norm(ctx0, taps_3d, hparams.f_norm_rms_eps);
++    taps_norm = ggml_mul(ctx0, taps_norm, model.eagle3_v2_tap_norm);
++    cb(taps_norm, "eagle3_v2_taps_norm", -1);
++
++    // _mix(taps_norm, row r, norm_w): sum_k (taps_norm[:, k, :] * fuse_ch[:, k, r]) -> RMSNorm * norm_w
++    const auto build_mix = [&](int64_t row, ggml_tensor * norm_w, int il) -> ggml_tensor * {
++        ggml_tensor * w_row = ggml_view_2d(ctx0, model.eagle3_v2_fuse_ch,
++                n_embd, n_taps, model.eagle3_v2_fuse_ch->nb[1], (size_t) row * model.eagle3_v2_fuse_ch->nb[2]);
++        ggml_tensor * prod = ggml_mul(ctx0, taps_norm, w_row); // [n_embd, n_taps, n_tokens]
++        ggml_tensor * prod_t = ggml_cont(ctx0, ggml_permute(ctx0, prod, 1, 0, 2, 3)); // [n_taps, n_embd, n_tokens]
++        ggml_tensor * summed = ggml_reshape_2d(ctx0, ggml_sum_rows(ctx0, prod_t), n_embd, n_tokens);
++        return build_norm(summed, norm_w, nullptr, LLM_NORM_RMS, il);
++    };
++
++    // Row n_layer (row 3): carried_0 for draft step 0, returned via t_h_nextn
++    ggml_tensor * carried_0 = ggml_mul(ctx0,
++            build_mix(n_layer, model.eagle3_v2_input_dflare_norm, -1),
++            model.eagle3_v2_gate_tgt);
++    ggml_set_output(carried_0);
++    res->t_h_nextn = carried_0;
++    cb(carried_0, "eagle3_v2_carried_0", -1);
++    ggml_build_forward_expand(gf, carried_0);
++
++    // Rows 0..n_layer-1: per-layer context K/V injection
++    for (int il = 0; il < n_layer; ++il) {
++        const auto & layer = model.layers[il];
++
++        ggml_tensor * xl = build_mix(il, layer.dflash_ctx_norm, il);
++
++        ggml_tensor * Kcur = ggml_reshape_3d(ctx0, build_lora_mm(layer.dflash_wk_ctx, xl), n_embd_head, n_head_kv, n_tokens);
++        ggml_tensor * Vcur = ggml_reshape_3d(ctx0, build_lora_mm(layer.dflash_wv_ctx, xl), n_embd_head, n_head_kv, n_tokens);
++
++        Kcur = build_norm(Kcur, layer.dflash_attn_k_ctx_norm, nullptr, LLM_NORM_RMS, il);
++        Kcur = build_rope(Kcur, inp_pos, il);
++        cb(Kcur, "Kcur_injected", il);
++        cb(Vcur, "Vcur_injected", il);
++
++        store_inject_kv(Kcur, Vcur, il);
++    }
++}
++
++// Phase 2 (token + embd_state batch): single autoregressive draft step for 1..N lanes in parallel.
++// Input:  inp_tokens [n_tokens], inp_state (carried_0 for step 0, carried_s for step s>0) [n_embd, n_tokens]
++// Output: res->t_h_nextn = carried_{s+1} [n_embd, n_tokens], res->t_logits = [n_vocab, n_outputs]
++void llama_model_eagle3_v2::graph::build_draft() {
++    GGML_ASSERT(cparams.ctx_other != nullptr && "EAGLE3_V2 draft step requires ctx_other (target model)");
++    const auto * model_other = llama_get_model(cparams.ctx_other);
++    const bool tgt_fv51 = (model_other->arch == LLM_ARCH_INKLING2_LOOP || model_other->arch == LLM_ARCH_INKLING2)
++                          && model_other->hparams.is_fv51;
++
++    ggml_tensor * inp_out_ids = build_inp_out_ids();
++
++    auto inp = std::make_unique<llm_graph_input_embd_h>(n_embd, n_embd);
++    inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
++    ggml_set_input(inp->tokens);
++    res->t_inp_tokens = inp->tokens;
++
++    inp->h = build_inp_embd_state(inp.get(), n_embd);
++
++    // 1. Target token embedding + target tok_norm
++    ggml_tensor * tok_e = nullptr;
++    if (tgt_fv51) {
++        const auto & m_tgt = static_cast<const llama_model_inkling2 &>(*model_other);
++        tok_e = ggml_fv51_embed(ctx0, inp->tokens, m_tgt.fv51_embed_tier, m_tgt.fv51_embed_row,
++                m_tgt.fv51_embed_q4, m_tgt.fv51_embed_q3, m_tgt.fv51_embed_tail_p, m_tgt.fv51_embed_tail_al,
++                m_tgt.fv51_embed_t0, m_tgt.fv51_vocab_lut_i8, m_tgt.fv51_embed_sg, m_tgt.fv51_embed_Q);
++        if (m_tgt.tok_norm) {
++            tok_e = build_norm(tok_e, m_tgt.tok_norm, nullptr, LLM_NORM_RMS, -1);
++        }
++    } else {
++        GGML_ASSERT(model_other->tok_embd != nullptr && "EAGLE3_V2 requires target token embeddings");
++        tok_e = ggml_get_rows(ctx0, model_other->tok_embd, inp->tokens);
++        if (model_other->tok_norm) {
++            tok_e = build_norm(tok_e, model_other->tok_norm, nullptr, LLM_NORM_RMS, -1);
++        }
++    }
++    cb(tok_e, "eagle3_v2_tok_embd", -1);
++
++    // 2. x = tok_e + step_bias + carried
++    ggml_tensor * cur = ggml_add(ctx0, tok_e, model.eagle3_v2_step_bias);
++    cur = ggml_add(ctx0, cur, inp->h);
++    res->add_input(std::move(inp));
++    cb(cur, "eagle3_v2_inp", -1);
++
++    // 3. 3-layer causal transformer attending over [context KV || draft KV]
++    const float kq_scale = 1.0f / sqrtf((float) n_embd_head);
++    for (int il = 0; il < n_layer; ++il) {
++        const auto & layer = model.layers[il];
++
++        ggml_tensor * h = build_norm(cur, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
++
++        ggml_tensor * Qcur = ggml_reshape_3d(ctx0, build_lora_mm(layer.wq, h), n_embd_head, n_head,    n_tokens);
++        ggml_tensor * Kcur = ggml_reshape_3d(ctx0, build_lora_mm(layer.wk, h), n_embd_head, n_head_kv, n_tokens);
++        ggml_tensor * Vcur = ggml_reshape_3d(ctx0, build_lora_mm(layer.wv, h), n_embd_head, n_head_kv, n_tokens);
++
++        Qcur = build_rope(build_norm(Qcur, layer.attn_q_norm, nullptr, LLM_NORM_RMS, il), inp_pos, il);
++        Kcur = build_rope(build_norm(Kcur, layer.attn_k_norm, nullptr, LLM_NORM_RMS, il), inp_pos, il);
++        cb(Qcur, "Qcur", il);
++        cb(Kcur, "Kcur", il);
++        cb(Vcur, "Vcur", il);
++
++        ggml_tensor * attn_out = use_iswa
++            ? build_attn(inp_attn_iswa, layer.wo, nullptr, Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il)
++            : build_attn(inp_attn,      layer.wo, nullptr, Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
++        cb(attn_out, "attn_out", il);
++
++        ggml_tensor * ffn_inp = ggml_add(ctx0, cur, attn_out);
++        cb(ffn_inp, "ffn_inp", il);
++
++        ggml_tensor * ffn_h = build_norm(ffn_inp, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
++        ggml_tensor * ffn_out = build_ffn(ffn_h,
++                layer.ffn_up,   nullptr,
++                layer.ffn_gate, nullptr,
++                layer.ffn_down, nullptr,
++                nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
++        cb(ffn_out, "ffn_out", il);
++
++        cur = ggml_add(ctx0, ffn_inp, ffn_out);
++        cb(cur, "l_out", il);
++    }
++
++    // 4. Emit carried_{s+1} = gate_rec * (rms_norm(a_prev) * rec_norm) via t_h_nextn
++    ggml_tensor * carried_next = ggml_mul(ctx0,
++            build_norm(cur, model.eagle3_v2_rec_norm, nullptr, LLM_NORM_RMS, -1),
++            model.eagle3_v2_gate_rec);
++    ggml_set_output(carried_next);
++    res->t_h_nextn = carried_next;
++    cb(carried_next, "eagle3_v2_carried_next", -1);
++    ggml_build_forward_expand(gf, carried_next);
++
++    // 5. Final norm + shared target LM head (sub-vocab fast path on FV51 t1||t0 when d2t is present)
++    if (inp_out_ids) {
++        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
++    }
++    cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
++    cb(cur, "result_norm", -1);
++    res->t_embd = cur;
++
++    if (tgt_fv51) {
++        const auto & m_tgt = static_cast<const llama_model_inkling2 &>(*model_other);
++        const int64_t n_sub_t1_t0 = m_tgt.fv51_head_t1->ne[1] + m_tgt.fv51_head_t0->ne[1];
++        ggml_tensor * x_rot = ggml_fv51_rot(ctx0, cur, m_tgt.fv51_head_sg, m_tgt.fv51_head_Q, 0);
++        ggml_tensor * l1    = ggml_mul_mat(ctx0, m_tgt.fv51_head_t1, x_rot);
++        ggml_tensor * l0    = ggml_mul_mat(ctx0, m_tgt.fv51_head_t0, cur);
++
++        if (model.d2t != nullptr && model.d2t->ne[0] == n_sub_t1_t0) {
++            // Fast sub-vocab path: vocab_ids[32826] maps 1:1 in order to head.t1 || head.t0 (skips t2 & t3 trellis!)
++            cur = ggml_concat(ctx0, l1, l0, 0);
++            if (hparams.f_final_logit_softcapping != 0.0f) {
++                const float cap = hparams.f_final_logit_softcapping;
++                cur = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f / cap)), cap);
++            }
++            const int64_t n_draft_vocab = cur->ne[0];
++            const int64_t n_outputs     = cur->ne[1];
++            const int64_t n_vocab_full  = (int64_t) model.vocab.n_tokens();
++            GGML_ASSERT(model.d2t->type == GGML_TYPE_I64);
++            ggml_tensor * logits = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_vocab_full, n_outputs), -INFINITY);
++            cur = ggml_set_rows(ctx0, logits,
++                    ggml_reshape_3d(ctx0, cur,       1,             n_draft_vocab, n_outputs),
++                    ggml_reshape_3d(ctx0, model.d2t, n_draft_vocab, 1,             1));
++            cur = ggml_reshape_2d(ctx0, cur, n_vocab_full, n_outputs);
++        } else {
++            // Full-vocab FV51 LM head path
++            ggml_tensor * l2 = ggml_mul_mat(ctx0, m_tgt.fv51_head_t2, x_rot);
++            ggml_tensor * l3 = ggml_fv51_trellis_mm(ctx0, m_tgt.fv51_head_t3_p, m_tgt.fv51_head_t3_al,
++                    m_tgt.fv51_vocab_lut_i8, x_rot, 8, (int32_t) n_embd);
++            ggml_tensor * l_all = ggml_concat(ctx0, ggml_concat(ctx0, ggml_concat(ctx0, l1, l2, 0), l3, 0), l0, 0);
++            ggml_tensor * l_t   = ggml_cont(ctx0, ggml_transpose(ctx0, l_all));
++            ggml_tensor * perm_t = ggml_get_rows(ctx0, l_t, m_tgt.fv51_head_inv_perm);
++            cur = ggml_cont(ctx0, ggml_transpose(ctx0, perm_t));
++            if (hparams.f_final_logit_softcapping != 0.0f) {
++                const float cap = hparams.f_final_logit_softcapping;
++                cur = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f / cap)), cap);
++            }
++        }
++    } else {
++        GGML_ASSERT(model_other->output != nullptr && "EAGLE3_V2 requires target output projection");
++        cur = build_lora_mm(model_other->output, cur);
++        if (hparams.f_final_logit_softcapping != 0.0f) {
++            const float cap = hparams.f_final_logit_softcapping;
++            cur = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f / cap)), cap);
++        }
++    }
++
++    cb(cur, "result_output", -1);
++    res->t_logits = cur;
++    ggml_build_forward_expand(gf, cur);
++}
++
++llama_model_eagle3_v2::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
++    n_embd_head = hparams.n_embd_head_v();
++    GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
++
++    inp_pos = build_inp_pos();
++
++    use_iswa = hparams.swa_type != LLAMA_SWA_TYPE_NONE;
++    if (use_iswa) {
++        inp_attn_iswa = build_attn_inp_kv_iswa();
++    } else {
++        inp_attn = build_attn_inp_kv();
++    }
++
++    if (ubatch.embd || ubatch.embd_row) {
++        build_inject();
++    } else {
++        build_draft();
++    }
++}
++
++std::unique_ptr<llm_graph_context> llama_model_eagle3_v2::build_arch_graph(const llm_graph_params & params) const {
++    return std::make_unique<graph>(params);
++}
+diff --git a/src/models/inkling2-loop.cpp b/src/models/inkling2-loop.cpp
+index eb098db..fd48a03 100644
+--- a/src/models/inkling2-loop.cpp
++++ b/src/models/inkling2-loop.cpp
+@@ -84,9 +84,17 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
+     // DSpark target features are indexed by layer visit, not by cache slot
+     int visit = 0;
+ 
++    // Inkling-2-Mini DSpark taps pre-layer inputs; Neutrino-2 FV51 EAGLE-3 v2
++    // (core_exit_post_l17_plus_final_norm, target_layers=[17,29,41,48]) taps post-layer outputs.
++    const bool post_layer_taps = m.hparams.is_fv51;
+     for (int il = 0; il < start; ++il) {
+-        res->t_layer_inp[visit++] = cur;
++        if (!post_layer_taps) {
++            res->t_layer_inp[visit++] = cur;
++        }
+         cur = build_layer(il, il, cur, blocks);
++        if (post_layer_taps) {
++            res->t_layer_inp[visit++] = cur;
++        }
+     }
+ 
+     // every pass starts from the prelude output
+@@ -117,19 +125,29 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
+         }
+         for (int ip = start; ip < end; ++ip) {
+             const int il = pass == 0 ? ip : m.n_phys + (pass - 1)*(end - start) + (ip - start);
+-            res->t_layer_inp[visit++] = cur;
++            if (!post_layer_taps) {
++                res->t_layer_inp[visit++] = cur;
++            }
+             if (pass == 0) {
+                 cur = build_layer(il, ip, cur, blocks);
+-                continue;
++            } else {
++                const auto & loop = m.loop_layers[ip - start];
++                cur = build_layer(il, ip, cur, blocks, mix(bank, bank_out, loop.msg_query, bank_stack), &loop);
++            }
++            if (post_layer_taps) {
++                res->t_layer_inp[visit++] = cur;
+             }
+-            const auto & loop = m.loop_layers[ip - start];
+-            cur = build_layer(il, ip, cur, blocks, mix(bank, bank_out, loop.msg_query, bank_stack), &loop);
+         }
+     }
+ 
+     for (int il = end; il < m.n_phys; ++il) {
+-        res->t_layer_inp[visit++] = cur;
++        if (!post_layer_taps) {
++            res->t_layer_inp[visit++] = cur;
++        }
+         cur = build_layer(il, il, cur, blocks);
++        if (post_layer_taps) {
++            res->t_layer_inp[visit++] = cur;
++        }
+     }
+     GGML_ASSERT(visit == n_layer);
+     build_output(cur, blocks);
+diff --git a/src/models/models.h b/src/models/models.h
+index a75019a..19a0e0f 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -1743,6 +1743,32 @@ struct llama_model_eagle3 : public llama_model_base {
+     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+ };
+ 
++// Neutrino-2 EAGLE-3 v2 NF4 draft head (3-layer causal drafter with per-layer context K/V injection)
++struct llama_model_eagle3_v2 : public llama_model_base {
++    llama_model_eagle3_v2(const struct llama_model_params & params) : llama_model_base(params) {}
++    void load_arch_hparams(llama_model_loader & ml) override;
++    void load_arch_tensors(llama_model_loader & ml) override;
++    uint32_t graph_nodes_per_tensor() const override { return 32; }
++
++    struct graph : public llm_graph_context {
++        graph(const llm_graph_params & params);
++
++        int64_t n_embd_head = 0;
++        bool    use_iswa    = false;
++
++        ggml_tensor * inp_pos = nullptr;
++        llm_graph_input_attn_kv      * inp_attn      = nullptr;
++        llm_graph_input_attn_kv_iswa * inp_attn_iswa = nullptr;
++
++        ggml_tensor * build_rope(ggml_tensor * cur, ggml_tensor * pos, int il) const;
++        void store_inject_kv(ggml_tensor * Kcur, ggml_tensor * Vcur, int il);
++        void build_inject();
++        void build_draft();
++    };
++
++    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
++};
++
+ // a DFlash2 draft with a compact head (d2t + d2t_f32): top-k on the draft vocabulary (dflash.cpp)
+ bool llama_dflash2_compact_topk(const llama_model & model);
+ 

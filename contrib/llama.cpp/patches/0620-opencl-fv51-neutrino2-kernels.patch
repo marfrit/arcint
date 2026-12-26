@@ -1596,27 +1596,20 @@ diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
 index c46a4aa..4916430 100644
 --- a/src/llama-model-loader.cpp
 +++ b/src/llama-model-loader.cpp
-@@ -1399,10 +1399,23 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+@@ -1399,10 +1399,15 @@ struct ggml_tensor * llama_model_loader::create_tensor(
          }
  
          // select the buffer type for this tensor
 +        // 0620: a Neutrino-2 FV51 input-layer weight (the 4-tier embed tables, the
 +        // two codebooks and their scrubs) is a weight the device's FV51 ops read: on
-+        // an offloaded model with a GPU device, the input layer asks the first GPU's
-+        // list (the CPU list stays as the fallback), so a served FV51 model keeps
-+        // every weight on the card and reads none on the host. Every other input-layer
-+        // tensor keeps the CPU list as before (token_embd's rows are small and rare).
++        // an offloaded model with a GPU device, the input layer uses the output GPU
++        // buffer list (CPU fallback included), so a served FV51 model keeps every
++        // weight on the card. Non-FV51 input-layer tensors keep buft_list_input.
          const buft_list_t * buft_list;
          switch (info.layer) {
              case LLM_TENSOR_LAYER_INPUT:
-                 buft_list = buft_list_input;
-+                if (hparams.is_fv51 && !devices.empty() && buft_list_input == &pimpl->cpu_buft_list) {
-+                    const auto & fdev = devices.at(0);
-+                    if (ggml_backend_dev_type(fdev.dev) != GGML_BACKEND_DEVICE_TYPE_CPU &&
-+                        pimpl->gpu_buft_list.count(fdev.dev) != 0) {
-+                        buft_list = &pimpl->gpu_buft_list.at(fdev.dev);
-+                    }
-+                }
+-                buft_list = buft_list_input;
++                buft_list = (hparams.is_fv51 && buft_list_output != nullptr) ? buft_list_output : buft_list_input;
                  break;
              case LLM_TENSOR_LAYER_OUTPUT:
                  buft_list = buft_list_output;
