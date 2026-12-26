@@ -1,0 +1,1066 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sat, 26 Dec 2026 22:05:00 +0100
+Subject: [PATCH] opencl: 0623 - fast SLM & route-packed M-tiled FV51 trellis kernels (TQ #474)
+
+Eliminates the primary wall-time bottlenecks in patch 0620's Neutrino-2
+FV51 trellis kernels (`fv51_ops.inc`, `fv51_trellis.cl`, `ggml-opencl.cpp`):
+
+1. SLM codebook staging (`lut_s[1024]`, 4 KB): replaces 4 uncoalesced
+   global byte loads per step with 1 SLM uint load + rotate, and factors
+   the 1/36 codebook scale once into `alpha` outside the inner loop.
+2. Coalesced SLM trellis tile staging (`tile_s[8][148]`) with a 2-byte
+   wrap prefix: loads each 18*r-byte tile (72..144 B) once per row across
+   the 16-lane subgroup and extracts every 16-bit tail-biting window with
+   a branchless 1-shift read (zero global reads inside the 144-step loop).
+3. SLM activation staging (`x_s[BM][576]`) shared across 8 rows/WG
+   (`lws = {16, 8, 1}`).
+4. Multi-token `BM=8` weight reuse in `kernel_fv51_trellis_mm_f32` and
+   device-side zero-readback `kernel_fv51_route_pack` + `BM=8`
+   `kernel_fv51_trellis_mm_id_batched_f32` for EAGLE-3 verify and prefill.
+5. Expands `tests/test-opencl-fv51.cpp` to replay multi-token `BM=8`
+   `FV51_TRELLIS_MM` across all rates 4..8 and route-packed `BM=8`
+   `FV51_TRELLIS_MM_ID` (both broadcast and per-slot activations, multi-chunk
+   experts) against the CPU backend (NMSE < 1e-11).
+
+Verified: `test-opencl-fv51` ALL PASSED, `ocloc -device bmg` compile clean,
+`apply-series.sh` 438/438 zero-fuzz.
+
+Co-Authored-By: Antigravity <noreply@google.com>
+---
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index bbd9fcb..4f5ef10 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -1682,6 +1682,13 @@ struct ggml_backend_opencl_context {
+     cl_kernel kernel_fv51_embed_f32      = nullptr;
+     cl_kernel kernel_fv51_trellis_mm_f32 = nullptr;
+     cl_kernel kernel_fv51_trellis_mm_id_f32 = nullptr;
++    cl_kernel kernel_fv51_route_pack = nullptr;
++    cl_kernel kernel_fv51_trellis_mm_id_batched_f32 = nullptr;
++    cl_mem    fv51_rp_pairs = nullptr;
++    size_t    fv51_rp_pairs_cap = 0;
++    cl_mem    fv51_rp_chunks = nullptr;
++    size_t    fv51_rp_chunks_cap = 0;
++    cl_mem    fv51_rp_nchunks = nullptr;
+     cl_kernel kernel_fv51_mul_mv[3]      = { nullptr, nullptr, nullptr };   // NF3, NF4, NF5
+     cl_kernel kernel_fv51_mul_mm[3]      = { nullptr, nullptr, nullptr };
+     bool      fv51_tried                 = false;
+@@ -3167,6 +3174,9 @@ struct ggml_backend_opencl_context {
+                 if (kv.second.image) { CL_CHECK(clReleaseMemObject(kv.second.image)); }
+             }
+             dequant_f16_pool.clear();
++            if (fv51_rp_pairs)   { CL_CHECK(clReleaseMemObject(fv51_rp_pairs));   fv51_rp_pairs = nullptr;   fv51_rp_pairs_cap = 0; }
++            if (fv51_rp_chunks)  { CL_CHECK(clReleaseMemObject(fv51_rp_chunks));  fv51_rp_chunks = nullptr;  fv51_rp_chunks_cap = 0; }
++            if (fv51_rp_nchunks) { CL_CHECK(clReleaseMemObject(fv51_rp_nchunks)); fv51_rp_nchunks = nullptr; }
+ #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+             ggml_cl_adreno_xmem_attn_release_scratch(this);
+ #endif
+@@ -37617,11 +37627,15 @@ static bool ggml_cl_fv51_build(ggml_backend_opencl_context * backend_ctx, int wh
+         const std::string opts = compile_opts + " -DFV51_SG=16";
+         cl_program prog = build_program_from_source_optional(backend_ctx, prog_src.c_str(), opts.c_str());
+         if (prog != nullptr) {
+-            cl_int e0 = CL_SUCCESS, e1 = CL_SUCCESS;
+-            backend_ctx->kernel_fv51_trellis_mm_f32    = clCreateKernel(prog, "kernel_fv51_trellis_mm_f32", &e0);
+-            backend_ctx->kernel_fv51_trellis_mm_id_f32 = clCreateKernel(prog, "kernel_fv51_trellis_mm_id_f32", &e1);
+-            if (e0 != CL_SUCCESS) backend_ctx->kernel_fv51_trellis_mm_f32    = nullptr;
+-            if (e1 != CL_SUCCESS) backend_ctx->kernel_fv51_trellis_mm_id_f32 = nullptr;
++            cl_int e0 = CL_SUCCESS, e1 = CL_SUCCESS, e2 = CL_SUCCESS, e3 = CL_SUCCESS;
++            backend_ctx->kernel_fv51_trellis_mm_f32            = clCreateKernel(prog, "kernel_fv51_trellis_mm_f32", &e0);
++            backend_ctx->kernel_fv51_trellis_mm_id_f32         = clCreateKernel(prog, "kernel_fv51_trellis_mm_id_f32", &e1);
++            backend_ctx->kernel_fv51_route_pack                = clCreateKernel(prog, "kernel_fv51_route_pack", &e2);
++            backend_ctx->kernel_fv51_trellis_mm_id_batched_f32 = clCreateKernel(prog, "kernel_fv51_trellis_mm_id_batched_f32", &e3);
++            if (e0 != CL_SUCCESS) backend_ctx->kernel_fv51_trellis_mm_f32            = nullptr;
++            if (e1 != CL_SUCCESS) backend_ctx->kernel_fv51_trellis_mm_id_f32         = nullptr;
++            if (e2 != CL_SUCCESS) backend_ctx->kernel_fv51_route_pack                = nullptr;
++            if (e3 != CL_SUCCESS) backend_ctx->kernel_fv51_trellis_mm_id_batched_f32 = nullptr;
+             CL_CHECK(clReleaseProgram(prog));
+         }
+         if (backend_ctx->kernel_fv51_trellis_mm_f32 == nullptr || backend_ctx->kernel_fv51_trellis_mm_id_f32 == nullptr) {
+@@ -37892,8 +37906,9 @@ static void ggml_cl_fv51_trellis_mm(ggml_backend_t backend, ggml_tensor * dst) {
+     CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_int),   &ne12));
+     CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_int),   &ne13));
+ 
+-    size_t l[3] = { 16, 4, 1 };
+-    size_t g[3] = { 16, (size_t) ((R + 3) / 4) * 4, (size_t) N * (size_t) ne12 * (size_t) ne13 };
++    const size_t n_blk = (size_t) ((N + 7) / 8);
++    size_t l[3] = { 16, 8, 1 };
++    size_t g[3] = { 16, (size_t) ((R + 7) / 8) * 8, n_blk * (size_t) ne12 * (size_t) ne13 };
+     backend_ctx->enqueue_ndrange_kernel(kernel, 3, g, l, dst);
+ }
+ 
+@@ -37943,6 +37958,81 @@ static void ggml_cl_fv51_trellis_mm_id(ggml_backend_t backend, ggml_tensor * dst
+     const int ntr      = (int) (x_t->ne[0] / 576);
+     const int is_dn    = ggml_get_op_params_i32(dst, 0);
+ 
++    const bool use_batched = (n_tok >= 2) && (n_expert <= 256) && (n_tok <= 65535) && (n_used <= 65535) &&
++                             backend_ctx->kernel_fv51_route_pack != nullptr &&
++                             backend_ctx->kernel_fv51_trellis_mm_id_batched_f32 != nullptr;
++    if (use_batched) {
++        const size_t n_pairs    = (size_t) n_used * (size_t) n_tok;
++        const size_t max_chunks = std::min(n_pairs, (size_t) (n_expert + 1) + (n_pairs / 8));
++        cl_int berr = CL_SUCCESS;
++        if (backend_ctx->fv51_rp_nchunks == nullptr) {
++            backend_ctx->fv51_rp_nchunks = clCreateBuffer(backend_ctx->context, CL_MEM_READ_WRITE, sizeof(cl_int), nullptr, &berr);
++            CL_CHECK(berr);
++        }
++        if (n_pairs > backend_ctx->fv51_rp_pairs_cap) {
++            if (backend_ctx->fv51_rp_pairs) { CL_CHECK(clReleaseMemObject(backend_ctx->fv51_rp_pairs)); }
++            const size_t cap = std::max(n_pairs, (size_t) 1024);
++            backend_ctx->fv51_rp_pairs = clCreateBuffer(backend_ctx->context, CL_MEM_READ_WRITE, cap * sizeof(cl_int), nullptr, &berr);
++            CL_CHECK(berr);
++            backend_ctx->fv51_rp_pairs_cap = cap;
++        }
++        if (max_chunks > backend_ctx->fv51_rp_chunks_cap) {
++            if (backend_ctx->fv51_rp_chunks) { CL_CHECK(clReleaseMemObject(backend_ctx->fv51_rp_chunks)); }
++            const size_t cap = std::max(max_chunks, (size_t) 512);
++            backend_ctx->fv51_rp_chunks = clCreateBuffer(backend_ctx->context, CL_MEM_READ_WRITE, cap * 3 * sizeof(cl_int), nullptr, &berr);
++            CL_CHECK(berr);
++            backend_ctx->fv51_rp_chunks_cap = cap;
++        }
++
++        cl_kernel krp = backend_ctx->kernel_fv51_route_pack;
++        cl_uint ap = 0;
++        CL_CHECK(clSetKernelArg(krp, ap++, sizeof(cl_mem),   &ei->data_device));
++        CL_CHECK(clSetKernelArg(krp, ap++, sizeof(cl_ulong), &off_i));
++        CL_CHECK(clSetKernelArg(krp, ap++, sizeof(cl_ulong), &nbi0));
++        CL_CHECK(clSetKernelArg(krp, ap++, sizeof(cl_ulong), &nbi1));
++        CL_CHECK(clSetKernelArg(krp, ap++, sizeof(cl_mem),   &backend_ctx->fv51_rp_pairs));
++        CL_CHECK(clSetKernelArg(krp, ap++, sizeof(cl_mem),   &backend_ctx->fv51_rp_chunks));
++        CL_CHECK(clSetKernelArg(krp, ap++, sizeof(cl_mem),   &backend_ctx->fv51_rp_nchunks));
++        CL_CHECK(clSetKernelArg(krp, ap++, sizeof(cl_int),   &n_expert));
++        CL_CHECK(clSetKernelArg(krp, ap++, sizeof(cl_int),   &n_used));
++        CL_CHECK(clSetKernelArg(krp, ap++, sizeof(cl_int),   &n_tok));
++        size_t lp[1] = { 64 };
++        size_t gp[1] = { 64 };
++        backend_ctx->enqueue_ndrange_kernel(krp, 1, gp, lp, dst);
++
++        cl_kernel kb = backend_ctx->kernel_fv51_trellis_mm_id_batched_f32;
++        cl_uint ab = 0;
++        CL_CHECK(clSetKernelArg(kb, ab++, sizeof(cl_mem),   &ep->data_device));
++        CL_CHECK(clSetKernelArg(kb, ab++, sizeof(cl_ulong), &off_p));
++        CL_CHECK(clSetKernelArg(kb, ab++, sizeof(cl_mem),   &el->data_device));
++        CL_CHECK(clSetKernelArg(kb, ab++, sizeof(cl_ulong), &off_a));
++        CL_CHECK(clSetKernelArg(kb, ab++, sizeof(cl_ulong), &nb_a1));
++        CL_CHECK(clSetKernelArg(kb, ab++, sizeof(cl_mem),   &em->data_device));
++        CL_CHECK(clSetKernelArg(kb, ab++, sizeof(cl_ulong), &off_m));
++        CL_CHECK(clSetKernelArg(kb, ab++, sizeof(cl_ulong), &nb_m1));
++        CL_CHECK(clSetKernelArg(kb, ab++, sizeof(cl_mem),   &eu->data_device));
++        CL_CHECK(clSetKernelArg(kb, ab++, sizeof(cl_ulong), &off_l));
++        CL_CHECK(clSetKernelArg(kb, ab++, sizeof(cl_mem),   &backend_ctx->fv51_rp_pairs));
++        CL_CHECK(clSetKernelArg(kb, ab++, sizeof(cl_mem),   &backend_ctx->fv51_rp_chunks));
++        CL_CHECK(clSetKernelArg(kb, ab++, sizeof(cl_mem),   &backend_ctx->fv51_rp_nchunks));
++        CL_CHECK(clSetKernelArg(kb, ab++, sizeof(cl_mem),   &ex->data_device));
++        CL_CHECK(clSetKernelArg(kb, ab++, sizeof(cl_ulong), &off_x));
++        CL_CHECK(clSetKernelArg(kb, ab++, sizeof(cl_ulong), &nb_x1));
++        CL_CHECK(clSetKernelArg(kb, ab++, sizeof(cl_ulong), &nb_x2));
++        CL_CHECK(clSetKernelArg(kb, ab++, sizeof(cl_mem),   &ed->data_device));
++        CL_CHECK(clSetKernelArg(kb, ab++, sizeof(cl_ulong), &off_d));
++        CL_CHECK(clSetKernelArg(kb, ab++, sizeof(cl_ulong), &nb_d1));
++        CL_CHECK(clSetKernelArg(kb, ab++, sizeof(cl_ulong), &nb_d2));
++        CL_CHECK(clSetKernelArg(kb, ab++, sizeof(cl_int),   &R));
++        CL_CHECK(clSetKernelArg(kb, ab++, sizeof(cl_int),   &ne11));
++        CL_CHECK(clSetKernelArg(kb, ab++, sizeof(cl_int),   &ntr));
++        CL_CHECK(clSetKernelArg(kb, ab++, sizeof(cl_int),   &is_dn));
++        size_t lb[3] = { 16, 8, 1 };
++        size_t gb[3] = { 16, (size_t) ((R + 7) / 8) * 8, max_chunks };
++        backend_ctx->enqueue_ndrange_kernel(kb, 3, gb, lb, dst);
++        return;
++    }
++
+     cl_uint a = 0;
+     CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_mem),   &ep->data_device));
+     CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_ulong), &off_p));
+@@ -37974,8 +38064,8 @@ static void ggml_cl_fv51_trellis_mm_id(ggml_backend_t backend, ggml_tensor * dst
+     CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_int),   &ntr));
+     CL_CHECK(clSetKernelArg(kernel, a++, sizeof(cl_int),   &is_dn));
+ 
+-    size_t l[3] = { 16, 4, 1 };
+-    size_t g[3] = { 16, (size_t) ((R + 3) / 4) * 4, (size_t) n_used * (size_t) n_tok };
++    size_t l[3] = { 16, 8, 1 };
++    size_t g[3] = { 16, (size_t) ((R + 7) / 8) * 8, (size_t) n_used * (size_t) n_tok };
+     backend_ctx->enqueue_ndrange_kernel(kernel, 3, g, l, dst);
+ }
+ 
+diff --git a/ggml/src/ggml-opencl/kernels/fv51_ops.inc b/ggml/src/ggml-opencl/kernels/fv51_ops.inc
+index 80b7549..c6c9c23 100644
+--- a/ggml/src/ggml-opencl/kernels/fv51_ops.inc
++++ b/ggml/src/ggml-opencl/kernels/fv51_ops.inc
+@@ -18,15 +18,21 @@
+ #define uint   unsigned int
+ #define ulong  unsigned long long
+ #define schar  signed char
++#define FV51_I8 signed char
+ #define FV51_CONST static const
+ #define FV51_GLOBAL
+ #define FV51_LOCAL
++#define FV51_LOCAL_VAR static
++#define fv51_sg_barrier() sub_group_barrier(0)
+ static inline float fv51_as_float(unsigned int u) { float f; std::memcpy(&f, &u, 4); return f; }
+ static inline float sqrt(float x) { return ::sqrtf(x); }
+ #else
+ #define FV51_CONST constant static
+ #define FV51_GLOBAL global
+ #define FV51_LOCAL local
++#define FV51_LOCAL_VAR local
++#define FV51_I8 char
++#define fv51_sg_barrier() sub_group_barrier(CLK_LOCAL_MEM_FENCE)
+ static inline float fv51_as_float(uint u) { return as_float(u); }
+ #endif
+ 
+@@ -167,4 +173,69 @@ static inline uint fv51_trellis_idx(FV51_GLOBAL const uchar * tile, int r, int t
+     return idx & 0xFFFFu;
+ }
+ 
++
++// 0623: Fast SLM codebook + branchless SLM tail-biting trellis window helpers.
++static inline void fv51_load_lut_slm(
++        FV51_LOCAL uint * lut_s, FV51_GLOBAL const uchar * lutl, int lid, int lsz) {
++    for (int i = lid; i < 1024; i += lsz) {
++        const int o = i << 2;
++        lut_s[i] = (uint) lutl[o]
++                 | ((uint) lutl[o + 1] << 8)
++                 | ((uint) lutl[o + 2] << 16)
++                 | ((uint) lutl[o + 3] << 24);
++    }
++}
++
++// Stage one 18*r-byte trellis tile (72..144 B) into SLM with a 2-byte wrap prefix
++// (tb[0..1] = tp[tile_bytes-2..tile_bytes-1], tb[2..tile_bytes+1] = tp[0..tile_bytes-1],
++// tb[tile_bytes+2] = 0). Coalesced unit-stride reads across the 16-lane sub-group.
++static inline void fv51_load_tile_slm(
++        FV51_LOCAL uchar * tb, FV51_GLOBAL const uchar * tp, int tile_bytes, int lane) {
++    for (int i = lane; i < tile_bytes; i += 16) {
++        tb[2 + i] = tp[i];
++    }
++    if (lane < 2) {
++        tb[lane] = tp[tile_bytes - 2 + lane];
++    }
++    if (lane == 2) {
++        tb[tile_bytes + 2] = 0;
++    }
++}
++
++// Branchless 16-bit tail-biting window from the 2-byte-prefixed SLM tile buffer:
++// bit-exact with fv51_trellis_idx() for all rates r in 4..8 and steps t in 0..143.
++static inline uint fv51_trellis_idx_slm(FV51_LOCAL const uchar * tb, int r, int t) {
++#ifdef FV51_OPS_RED_TRELLIS
++    return fv51_trellis_idx(tb + 2, r, t, 18 * r);
++#else
++    const uint bit0 = (uint) (t + 1) * (uint) r;
++    const uint b    = bit0 >> 3;
++    const uint sh   = bit0 & 7u;
++    const uint w24  = ((uint) tb[b] << 16) | ((uint) tb[b + 1] << 8) | (uint) tb[b + 2];
++    return (w24 >> (8u - sh)) & 0xFFFFu;
++#endif
++}
++
++// Unscaled codebook lookup from SLM uint[1024]: caller multiplies the reduced dot
++// product ONCE by (alpha * (1.0f / 36.0f)) outside the inner loop.
++static inline fv51_f4 fv51_cb4_slm(FV51_LOCAL const uint * lut_s, uint idx) {
++    const uint m    = fv51_mix16(idx);
++    const uint row  = m & 1023u;
++    const uint sgn  = (m >> 10) & 0x0Fu;
++    const uint rot  = (m >> 14) & 0x3u;
++    const uint pack = lut_s[row];
++    const uint rsh  = rot << 3;
++    const uint rp   = rsh ? ((pack >> rsh) | (pack << (32u - rsh))) : pack;
++    const float v0  = (float) ((int) (FV51_I8) (rp & 0xFFu));
++    const float v1  = (float) ((int) (FV51_I8) ((rp >> 8) & 0xFFu));
++    const float v2  = (float) ((int) (FV51_I8) ((rp >> 16) & 0xFFu));
++    const float v3  = (float) ((int) (FV51_I8) ((rp >> 24) & 0xFFu));
++    fv51_f4 c;
++    c.s0 = (sgn & 1u) ? -v0 : v0;
++    c.s1 = (sgn & 2u) ? -v1 : v1;
++    c.s2 = (sgn & 4u) ? -v2 : v2;
++    c.s3 = (sgn & 8u) ? -v3 : v3;
++    return c;
++}
++
+ #endif // FV51_OPS_INC
+diff --git a/ggml/src/ggml-opencl/kernels/fv51_trellis.cl b/ggml/src/ggml-opencl/kernels/fv51_trellis.cl
+index 8c46a5e..c2a1210 100644
+--- a/ggml/src/ggml-opencl/kernels/fv51_trellis.cl
++++ b/ggml/src/ggml-opencl/kernels/fv51_trellis.cl
+@@ -1,12 +1,12 @@
+-// 0620: Neutrino-2 FV51 tail-biting trellis matmul (GGML_OP_FV51_TRELLIS_MM)
+-// and the mixed-rate MoE routed product (GGML_OP_FV51_TRELLIS_MM_ID), server
+-// order payloads, the Wellons mix16_bijective codebook computed inline from the
+-// 4 x 1024 int8 lut (4 KB, fits constant / SLM).
+-//
+-// One sub-group of FV51_SG lanes per output row: a tile of T=144 steps of 4
+-// weights is spread over the lanes (lane l takes t = l, l + FV51_SG, ...), each
+-// step reads its r-bit tail-biting window and 4 codebook weights, reduces over
+-// the sub-group. Launch: lws = {FV51_SG, 64 / FV51_SG, 1}: 4 rows a work-group.
++// 0620 + 0623: Neutrino-2 FV51 tail-biting trellis matmul (GGML_OP_FV51_TRELLIS_MM)
++// and mixed-rate MoE routed product (GGML_OP_FV51_TRELLIS_MM_ID):
++//   - 4 KB codebook staged once per WG in SLM (lut_s[1024])
++//   - activation tiles (576 floats) staged once per WG in SLM (shared across 8 rows)
++//   - 18*r-byte trellis tile staged per row in SLM with 2-byte wrap prefix for
++//     branchless 1-shift 16-bit window extraction (zero global reads in the 144-step loop)
++//   - 1/36 codebook scale factored once into alpha outside the inner loop
++//   - multi-token BM=8 tiling in trellis_mm and device-side route-packed BM=8
++//     expert batching in trellis_mm_id_batched (zero host readbacks).
+ 
+ #ifdef cl_intel_subgroups
+ #pragma OPENCL EXTENSION cl_intel_subgroups : enable
+@@ -26,33 +26,11 @@
+ #define FV51_SG 16
+ #endif
+ 
+-static inline float fv51_trellis_dot_row(
+-        FV51_GLOBAL const uchar * paid,
+-        ulong row_off, FV51_GLOBAL const uchar * lutl,
+-        FV51_GLOBAL const float * xp,
+-        int ntr, int r, int lane) {
+-    const int tile_bytes = 18 * r;
+-    float acc = 0.0f;
+-    for (int tile = 0; tile < ntr; ++tile) {
+-        FV51_GLOBAL const uchar * tp = paid + row_off + (ulong) tile * (ulong) tile_bytes;
+-        FV51_GLOBAL const float * xt = xp + (ulong) tile * 576ul;
+-        for (int t = lane; t < 144; t += FV51_SG) {
+-            const uint idx = fv51_trellis_idx(tp, r, t, tile_bytes);
+-            const fv51_f4 c = fv51_cb4(lutl, idx);
+-            FV51_GLOBAL const float * x4 = xt + t * 4;
+-            acc = mad(c.s0, x4[0], acc);
+-            acc = mad(c.s1, x4[1], acc);
+-            acc = mad(c.s2, x4[2], acc);
+-            acc = mad(c.s3, x4[3], acc);
+-        }
+-    }
+-    return sub_group_reduce_add(acc);
+-}
++#define FV51_TR_ROWS 8
++#define FV51_TR_BM   8
+ 
+-// 1. Fixed-rate product (the LM head's tier 3, rate 8; any rate 4..8):
+-//    dst[row, n] = dot(pay[row], x[n]) * alpha[row]
+-//    pay [rowbytes, R] i8; alpha [R] f16; lut [4, 1024] i8; x [n_cols, N] f32
+-//    dst [R, N] f32. gws = {FV51_SG, ceil(R/4)*4, N * ne12 * ne13}
++// 1. Fixed-rate product (LM head tier 3 rate 8; any rate 4..8), BM=8 token tiling:
++//    lws = {16, 8, 1}; gws = {16, ceil(R/8)*8, ceil(N/8) * ne12 * ne13}
+ FV51_TRELLIS_REQD
+ kernel void kernel_fv51_trellis_mm_f32(
+         FV51_GLOBAL const char * pay,   ulong off_pay,  ulong nb_pay1,
+@@ -61,38 +39,105 @@ kernel void kernel_fv51_trellis_mm_f32(
+         FV51_GLOBAL const char * x,     ulong off_x,    ulong nb_x1, ulong nb_x2, ulong nb_x3,
+         FV51_GLOBAL char       * dst,   ulong off_dst,  ulong nb_d1, ulong nb_d2,
+         int R, int n_cols, int rate, int N, int ne12, int ne13) {
+-    const int row = (int) get_global_id(1);
+-    const int idx = (int) get_global_id(2);
+-    if (row >= R || idx >= N * ne12 * ne13) {
++    FV51_LOCAL_VAR uint  lut_s[1024];
++    FV51_LOCAL_VAR float x_s[FV51_TR_BM][576];
++    FV51_LOCAL_VAR uchar tile_s[FV51_TR_ROWS][148];
++
++    const int lane = (int) get_sub_group_local_id();
++    const int ly   = (int) get_local_id(1);
++    const int lsz1 = (int) get_local_size(1);
++    const int lid  = ly * FV51_SG + lane;
++    const int lsz  = lsz1 * FV51_SG;
++
++    const int row  = (int) get_global_id(1);
++    const int z    = (int) get_global_id(2);
++    const int n_blk = (N + FV51_TR_BM - 1) / FV51_TR_BM;
++    if (z >= n_blk * ne12 * ne13) {
+         return;
+     }
+-    const int n   = idx % N;
+-    const int tmp = idx / N;
+-    const int i12 = tmp % ne12;
+-    const int i13 = tmp / ne12;
+-    const int lane = (int) get_sub_group_local_id();
++    const int blk_n = z % n_blk;
++    const int tmp   = z / n_blk;
++    const int i12   = tmp % ne12;
++    const int i13   = tmp / ne12;
++    const int n0    = blk_n * FV51_TR_BM;
++    const int cnt   = (N - n0) < FV51_TR_BM ? (N - n0) : FV51_TR_BM;
++
++    FV51_GLOBAL const uchar * lutl = (FV51_GLOBAL const uchar *) (lut + off_lut);
++    fv51_load_lut_slm(lut_s, lutl, lid, lsz);
++    barrier(CLK_LOCAL_MEM_FENCE);
+ 
+     const int ntr = n_cols / 576;
++    const int tile_bytes = 18 * rate;
+     FV51_GLOBAL const uchar * paid = (FV51_GLOBAL const uchar *) (pay + off_pay);
+-    FV51_GLOBAL const uchar * lutl = (FV51_GLOBAL const uchar *) (lut + off_lut);
+-    FV51_GLOBAL const float * xp = (FV51_GLOBAL const float *) (
+-        x + off_x + (ulong) n * nb_x1 + (ulong) i12 * nb_x2 + (ulong) i13 * nb_x3);
++    const ulong row_off = (ulong) row * nb_pay1;
+ 
+-    float acc = fv51_trellis_dot_row(paid, (ulong) row * nb_pay1, lutl, xp, ntr, rate, lane);
+-    const float al = fv51_half_at((FV51_GLOBAL const uchar *) (alpha + off_al) + (ulong) row * 2);
+-    if (lane == 0) {
+-        FV51_GLOBAL float * out = (FV51_GLOBAL float *) (
+-            dst + off_dst + (ulong) n * nb_d1 + (ulong) i12 * nb_d2);
+-        out[row] = acc * al;
++    float acc[FV51_TR_BM];
++    for (int m = 0; m < FV51_TR_BM; ++m) {
++        acc[m] = 0.0f;
++    }
++
++    for (int tile = 0; tile < ntr; ++tile) {
++        for (int m = 0; m < cnt; ++m) {
++            FV51_GLOBAL const float * xm = (FV51_GLOBAL const float *) (
++                x + off_x + (ulong) (n0 + m) * nb_x1 + (ulong) i12 * nb_x2 + (ulong) i13 * nb_x3)
++                + (ulong) tile * 576ul;
++            for (int k = lid; k < 576; k += lsz) {
++                x_s[m][k] = xm[k];
++            }
++        }
++        barrier(CLK_LOCAL_MEM_FENCE);
++
++        if (row < R) {
++            FV51_GLOBAL const uchar * tp = paid + row_off + (ulong) tile * (ulong) tile_bytes;
++            FV51_LOCAL uchar * tb = tile_s[ly];
++            fv51_load_tile_slm(tb, tp, tile_bytes, lane);
++            fv51_sg_barrier();
++
++            for (int t = lane; t < 144; t += FV51_SG) {
++                const uint idx = fv51_trellis_idx_slm(tb, rate, t);
++                const fv51_f4 c = fv51_cb4_slm(lut_s, idx);
++                const int k4 = t << 2;
++                if (cnt == 1) {
++                    acc[0] = mad(c.s0, x_s[0][k4 + 0], acc[0]);
++                    acc[0] = mad(c.s1, x_s[0][k4 + 1], acc[0]);
++                    acc[0] = mad(c.s2, x_s[0][k4 + 2], acc[0]);
++                    acc[0] = mad(c.s3, x_s[0][k4 + 3], acc[0]);
++                } else if (cnt == FV51_TR_BM) {
++                    for (int m = 0; m < FV51_TR_BM; ++m) {
++                        acc[m] = mad(c.s0, x_s[m][k4 + 0], acc[m]);
++                        acc[m] = mad(c.s1, x_s[m][k4 + 1], acc[m]);
++                        acc[m] = mad(c.s2, x_s[m][k4 + 2], acc[m]);
++                        acc[m] = mad(c.s3, x_s[m][k4 + 3], acc[m]);
++                    }
++                } else {
++                    for (int m = 0; m < cnt; ++m) {
++                        acc[m] = mad(c.s0, x_s[m][k4 + 0], acc[m]);
++                        acc[m] = mad(c.s1, x_s[m][k4 + 1], acc[m]);
++                        acc[m] = mad(c.s2, x_s[m][k4 + 2], acc[m]);
++                        acc[m] = mad(c.s3, x_s[m][k4 + 3], acc[m]);
++                    }
++                }
++            }
++        }
++        barrier(CLK_LOCAL_MEM_FENCE);
++    }
++
++    if (row < R) {
++        const float scale = fv51_half_at((FV51_GLOBAL const uchar *) (alpha + off_al) + (ulong) row * 2)
++                          * (1.0f / 36.0f);
++        for (int m = 0; m < cnt; ++m) {
++            const float sum = sub_group_reduce_add(acc[m]);
++            if (lane == 0) {
++                FV51_GLOBAL float * out = (FV51_GLOBAL float *) (
++                    dst + off_dst + (ulong) (n0 + m) * nb_d1 + (ulong) i12 * nb_d2);
++                out[row] = sum * scale;
++            }
++        }
+     }
+ }
+ 
+-// 2. Routed mixed-rate MoE product: one output per (row, expert slot, token).
+-//    pay [concat] i8; alpha [R, n_expert] f16 (nb_a1); meta [4, n_expert] u32
+-//    (0 rate_gu, 1 rate_dn, 2 off_gu, 3 off_dn); ids [n_used, n_tok] i32;
+-//    x [C, ne11, n_tok] f32 (ne11 == 1 broadcast, else one activation a slot);
+-//    dst [R, n_used, n_tok] f32.
+-//    gws = {FV51_SG, ceil(R/4)*4, n_used * n_tok}
++// 2. Single-token (or fallback) routed mixed-rate MoE product:
++//    lws = {16, 8, 1}; gws = {16, ceil(R/8)*8, n_used * n_tok}
+ FV51_TRELLIS_REQD
+ kernel void kernel_fv51_trellis_mm_id_f32(
+         FV51_GLOBAL const char * pay,   ulong off_pay,
+@@ -103,14 +148,23 @@ kernel void kernel_fv51_trellis_mm_id_f32(
+         FV51_GLOBAL const char * x,     ulong off_x,   ulong nb_x1, ulong nb_x2,
+         FV51_GLOBAL char       * dst,   ulong off_dst, ulong nb_d1, ulong nb_d2,
+         int R, int n_expert, int ne11, int n_used, int n_tok, int ntr, int is_dn) {
++    FV51_LOCAL_VAR uint  lut_s[1024];
++    FV51_LOCAL_VAR float x_s[576];
++    FV51_LOCAL_VAR uchar tile_s[FV51_TR_ROWS][148];
++
++    const int lane = (int) get_sub_group_local_id();
++    const int ly   = (int) get_local_id(1);
++    const int lsz1 = (int) get_local_size(1);
++    const int lid  = ly * FV51_SG + lane;
++    const int lsz  = lsz1 * FV51_SG;
++
+     const int row = (int) get_global_id(1);
+     const int job = (int) get_global_id(2);
+-    if (row >= R || job >= n_used * n_tok) {
++    if (job >= n_used * n_tok) {
+         return;
+     }
+     const int used = job % n_used;
+     const int tok  = job / n_used;
+-    const int lane = (int) get_sub_group_local_id();
+ 
+     const int ex = ((FV51_GLOBAL const int *) (
+         ids + off_ids + (ulong) used * nbi0 + (ulong) tok * nbi1))[0];
+@@ -118,12 +172,16 @@ kernel void kernel_fv51_trellis_mm_id_f32(
+         dst + off_dst + (ulong) used * nb_d1 + (ulong) tok * nb_d2);
+ 
+     if (ex < 0 || ex >= n_expert) {
+-        if (lane == 0) {
++        if (row < R && lane == 0) {
+             out[row] = 0.0f;
+         }
+         return;
+     }
+ 
++    FV51_GLOBAL const uchar * lutl = (FV51_GLOBAL const uchar *) (lut + off_lut);
++    fv51_load_lut_slm(lut_s, lutl, lid, lsz);
++    barrier(CLK_LOCAL_MEM_FENCE);
++
+     const int col_r = is_dn ? 1 : 0;
+     const int col_o = is_dn ? 3 : 2;
+     FV51_GLOBAL const uint * meta_ex = (FV51_GLOBAL const uint *) (
+@@ -132,16 +190,242 @@ kernel void kernel_fv51_trellis_mm_id_f32(
+     const ulong off = (ulong) meta_ex[col_o];
+ 
+     FV51_GLOBAL const uchar * paid = (FV51_GLOBAL const uchar *) (pay + off_pay) + off;
+-    FV51_GLOBAL const uchar * lutl = (FV51_GLOBAL const uchar *) (lut + off_lut);
+     const int x_slot = (ne11 == 1) ? 0 : used;
+     FV51_GLOBAL const float * xp = (FV51_GLOBAL const float *) (
+         x + off_x + (ulong) x_slot * nb_x1 + (ulong) tok * nb_x2);
+ 
+-    const ulong row_bytes = (ulong) ntr * 18ul * (ulong) r;
+-    float acc = fv51_trellis_dot_row(paid, (ulong) row * row_bytes, lutl, xp, ntr, r, lane);
+-    const float al = fv51_half_at((FV51_GLOBAL const uchar *) (
+-        alpha + off_al + (ulong) ex * nb_a1) + (ulong) row * 2);
+-    if (lane == 0) {
+-        out[row] = acc * al;
++    const int tile_bytes = 18 * r;
++    const ulong row_off = (ulong) row * (ulong) ntr * (ulong) tile_bytes;
++
++    float acc = 0.0f;
++    for (int tile = 0; tile < ntr; ++tile) {
++        FV51_GLOBAL const float * xt = xp + (ulong) tile * 576ul;
++        for (int k = lid; k < 576; k += lsz) {
++            x_s[k] = xt[k];
++        }
++        barrier(CLK_LOCAL_MEM_FENCE);
++
++        if (row < R) {
++            FV51_GLOBAL const uchar * tp = paid + row_off + (ulong) tile * (ulong) tile_bytes;
++            FV51_LOCAL uchar * tb = tile_s[ly];
++            fv51_load_tile_slm(tb, tp, tile_bytes, lane);
++            fv51_sg_barrier();
++
++            for (int t = lane; t < 144; t += FV51_SG) {
++                const uint idx = fv51_trellis_idx_slm(tb, r, t);
++                const fv51_f4 c = fv51_cb4_slm(lut_s, idx);
++                const int k4 = t << 2;
++                acc = mad(c.s0, x_s[k4 + 0], acc);
++                acc = mad(c.s1, x_s[k4 + 1], acc);
++                acc = mad(c.s2, x_s[k4 + 2], acc);
++                acc = mad(c.s3, x_s[k4 + 3], acc);
++            }
++        }
++        barrier(CLK_LOCAL_MEM_FENCE);
++    }
++
++    if (row < R) {
++        const float sum = sub_group_reduce_add(acc);
++        if (lane == 0) {
++            const float scale = fv51_half_at((FV51_GLOBAL const uchar *) (
++                alpha + off_al + (ulong) ex * nb_a1) + (ulong) row * 2) * (1.0f / 36.0f);
++            out[row] = sum * scale;
++        }
++    }
++}
++
++// 3. Device-side route-pack for multi-token MoE trellis verify/prefill (n_expert <= 256):
++//    Groups (tok, used) pairs by expert into chunks of up to FV51_TR_BM (8) tokens.
++//    lws = {64}; gws = {64} (1 work-group; zero host readbacks, deterministic order).
++kernel void kernel_fv51_route_pack(
++        FV51_GLOBAL const char * ids, ulong off_ids, ulong nbi0, ulong nbi1,
++        FV51_GLOBAL int * out_pairs,
++        FV51_GLOBAL int * out_chunks,
++        FV51_GLOBAL int * out_nchunks,
++        int n_expert, int n_used, int n_tok) {
++    FV51_LOCAL_VAR int lcnt[257];
++    FV51_LOCAL_VAR int lcur[257];
++
++    const int tid = (int) get_local_id(0);
++    const int lsz = (int) get_local_size(0);
++    for (int i = tid; i <= n_expert; i += lsz) {
++        lcnt[i] = 0;
++    }
++    barrier(CLK_LOCAL_MEM_FENCE);
++
++    if (tid == 0) {
++        for (int tok = 0; tok < n_tok; ++tok) {
++            for (int used = 0; used < n_used; ++used) {
++                const int ex = ((FV51_GLOBAL const int *) (
++                    ids + off_ids + (ulong) used * nbi0 + (ulong) tok * nbi1))[0];
++                const int b = (ex >= 0 && ex < n_expert) ? ex : n_expert;
++                lcnt[b] += 1;
++            }
++        }
++        int off = 0;
++        int nc  = 0;
++        for (int b = 0; b <= n_expert; ++b) {
++            int c = lcnt[b];
++            lcur[b] = off;
++            const int ex_val = (b < n_expert) ? b : -1;
++            int pos = off;
++            while (c > 0) {
++                const int take = c > FV51_TR_BM ? FV51_TR_BM : c;
++                out_chunks[nc * 3 + 0] = ex_val;
++                out_chunks[nc * 3 + 1] = pos;
++                out_chunks[nc * 3 + 2] = take;
++                nc  += 1;
++                pos += take;
++                c   -= take;
++            }
++            off += lcnt[b];
++        }
++        out_nchunks[0] = nc;
++
++        for (int tok = 0; tok < n_tok; ++tok) {
++            for (int used = 0; used < n_used; ++used) {
++                const int ex = ((FV51_GLOBAL const int *) (
++                    ids + off_ids + (ulong) used * nbi0 + (ulong) tok * nbi1))[0];
++                const int b = (ex >= 0 && ex < n_expert) ? ex : n_expert;
++                out_pairs[lcur[b]++] = (tok << 16) | used;
++            }
++        }
++    }
++}
++
++// 4. Route-packed multi-token BM=8 MoE trellis product:
++//    Each WG decodes one expert's trellis weights ONCE for up to 8 routed tokens.
++//    lws = {16, 8, 1}; gws = {16, ceil(R/8)*8, max_chunks}
++FV51_TRELLIS_REQD
++kernel void kernel_fv51_trellis_mm_id_batched_f32(
++        FV51_GLOBAL const char * pay,   ulong off_pay,
++        FV51_GLOBAL const char * alpha, ulong off_al,  ulong nb_a1,
++        FV51_GLOBAL const char * meta,  ulong off_me,  ulong nb_m1,
++        FV51_GLOBAL const char * lut,   ulong off_lut,
++        FV51_GLOBAL const int  * pairs,
++        FV51_GLOBAL const int  * chunks,
++        FV51_GLOBAL const int  * nchunks,
++        FV51_GLOBAL const char * x,     ulong off_x,   ulong nb_x1, ulong nb_x2,
++        FV51_GLOBAL char       * dst,   ulong off_dst, ulong nb_d1, ulong nb_d2,
++        int R, int ne11, int ntr, int is_dn) {
++    FV51_LOCAL_VAR uint  lut_s[1024];
++    FV51_LOCAL_VAR float x_s[FV51_TR_BM][576];
++    FV51_LOCAL_VAR uchar tile_s[FV51_TR_ROWS][148];
++    FV51_LOCAL_VAR int   l_tok[FV51_TR_BM];
++    FV51_LOCAL_VAR int   l_used[FV51_TR_BM];
++
++    const int chunk_id = (int) get_global_id(2);
++    if (chunk_id >= nchunks[0]) {
++        return;
++    }
++
++    const int lane = (int) get_sub_group_local_id();
++    const int ly   = (int) get_local_id(1);
++    const int lsz1 = (int) get_local_size(1);
++    const int lid  = ly * FV51_SG + lane;
++    const int lsz  = lsz1 * FV51_SG;
++    const int row  = (int) get_global_id(1);
++
++    const int ex    = chunks[chunk_id * 3 + 0];
++    const int start = chunks[chunk_id * 3 + 1];
++    const int cnt   = chunks[chunk_id * 3 + 2];
++
++    if (ex < 0) {
++        if (row < R && lane == 0) {
++            for (int m = 0; m < cnt; ++m) {
++                const int pr   = pairs[start + m];
++                const int tok  = pr >> 16;
++                const int used = pr & 0xFFFF;
++                FV51_GLOBAL float * out = (FV51_GLOBAL float *) (
++                    dst + off_dst + (ulong) used * nb_d1 + (ulong) tok * nb_d2);
++                out[row] = 0.0f;
++            }
++        }
++        return;
++    }
++
++    FV51_GLOBAL const uchar * lutl = (FV51_GLOBAL const uchar *) (lut + off_lut);
++    fv51_load_lut_slm(lut_s, lutl, lid, lsz);
++    if (lid < cnt) {
++        const int pr = pairs[start + lid];
++        l_tok[lid]   = pr >> 16;
++        l_used[lid]  = pr & 0xFFFF;
++    }
++    barrier(CLK_LOCAL_MEM_FENCE);
++
++    const int col_r = is_dn ? 1 : 0;
++    const int col_o = is_dn ? 3 : 2;
++    FV51_GLOBAL const uint * meta_ex = (FV51_GLOBAL const uint *) (
++        meta + off_me + (ulong) ex * nb_m1);
++    const int r = (int) meta_ex[col_r];
++    const ulong off = (ulong) meta_ex[col_o];
++
++    FV51_GLOBAL const uchar * paid = (FV51_GLOBAL const uchar *) (pay + off_pay) + off;
++    const int tile_bytes = 18 * r;
++    const ulong row_off = (ulong) row * (ulong) ntr * (ulong) tile_bytes;
++
++    float acc[FV51_TR_BM];
++    for (int m = 0; m < FV51_TR_BM; ++m) {
++        acc[m] = 0.0f;
++    }
++
++    for (int tile = 0; tile < ntr; ++tile) {
++        for (int m = 0; m < cnt; ++m) {
++            const int x_slot = (ne11 == 1) ? 0 : l_used[m];
++            FV51_GLOBAL const float * xm = (FV51_GLOBAL const float *) (
++                x + off_x + (ulong) x_slot * nb_x1 + (ulong) l_tok[m] * nb_x2)
++                + (ulong) tile * 576ul;
++            for (int k = lid; k < 576; k += lsz) {
++                x_s[m][k] = xm[k];
++            }
++        }
++        barrier(CLK_LOCAL_MEM_FENCE);
++
++        if (row < R) {
++            FV51_GLOBAL const uchar * tp = paid + row_off + (ulong) tile * (ulong) tile_bytes;
++            FV51_LOCAL uchar * tb = tile_s[ly];
++            fv51_load_tile_slm(tb, tp, tile_bytes, lane);
++            fv51_sg_barrier();
++
++            for (int t = lane; t < 144; t += FV51_SG) {
++                const uint idx = fv51_trellis_idx_slm(tb, r, t);
++                const fv51_f4 c = fv51_cb4_slm(lut_s, idx);
++                const int k4 = t << 2;
++                if (cnt == 1) {
++                    acc[0] = mad(c.s0, x_s[0][k4 + 0], acc[0]);
++                    acc[0] = mad(c.s1, x_s[0][k4 + 1], acc[0]);
++                    acc[0] = mad(c.s2, x_s[0][k4 + 2], acc[0]);
++                    acc[0] = mad(c.s3, x_s[0][k4 + 3], acc[0]);
++                } else if (cnt == FV51_TR_BM) {
++                    for (int m = 0; m < FV51_TR_BM; ++m) {
++                        acc[m] = mad(c.s0, x_s[m][k4 + 0], acc[m]);
++                        acc[m] = mad(c.s1, x_s[m][k4 + 1], acc[m]);
++                        acc[m] = mad(c.s2, x_s[m][k4 + 2], acc[m]);
++                        acc[m] = mad(c.s3, x_s[m][k4 + 3], acc[m]);
++                    }
++                } else {
++                    for (int m = 0; m < cnt; ++m) {
++                        acc[m] = mad(c.s0, x_s[m][k4 + 0], acc[m]);
++                        acc[m] = mad(c.s1, x_s[m][k4 + 1], acc[m]);
++                        acc[m] = mad(c.s2, x_s[m][k4 + 2], acc[m]);
++                        acc[m] = mad(c.s3, x_s[m][k4 + 3], acc[m]);
++                    }
++                }
++            }
++        }
++        barrier(CLK_LOCAL_MEM_FENCE);
++    }
++
++    if (row < R) {
++        const float scale = fv51_half_at((FV51_GLOBAL const uchar *) (
++            alpha + off_al + (ulong) ex * nb_a1) + (ulong) row * 2) * (1.0f / 36.0f);
++        for (int m = 0; m < cnt; ++m) {
++            const float sum = sub_group_reduce_add(acc[m]);
++            if (lane == 0) {
++                FV51_GLOBAL float * out = (FV51_GLOBAL float *) (
++                    dst + off_dst + (ulong) l_used[m] * nb_d1 + (ulong) l_tok[m] * nb_d2);
++                out[row] = sum * scale;
++            }
++        }
+     }
+ }
+diff --git a/tests/test-opencl-fv51.cpp b/tests/test-opencl-fv51.cpp
+index 7914c4c..be17026 100644
+--- a/tests/test-opencl-fv51.cpp
++++ b/tests/test-opencl-fv51.cpp
+@@ -39,29 +39,35 @@
+ // ---------------------------------------------------------------------------------------
+ namespace host_cl {
+ thread_local int   g_group = 0;
+-thread_local int   g_gid[3] = { 0, 0, 0 };
+-thread_local int   g_lid   = 0;       // the local id
+-thread_local int   g_lsize = 1;       // the local size (1 or 16)
++thread_local int   g_gid[3]   = { 0, 0, 0 };
++thread_local int   g_lid      = 0;
++thread_local int   g_lid1     = 0;
++thread_local int   g_lsize    = 1;
++thread_local int   g_lsize1   = 1;
+ float (*g_red)[16] = nullptr;   // the sub-group reduction buffer [sg][16] (one per run)
+ pthread_barrier_t  g_bar;
++pthread_barrier_t  g_sg_bar[8];
++bool               g_use_sg_bar = false;
+ 
+ inline size_t get_group_id(int) { return (size_t) g_group; }
+-inline size_t get_local_id(int) { return (size_t) g_lid; }
+-inline size_t get_local_size(int) { return (size_t) g_lsize; }
++inline size_t get_local_id(int d) { return (size_t) (d == 1 ? g_lid1 : g_lid); }
++inline size_t get_local_size(int d) { return (size_t) (d == 1 ? g_lsize1 : g_lsize); }
+ inline size_t get_global_id(int d) { return (size_t) g_gid[d]; }
+ inline int    get_sub_group_local_id() { return g_lid % 16; }
+ inline void   barrier(int) { pthread_barrier_wait(&g_bar); }
++inline void   sub_group_barrier(int) { pthread_barrier_wait(g_use_sg_bar ? &g_sg_bar[g_lid1] : &g_bar); }
+ inline float  mad(float a, float b, float c) { return a * b + c; }
+ // the sub-group's sum over its 16 lanes: every lane posts, the barrier, each reads
+ thread_local int g_sg = 16;
+ inline float  sub_group_reduce_add(float x) {
+     const int ng = g_sg;
+-    const int sg = g_lid / ng, l = g_lid % ng;
++    const int sg = g_use_sg_bar ? g_lid1 : (g_lid / ng);
++    const int l  = g_lid % ng;
+     g_red[sg][l] = x;
+-    pthread_barrier_wait(&g_bar);
++    pthread_barrier_wait(g_use_sg_bar ? &g_sg_bar[sg] : &g_bar);
+     float s = 0.0f;
+     for (int i = 0; i < ng; ++i) s += g_red[sg][i];
+-    pthread_barrier_wait(&g_bar);
++    pthread_barrier_wait(g_use_sg_bar ? &g_sg_bar[sg] : &g_bar);
+     return s;
+ }
+ }
+@@ -304,39 +310,46 @@ void t_embed() {
+ // ---------------------------------------------------------------------------------------
+ void run_trellis_mm(const ggml_tensor * pay, const ggml_tensor * al, const ggml_tensor * lut, const ggml_tensor * x,
+                     float * out, int R, int n_cols, int rate, int N, bool red) {
+-    bar_init(16);
++    const int n_blk = (N + 7) / 8;
++    const int wg_rows = 8;
++    bar_init(16 * wg_rows);
++    for (int s = 0; s < wg_rows; ++s) pthread_barrier_init(&host_cl::g_sg_bar[s], nullptr, 16);
++    host_cl::g_use_sg_bar = true;
+     red_init();
+     host_cl::g_sg = 16;
+-    host_cl::g_sg = 16;
+-    host_cl::g_sg = 16;
+-    for (int r = 0; r < R; ++r) {
+-    for (int n = 0; n < N; ++n) {
++    for (int rb = 0; rb < R; rb += wg_rows) {
++    for (int zb = 0; zb < n_blk; ++zb) {
+         std::vector<std::thread> th;
+-        for (int lane = 0; lane < 16; ++lane) {
+-            th.emplace_back([=, &pay, &al, &lut, &x] {
+-                host_cl::g_lid = lane; host_cl::g_lsize = 16;
+-                host_cl::g_group = 0;
+-                host_cl::g_gid[1] = r;
+-                host_cl::g_gid[2] = n;
+-                if (red) {
+-                    k_trellis_red::kernel_fv51_trellis_mm_f32(
+-                        (char *) pay->data, 0, pay->nb[1], (char *) al->data, 0, (char *) lut->data, 0,
+-                        (char *) x->data, 0, x->nb[1], x->nb[2], x->nb[3],
+-                        (char *) out, 0, (uint64_t) R * sizeof(float), (uint64_t) R * sizeof(float),
+-                        R, n_cols, rate, N, 1, 1);
+-                } else {
+-                    k_trellis::kernel_fv51_trellis_mm_f32(
+-                        (char *) pay->data, 0, pay->nb[1], (char *) al->data, 0, (char *) lut->data, 0,
+-                        (char *) x->data, 0, x->nb[1], x->nb[2], x->nb[3],
+-                        (char *) out, 0, (uint64_t) R * sizeof(float), (uint64_t) R * sizeof(float),
+-                        R, n_cols, rate, N, 1, 1);
+-                }
+-            });
++        for (int ly = 0; ly < wg_rows; ++ly) {
++            for (int lane = 0; lane < 16; ++lane) {
++                th.emplace_back([=, &pay, &al, &lut, &x] {
++                    host_cl::g_lid = lane; host_cl::g_lsize = 16;
++                    host_cl::g_lid1 = ly;  host_cl::g_lsize1 = wg_rows;
++                    host_cl::g_group = 0;
++                    host_cl::g_gid[1] = rb + ly;
++                    host_cl::g_gid[2] = zb;
++                    if (red) {
++                        k_trellis_red::kernel_fv51_trellis_mm_f32(
++                            (char *) pay->data, 0, pay->nb[1], (char *) al->data, 0, (char *) lut->data, 0,
++                            (char *) x->data, 0, x->nb[1], x->nb[2], x->nb[3],
++                            (char *) out, 0, (uint64_t) R * sizeof(float), (uint64_t) R * sizeof(float),
++                            R, n_cols, rate, N, 1, 1);
++                    } else {
++                        k_trellis::kernel_fv51_trellis_mm_f32(
++                            (char *) pay->data, 0, pay->nb[1], (char *) al->data, 0, (char *) lut->data, 0,
++                            (char *) x->data, 0, x->nb[1], x->nb[2], x->nb[3],
++                            (char *) out, 0, (uint64_t) R * sizeof(float), (uint64_t) R * sizeof(float),
++                            R, n_cols, rate, N, 1, 1);
++                    }
++                });
++            }
+         }
+         for (auto & t : th) t.join();
+     }
+     }
+     red_fini();
++    host_cl::g_use_sg_bar = false;
++    for (int s = 0; s < wg_rows; ++s) pthread_barrier_destroy(&host_cl::g_sg_bar[s]);
+     bar_fini();
+ }
+ 
+@@ -449,6 +462,7 @@ void t_trellis_mm_id() {
+                 for (int lane = 0; lane < 16; ++lane) {
+                     th.emplace_back([=, &pay_all, &al_all, &meta, &lut, &x3, &ids, &got] {
+                         host_cl::g_lid = lane; host_cl::g_lsize = 16;
++                        host_cl::g_lid1 = 0; host_cl::g_lsize1 = 1;
+                         host_cl::g_group = 0;
+                         host_cl::g_gid[1] = r;
+                         host_cl::g_gid[2] = job;
+@@ -545,13 +559,171 @@ void t_nf_mv() {
+         ggml_free(ctx);
+     }
+ }
++
++void t_trellis_mm_batched() {
++    // 0623: BM=8 tiling spanning multiple chunks (N=10 = 8+2) across all rates 4..8, non-multiple R=10
++    const int64_t K = 1152, R = 10, T = 10;
++    for (int rate = 4; rate <= 8; ++rate) {
++        ggml_init_params p = { 16 * 1024 * 1024, nullptr, false };
++        ggml_context * ctx = ggml_init(p);
++        ggml_tensor * lut = ggml_new_tensor_2d(ctx, GGML_TYPE_I8, 4, 1024);
++        for (int i = 0; i < 4096; ++i) ((int8_t *) lut->data)[i] = (int8_t) ((i * 29 + 11) % 121 - 60);
++        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, T);
++        for (int64_t i = 0; i < K * T; ++i) ((float *) x->data)[i] = std::sinf(0.03f * (float) i + 0.1f * (float) rate);
++        const int64_t row_bytes = (K / 576) * 18 * rate;
++        ggml_tensor * pay = ggml_new_tensor_2d(ctx, GGML_TYPE_I8, row_bytes, R);
++        ggml_tensor * al  = ggml_new_tensor_1d(ctx, GGML_TYPE_F16, R);
++        uint8_t * pp = (uint8_t *) pay->data;
++        for (int64_t i = 0; i < row_bytes * R; ++i) pp[i] = (uint8_t) ((i * 19 + rate * 7 + 3) & 0xFF);
++        for (int64_t r = 0; r < R; ++r) ((uint16_t *) al->data)[r] = ggml_fp32_to_fp16(0.4f + 0.15f * (float) r);
++        ggml_tensor * dst = ggml_fv51_trellis_mm(ctx, pay, al, lut, x, (int32_t) rate, (int32_t) K);
++        ggml_cgraph * gf = ggml_new_graph(ctx);
++        ggml_build_forward_expand(gf, dst);
++        ggml_backend_t cpu = ggml_backend_cpu_init();
++        ggml_backend_graph_compute(cpu, gf);
++        ggml_backend_free(cpu);
++
++        std::vector<float> out((size_t) (R * T), 0.0f);
++        run_trellis_mm(pay, al, lut, x, out.data(), (int) R, (int) K, rate, (int) T, false);
++        const double e = nmse(out.data(), (const float *) dst->data, (size_t) (R * T));
++        char msg[80];
++        snprintf(msg, sizeof(msg), "FV51_TRELLIS_MM BM=8 N=10 R=10 rate %d vs CPU", rate);
++        CHECK(e < 1e-11, msg);
++        if (!(e < 1e-11)) printf("  rate=%d nmse=%g\n", rate, e);
++        ggml_free(ctx);
++    }
++}
++
++void t_trellis_mm_id_batched() {
++    // 0623: route-packed multi-token BM=8 MoE trellis across all 5 rates (4..8),
++    // T=10 tokens, n_used=3 slots, expert 0 hit 10 times (multi-chunk 8+2!),
++    // testing both ne11=1 (broadcast) and ne11=n_used (per-slot) + sentinel ex=-1.
++    const int64_t K = 1152, R = 10, T = 10, n_used = 3, n_exp = 5;
++    const int rates[5] = { 4, 5, 6, 7, 8 };
++    for (int per_slot = 0; per_slot <= 1; ++per_slot) {
++        std::vector<uint8_t> concat_pay;
++        uint32_t meta_vals[n_exp * 4] = {};
++        int64_t off = 0;
++        for (int e = 0; e < n_exp; ++e) off += R * (K / 576) * 18 * rates[e];
++        concat_pay.resize((size_t) off);
++        off = 0;
++        ggml_init_params p = { 16 * 1024 * 1024, nullptr, false };
++        ggml_context * ctx = ggml_init(p);
++        ggml_tensor * lut = ggml_new_tensor_2d(ctx, GGML_TYPE_I8, 4, 1024);
++        for (int i = 0; i < 4096; ++i) ((int8_t *) lut->data)[i] = (int8_t) ((i * 29 + 11) % 121 - 60);
++        const int64_t ne11 = per_slot ? n_used : 1;
++        ggml_tensor * x3 = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, ne11, T);
++        for (int64_t i = 0; i < K * ne11 * T; ++i) ((float *) x3->data)[i] = std::cosf(0.04f * (float) i + 0.3f * per_slot);
++        ggml_tensor * al_all = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, R, n_exp);
++        for (int e = 0; e < n_exp; ++e) {
++            const int rate = rates[e];
++            const int64_t row_bytes = (K / 576) * 18 * rate;
++            meta_vals[e * 4 + 0] = (uint32_t) rate; meta_vals[e * 4 + 1] = (uint32_t) rate;
++            meta_vals[e * 4 + 2] = (uint32_t) off;  meta_vals[e * 4 + 3] = (uint32_t) off;
++            for (int64_t r = 0; r < R; ++r) {
++                ((uint16_t *) al_all->data)[e * R + r] = ggml_fp32_to_fp16(0.3f + 0.1f * (float) (e + r));
++                for (int64_t j = 0; j < row_bytes; ++j)
++                    concat_pay[(size_t) (off + r * row_bytes + j)] = (uint8_t) ((e * 73 + r * 29 + j * 13 + 7) & 0xFF);
++            }
++            off += R * row_bytes;
++        }
++        ggml_tensor * pay_all = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, (int64_t) concat_pay.size());
++        memcpy(pay_all->data, concat_pay.data(), concat_pay.size());
++        ggml_tensor * meta = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, n_exp);
++        memcpy(meta->data, meta_vals, sizeof(meta_vals));
++        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, T);
++        int32_t * idsp = (int32_t *) ids->data;
++        for (int tok = 0; tok < T; ++tok) {
++            idsp[tok * n_used + 0] = 0;                    // hit 10 times -> splits into 8 + 2 chunks
++            idsp[tok * n_used + 1] = (tok % 4) + 1;        // hits rates 5, 6, 7, 8
++            idsp[tok * n_used + 2] = (tok + 2) % 5;
++        }
++        ggml_tensor * y = ggml_fv51_trellis_mm_id(ctx, pay_all, al_all, meta, lut, x3, ids, per_slot);
++        ggml_cgraph * gf = ggml_new_graph(ctx);
++        ggml_build_forward_expand(gf, y);
++        ggml_backend_t cpu = ggml_backend_cpu_init();
++        ggml_backend_graph_compute(cpu, gf);
++        ggml_backend_free(cpu);
++
++        const size_t n_pairs = (size_t) (n_used * T);
++        const size_t max_chunks = std::min(n_pairs, (size_t) (n_exp + 1) + n_pairs / 8);
++        std::vector<int32_t> pairs(n_pairs, 0);
++        std::vector<int32_t> chunks(max_chunks * 3, 0);
++        int32_t nchunks = 0;
++        // Run route_pack (64 threads)
++        bar_init(64);
++        {
++            std::vector<std::thread> th;
++            for (int tid = 0; tid < 64; ++tid) {
++                th.emplace_back([=, &ids, &pairs, &chunks, &nchunks] {
++                    host_cl::g_lid = tid; host_cl::g_lsize = 64;
++                    host_cl::g_lid1 = 0;  host_cl::g_lsize1 = 1;
++                    k_trellis::kernel_fv51_route_pack(
++                        (char *) ids->data, 0, ids->nb[0], ids->nb[1],
++                        pairs.data(), chunks.data(), &nchunks,
++                        (int) n_exp, (int) n_used, (int) T);
++                });
++            }
++            for (auto & t : th) t.join();
++        }
++        bar_fini();
++        CHECK(nchunks > 0 && (size_t) nchunks <= max_chunks, "route_pack nchunks within tight bound");
++
++        // Run batched trellis_mm_id (8 rows/WG, over all max_chunks including trailing >nchunks exit)
++        std::vector<float> got((size_t) (R * n_used * T), 123.0f);
++        const int wg_rows = 8;
++        bar_init(16 * wg_rows);
++        for (int s = 0; s < wg_rows; ++s) pthread_barrier_init(&host_cl::g_sg_bar[s], nullptr, 16);
++        host_cl::g_use_sg_bar = true;
++        red_init();
++        host_cl::g_sg = 16;
++        for (int rb = 0; rb < (int) R; rb += wg_rows) {
++            for (size_t ch = 0; ch < max_chunks; ++ch) {
++                std::vector<std::thread> th;
++                for (int ly = 0; ly < wg_rows; ++ly) {
++                    for (int lane = 0; lane < 16; ++lane) {
++                        th.emplace_back([=, &pay_all, &al_all, &meta, &lut, &pairs, &chunks, &nchunks, &x3, &got] {
++                            host_cl::g_lid = lane; host_cl::g_lsize = 16;
++                            host_cl::g_lid1 = ly;  host_cl::g_lsize1 = wg_rows;
++                            host_cl::g_gid[1] = rb + ly;
++                            host_cl::g_gid[2] = (int) ch;
++                            k_trellis::kernel_fv51_trellis_mm_id_batched_f32(
++                                (char *) pay_all->data, 0,
++                                (char *) al_all->data, 0, al_all->nb[1],
++                                (char *) meta->data, 0, meta->nb[1],
++                                (char *) lut->data, 0,
++                                pairs.data(), chunks.data(), &nchunks,
++                                (char *) x3->data, 0, x3->nb[1], x3->nb[2],
++                                (char *) got.data(), 0, (uint64_t) R * sizeof(float), (uint64_t) (R * n_used) * sizeof(float),
++                                (int) R, (int) ne11, (int) (K / 576), per_slot);
++                        });
++                    }
++                }
++                for (auto & t : th) t.join();
++            }
++        }
++        red_fini();
++        host_cl::g_use_sg_bar = false;
++        for (int s = 0; s < wg_rows; ++s) pthread_barrier_destroy(&host_cl::g_sg_bar[s]);
++        bar_fini();
++
++        const double e = nmse(got.data(), (const float *) y->data, (size_t) (R * n_used * T));
++        char msg[96];
++        snprintf(msg, sizeof(msg), "FV51_TRELLIS_MM_ID route-packed BM=8 per_slot=%d vs CPU", per_slot);
++        CHECK(e < 1e-11, msg);
++        if (!(e < 1e-11)) printf("  per_slot=%d nmse=%g\n", per_slot, e);
++        ggml_free(ctx);
++    }
++}
+ }
+ 
+ int main() {
+     t_rot();
+     t_embed();
+     t_trellis_mm();
++    t_trellis_mm_batched();
+     t_trellis_mm_id();
++    t_trellis_mm_id_batched();
+     t_nf_mv();
+     if (g_fail == 0) { printf("test-opencl-fv51: ALL PASSED\n"); return 0; }
+     printf("test-opencl-fv51: %d FAILURE(S)\n", g_fail);
