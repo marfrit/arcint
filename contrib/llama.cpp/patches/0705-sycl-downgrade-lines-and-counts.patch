@@ -22,9 +22,9 @@ Co-Authored-By: Antigravity <noreply@google.com>
 ---
  ggml/include/ggml-sycl.h         |  5 ++++
  ggml/src/ggml-sycl/common.hpp    |  3 +++
- ggml/src/ggml-sycl/fattn.cpp     | 19 +++++++++++--
- ggml/src/ggml-sycl/ggml-sycl.cpp | 58 +++++++++++++++++++++++++++++++++++++++-
- 4 files changed, 82 insertions(+), 3 deletions(-)
+ ggml/src/ggml-sycl/fattn.cpp     | 19 ++++++++++++--
+ ggml/src/ggml-sycl/ggml-sycl.cpp | 57 ++++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 82 insertions(+), 2 deletions(-)
 
 diff --git a/ggml/include/ggml-sycl.h b/ggml/include/ggml-sycl.h
 index 1e353ff..ba131a1 100644
@@ -93,10 +93,10 @@ index e3783c8..693fa86 100644
              g_sycl_ftrace_kernel = "sycl_fa_dpas";
              ggml_sycl_flash_attn_ext_dpas(ctx, dst);
 diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
-index 61bd225..19faa5b 100644
+index 5a99fca..ec608d8 100644
 --- a/ggml/src/ggml-sycl/ggml-sycl.cpp
 +++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
-@@ -102,6 +102,42 @@
+@@ -103,6 +103,42 @@ thread_local const char * g_sycl_ftrace_kernel = nullptr;
  #define MEM_SIZE_2M	0x00200000
  #define MEM_SIZE_1G	0x40000000
  
@@ -139,16 +139,7 @@ index 61bd225..19faa5b 100644
  static bool g_sycl_loaded = false;
  int g_ggml_sycl_debug = 0;
  int g_ggml_sycl_dev_debug = 0;
-@@ -5367,7 +5402,7 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
-     // GGML_SYCL_DENSE_ESIMD_MIN_WEIGHTS values (on small matrices too few tiles fill the device).
-     const int64_t dense_n = src1->ne[1];
-     if (g_ggml_sycl_dense_i8_dpas != 0 && g_ggml_sycl_enable_esimd && !split && dst->op == GGML_OP_MUL_MAT &&
--        (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K) &&
-+        src0->type == GGML_TYPE_Q4_K &&
-         src0->ne[2] == 1 && src0->ne[3] == 1 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
-         dense_n > MMVQ_MAX_BATCH_SIZE && dense_n <= g_ggml_sycl_dense_i8_max_cols &&
-         src0->ne[0] * src0->ne[1] >= g_ggml_sycl_dense_i8_min_weights && src1->ne[2] == 1 && src1->ne[3] == 1 &&
-@@ -5381,6 +5416,9 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
+@@ -5381,6 +5417,9 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
              g_sycl_ftrace_kernel = "sycl_mm_dense_i8_dpas";
              return;
          }
@@ -158,7 +149,7 @@ index 61bd225..19faa5b 100644
      }
      if (g_ggml_sycl_dense_esimd_max_cols != 0 && g_ggml_sycl_enable_esimd && !split && dst->op == GGML_OP_MUL_MAT &&
          ggml_is_quantized(src0->type) && src0->ne[2] == 1 && src0->ne[3] == 1 && src1->type == GGML_TYPE_F32 &&
-@@ -5469,6 +5507,10 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
+@@ -5469,6 +5508,10 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
          ggml_sycl_mul_mat_batched_sycl(ctx, src0, src1, dst);
      } else if (use_dequantize_mul_mat_vec) {
          g_sycl_ftrace_kernel = "sycl_mm_dmmv";
@@ -169,7 +160,7 @@ index 61bd225..19faa5b 100644
          opt_for_reorder(&ctx, src0, src1, dst, mul_mat_algo::DMMV);
          ggml_sycl_op_mul_mat<no_quantize_q8_1>(ctx, src0, src1, dst, ggml_sycl_op_dequantize_mul_mat_vec);
      } else if (use_mul_mat_vec_q) {
-@@ -8224,6 +8266,20 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+@@ -8224,6 +8267,20 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
  
  static bool ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
      bool res = do_ggml_backend_sycl_device_supports_op(dev, op);
