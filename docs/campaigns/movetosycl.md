@@ -317,9 +317,28 @@ Every distinct `.cl` file touched or added across the 439 patches at `45be87ad` 
          - **PR `#32604`**: Xe-LPG+ XMX ESIMD GEMM (`Uzlopak/xmx-mul-mat`).
        - **In-repo / local prior art:** `arcint`'s own OpenCL `mul_mm_kq_i8.cl` (in-register Q4_K/Q5_K/Q6_K × INT8 `dpas` XMX — the exact source of OpenCL's `+108.9 ms` lead at `N=512`) and local `sycl-tla` Xe2 CUTLASS templates.
 
-- **Immediate next steps (MVP 1c prefill closure → MVP 1d exit gate):**
-  1. **`0702-sycl-fa-onednn-kv-threshold.patch`** (tiny, ~5 lines): lower `fattn-onednn.cpp:78` quantized-KV threshold from `K->ne[1] >= 1024` to `K->ne[1] >= 256` (when `Q->ne[1] >= 32`) → eliminates the `+23.95 ms` `sycl_fa_tile_q8_0` fallback at `pp693` (`K=683`), bringing FA from `39.55 ms` down to `~15 ms`.
-  2. **`0703-sycl-xmx-dense-online-dequant.patch`** (backport upstream PRs `#32728`/`#32730`/`#32733`/`#32750` merged 2026-12-26) **OR** direct **`0703-sycl-xe2-kq-i8-dpas-gemm.patch`** (port `arcint`'s `mul_mm_kq_i8.cl` INT8 DPAS XMX kernel to ESIMD/SYCL for `Q4_K`/`Q6_K`/`Q5_K`/`Q8_0`):
-     - Backporting `#32728`–`#32750` gives immediate dense + MoE online-dequant XMX across ALL quant types (helping MVP 1 `pp693` AND MVP 2/3/4/5/6/7!) AND eliminates oneDNN per-`N` JIT.
-     - Adding an **Xe2 INT8 DPAS (`s8×u8`/`s8×s8`) ESIMD path for `Q4_K` (and `Q6_K`/`Q8_0`)** on top of the dense ESIMD framework closes the remaining `~108 ms` `N=512` gap (making SYCL **faster than OpenCL on `pp693`, `pp4279`, `pp16503`, load, AND decode**, and also eliminating the 2 `q8_0 big=1` FP16-overflow failures in `test-backend-ops`).
-  3. Run the formal MVP 1 exit gate on B60: KL capture (`tools/capture_vs_capture.py`, `<= +0.03 nats` / `<= 1.0 pt` argmax) and 10-run interleaved answer-quality battery (`tests/acceptance/answers.py`, Fisher `p >= 0.05`).
+- **2026-12-27 (MVP 1c — `0702` + `0703` verified on B60 `8086:e211`, `measured-here`):**
+  - Implemented and verified:
+    - `contrib/llama.cpp/patches/0702-sycl-fa-onednn-kv-threshold.patch`: lowers `fattn-onednn.cpp:78` quantized-KV threshold from `K->ne[1] >= 1024` to `K->ne[1] >= 256` (keeping `Q->ne[1] >= 32`).
+    - `contrib/llama.cpp/patches/0703-sycl-xmx-dense-online-dequant.patch`: clean zero-conflict backport of upstream `#32728`, `#32730`, `#34190`, `#32733`, and `#32750` (XMX 1/4–4/4 dense + MoE online-dequant ESIMD GEMM), plus `ggml-ftrace` tagging (`sycl_mm_dense_esimd`) and B60-measured `Q4_K` cap raised from `256` → `512` (keeping `Q6_K` at `128`).
+  - **Unit & backend verification on B60 (`SYCL0` AOT `bmg-g21`, `measured-here`):**
+    - All 3 patch lints pass (`444` patches: `test_patch_series_order.py` 4/4, `test_patch_attribution_lint.py` 20/20, `test_patches_parse.py` OK).
+    - `test-backend-ops` on `SYCL0`: `FLASH_ATTN_EXT` (`hsk=128`, verifying `0702` `K >= 256`): **910/910 PASS**; `MUL_MAT`: `q4_K` **155/155 PASS**, `q6_K` **96/96 PASS**, `f16` **385/385 PASS** (`q8_0` keeps only the 2 pre-existing `big=1` FP16-overflow cases).
+  - **MVP 1c B60 prefill & decode progression (Cydonia 24B Q4_K_M, `q8_0` KV, 98,304 ctx, warmed 2nd-call rates, `measured-here`):**
+
+    | Arm | `pp693` (warmed) | `pp4279` (warmed) | `pp16503` | Decode `0.7k / 4.3k / 16.5k` | Notes |
+    |---|---:|---:|---:|---:|---|
+    | OpenCL `2.0.0-1` (reference) | `1,183.7 t/s` | `1,162.2 t/s` | `884.9 t/s` | `24.8 / 22.9 / 18.5 t/s` | Reference |
+    | SYCL stock `74e7f44` (`0700`+`0701`) | `760.2 t/s` | `971.0 t/s` | `813.7–841.2 t/s` | `28.0 / 25.9 / 20.9 t/s` | Baseline (`-35.8% / -16.5% / -4.9%`) |
+    | SYCL `0702` only (`MAX_COLS=0`) | `851.1 t/s` | `981.6 t/s` | — | `28.1 / 25.9 / —` | `0702` alone: `+12.0%` on `pp693` (`FA` `39.6 → 11.4 ms` steady, beating OpenCL `15.6 ms`!) |
+    | SYCL `0702 + 0703` upstream default (`Q4_K=256, Q6_K=128`) | `970.8 t/s` | `1,005.3 t/s` | `853.9 t/s` | `28.1 / 25.9 / 20.9 t/s` | `+27.7%` on `pp693` |
+    | SYCL `0702 + 0703` global `MAX_COLS=512` | `1,003.7 t/s` | `1,051.1 t/s` | `888.1 t/s` | `28.1 / 25.9 / 20.9 t/s` | Beats OpenCL at 16k despite `+48 ms/ubatch` `Q6_K` penalty |
+    | **SYCL `0702 + 0703` tuned (`Q4_K=512, Q6_K=128`)** | **`1,034.3 t/s`** | **`1,095.2 t/s`** | **`919.6 t/s`** | **`28.1 / 25.9 / 20.9 t/s`** | **`+36.1% / +12.8% / +9.3%` over stock; beats OpenCL at 16k (`+3.9%`) & decode (`+13%`)!** |
+
+  - **Warmed reordered Fusionator trace (`pp4279`, `N=512`, `0702 + 0703` tuned, `measured-here`):**
+    - Total GPU time per `N=512` ubatch fell from `508.34 ms` → **`444.45 ms`** (`-63.9 ms/ubatch`, vs OpenCL `396.35 ms`): `sycl_mm_dense_esimd_q4_K` (reordered) dropped `Q4_K` from `348.05 ms` → `296.25 + 11.01 = 307.26 ms` (`2,547 µs` med vs `3,048 µs` oneDNN), while `Q6_K` stayed on oneDNN (`66.85 ms` vs `120.71 ms` on ESIMD).
+    - `fusionator validate` passed with 0 errors across all 4 traces (confirming `0701`'s numeric `fused_group` fix).
+
+- **Immediate next steps (MVP 1d exit gate → optional `0704` INT8 DPAS):**
+  1. Run the formal MVP 1 exit gate on B60 (`8086:e211`): KL capture (`tools/capture_vs_capture.py`, `<= +0.03 nats` / `<= 1.0 pt` argmax) and 10-run interleaved answer-quality battery (`tests/acceptance/answers.py`, Fisher `p >= 0.05`).
+  2. Optional **`0704-sycl-xe2-q4k-i8-dpas.patch`**: port `arcint`'s `mul_mm_kq_i8.cl` Xe2 INT8 DPAS (`2×` TOPS over FP16 DPAS) into the dense ESIMD path to close the last `~48 ms/ubatch` (`pp693` `-12.6%`, `pp4279` `-5.8%`) and eliminate the 2 `q8_0 big=1` FP16-overflow test cases.
