@@ -1,0 +1,258 @@
+# movetosycl — Full Migration of arcint from OpenCL (`ggml-opencl`) to SYCL (`ggml-sycl`)
+
+**Open** (2026-12-27, operator). Branch: `movetosycl` (branched from `development` at `45be87ad`, pinned `llama.cpp` `74e7f44650e264c311e777cd894e24f9847dc050`).
+
+---
+
+## 1. Charter
+
+Migrate 100% of `arcint`'s GPU compute stack — the `arcint` executor, all custom OpenCL kernels and host routing in `contrib/llama.cpp/patches/`, and the satellite binaries (`arcint-sd-server` and `arcint-whisper`) — from `ggml-opencl` to `ggml-sycl` over Intel Level Zero, retiring OpenCL once every served unit passes the quality and performance gates on SYCL.
+
+This is a **full-parity migration (Path B)**, not a fallback to stock upstream `ggml-sycl`:
+
+- **Why SYCL:** SYCL is actively maintained and Intel's primary compute path for Arc / Battlemage (Xe2) over Level Zero (SYCL 2020 rev 13, native CMake 4.5+ SYCL support, Intel oneAPI DPC++ 2026.x with `joint_matrix` / ESIMD / USM / SYCLBIN / `sycl-tla`, plus AdaptiveCpp for multi-vendor portability) (`paper`). Earlier doubts that SYCL aborts under the `xe` kernel driver were already retracted in `DESIGN.md` §2 (`measured-here`, 2026-11-05): both stock `llama.cpp` SYCL (Level Zero V2) on A770 and Strata's SYCL engine on B60 run cleanly with Level Zero loader `>= 1.34.0`.
+- **Why not stock `ggml-sycl`:** Stock `ggml-sycl` trails `arcint`'s OpenCL patch series by 30–130% on B60 prefill (`README.md`, `measured-here`) and lacks `arcint`'s custom model/op/memory stack (host-RAM MoE expert cache, prefill slot loan, FV51 trellis quant, GDN/hybrid SSM kernels + replay, paged FA, looped architectures, DFlash/MTP/EAGLE-3 device-side speculation ops).
+- **Execution model:** Keep `ggml-opencl` building and passing intact on `movetosycl` as the paired in-window reference baseline until Wave 8 retirement. Land SYCL in card-gated MVP waves starting with the simplest served model (**MVP 1: `arcint-writer` — Cydonia 24B v4.3 Q4_K_M**).
+
+---
+
+## 2. Starting Baseline & Codebase Inventory
+
+### 2.1 Measured Reference Baselines (Pre-Migration)
+
+| Workload / Engine | Card (PCI ID) | Key Numbers | Evidence Class | Source |
+|---|---|---|---|---|
+| `arcint-writer` (Cydonia 24B v4.3 Q4_K_M, `q8_0` KV, 98k ctx) | Arc Pro B60 (`8086:e211`) | pp512 `1,407 t/s`, pp4096 `1,225 t/s`, pp16k `451 t/s`, decode `22–25 t/s` | `measured-here` | `contrib/systemd/arcint-writer.service` |
+| `arcint-agent` (Qwen3.8-27B Q4_K_M, f16 KV, MTP off) vs stock SYCL | Arc Pro B60 (`8086:e211`) | OpenCL `843.7 / 19.9 t/s` vs stock SYCL `613.9 / 20.8 t/s` (`pp512 / tg128`) | `measured-here` | `README.md` |
+| Qwen3.6-35B-A3B Q4_K_M (f16 KV, MTP off) vs stock SYCL | Arc Pro B60 (`8086:e211`) | OpenCL `2,331.9 / 84.9 t/s` vs stock SYCL `1,334.1 / 83.4 t/s` (`pp512 / tg128`) | `measured-here` | `README.md` |
+| Stock `llama.cpp` SYCL (Level Zero V2, Llama 2 7B Q4_0, fp16 FA) | Arc A770 (`8086:56a0`) | `1,457.24 / 73.66 t/s`, `memcpy` verified to 3 GiB, no wedge | `measured-here` | `DESIGN.md` §2 (2026-11-05) |
+| Strata SYCL (`7ba023e`, AOT `bmg-g21`, oneAPI 2026.1.1, L0 1.34.0, Flash-Next IQ2_XS) | Arc Pro B60 (`8086:e211`) | 20k needle prefill `620.5 t/s`, decode `37.2–37.8 t/s`, answers right | `measured-here` | `qfndev-history:docs/campaigns/strata-sycl-b60.md` |
+
+### 2.2 OpenCL Footprint at Branch Point (`45be87ad`, `code`)
+
+| Area | Scope | Notes |
+|---|---|---|
+| `arcint` `src/` & `CMakeLists.txt` | Thin coupling | `CMakeLists.txt` (`GGML_OPENCL`), `src/exec/opencl_card_select.{h,cpp}` (302 LOC), `src/exec/backend_llama.cpp` (`GGML_OPENCL_DEVICES`, `0209` check), `src/util/lever_report.{h,cpp}` (275 LOC), reporting strings in `src/core/{spill_guard,swa_window,dory}.*` and `src/api/handlers.cpp`. |
+| `contrib/llama.cpp/patches/` | **307 / 439 patches** touch OpenCL | **109 distinct `.cl` kernel files** (~31.3k `+` lines across patch series) + **86 OpenCL host/routing/fusion C++ & header files** (~55.5k `+` lines). The remaining 141 patches are backend-agnostic (models, graphs, sampling, KV/replay logic, server hooks). |
+| Satellite binaries | 2 build scripts | `contrib/sdcpp/build-sdcpp.sh` (`SD_OPENCL=ON`, `arcint-imggen*`) and `contrib/whisper/build-whisper.sh` (`GGML_OPENCL=ON`, `arcint-stt`). |
+| Packaging & ops | Units, Docker, `.deb`, CI | `contrib/systemd/*.service`, `contrib/packaging/*`, `docker/Dockerfile.arcint`, `tools/verify_2_0_0_card_window.py`, `docs/switches.md`. |
+
+### 2.3 Prior Art & Reference Sources Checked Out Locally (`code`)
+
+Per `AGENTS.md` rule 3, consult source before designing SYCL equivalents:
+- `~/src/sycl-tla-ref` — Intel Xe2 / Battlemage CUTLASS/SYCL-TLA GEMM & FlashAttention templates (`joint_matrix`, 2D block loads, SLM staging).
+- `~/src/Strata-ref` (`sycl/`, `docs/INTEL.md`) — proven B60/B70 SYCL/Level Zero expert-mirror, aligned 16-byte quant loads, AOT `bmg-g21` / `bmg-g31` build setup.
+- Upstream `llama.cpp` pinned at `74e7f44` (`ggml/src/ggml-sycl/`) — existing `ggml-sycl` backend infrastructure, oneMKL/DPCT helpers, device/stream management, and standard quantized ops.
+
+---
+
+## 3. Global Rules & Gates (Every Wave)
+
+All work on `movetosycl` obeys `CLAUDE.md`, `AGENTS.md`, `docs/sop-card-window.md`, and `docs/decisions/`:
+
+1. **Card identity by PCI ID, never bare index** (`docs/sop-card-window.md` §2):
+   - Arc Pro B60 (24 GiB, Xe2 BMG-G21): `8086:e211`
+   - Arc Pro B70 (32 GiB, Xe2 BMG-G31): `8086:e223`
+   - Arc A770 (16 GiB, Xe-HPG DG2-512): `8086:56a0`
+2. **Card window discipline:** Start the 2 s memory sampler (`fdinfo` `drm-resident-vram0`/`drm-resident-gtt`, `VmRSS`, host `MemAvailable`, ZFS ARC) and 4 GiB `MemAvailable` watchdog *before* every GPU leg. Hard `timeout -s KILL` on every leg. Sweep strays by PID.
+3. **Correctness gate (`docs/decisions/2026-12-10-answer-quality-release-gate.md`):**
+   - `test-backend-ops` passes on target card for every op family introduced or modified in the wave.
+   - Mean KL along the served decode path (`tools/capture_vs_capture.py`) at most **+0.03 nats** worse and argmax agreement at most **1.0 percentage point** worse than the paired OpenCL baseline capture on the same card in the same window.
+   - Paired 10-run interleaved answer-quality battery (`tests/acceptance/answers.py`, one-sided Fisher exact test `p >= 0.05` against OpenCL baseline).
+4. **Lever discipline (`docs/decisions/2026-12-18-audited-levers-off-unless-proven.md`):** Every new `GGML_SYCL_*` tuning lever defaults OFF until proven with paired numbers on the target card and registered in `src/util/lever_report.cpp` and `docs/switches.md`.
+5. **Patch hygiene (`contrib/llama.cpp/README.md`):** Every patch carries a `Co-Authored-By:` trailer (`tools/patch_attribution_lint.py`), applies with zero fuzz via `contrib/llama.cpp/apply-series.sh` (`test_patch_series_order.py`), and keeps OpenCL patches untouched while OpenCL remains the in-tree reference.
+6. **Zero-downgrade & residency discipline:** Served context sizes must load without silent VRAM→GTT eviction or kernel fallback downgrades unless explicitly measured and documented.
+
+---
+
+## 4. Wave 0 — Toolchain, Dual-Backend Scaffolding & Card Selection
+
+**Goal:** Compile and boot `arcint` with `-DARCINT_BACKEND=sycl` alongside the existing `-DARCINT_BACKEND=opencl` default, with deterministic PCI-ID card selection and working `test-backend-ops` on B60 (and A770/B70).
+
+### Deliverables
+1. **Toolchain pin & container/host check:**
+   - Intel oneAPI DPC++ (`icpx` 2026.x) + oneMKL headers/libs (optional if replaced by custom Xe2 kernels, kept initially for stock `ggml-sycl` fallback).
+   - **Hard requirement:** Level Zero loader `libze_loader.so.1` **>= 1.34.0** (Debian's 1.20.6 segfaults every SYCL program in UR device enumeration under oneAPI 2026.1+, `measured-here` in `DESIGN.md` §2). Add a configure/startup version check that refuses to run against `< 1.34.0`.
+   - AOT device targets configurable in CMake (`ARCINT_SYCL_AOT_TARGETS`, default `bmg-g21,bmg-g31,dg2-g10` for release builds; single target for fast dev iteration).
+2. **CMake dual-backend wiring (`CMakeLists.txt`):**
+   - Introduce `ARCINT_BACKEND` (`opencl` default on `movetosycl` until Wave 8; `sycl` opt-in).
+   - When `ARCINT_BACKEND=sycl`: set `GGML_SYCL=ON`, `GGML_OPENCL=OFF`, `GGML_SYCL_F16=ON`, configure `icpx` flags + AOT flags, link `sycl` / `ze_loader`, and gate OpenCL-only configure checks (`0116`, `0209` grep on `ggml-opencl.cpp`) to OpenCL builds while adding equivalent SYCL capability checks.
+3. **PCI-ID card selection (`src/exec/sycl_card_select.{h,cpp}` + unit tests):**
+   - Enumerate GPUs via Level Zero (`zeInit` / `zeDriverGet` / `zeDeviceGet` / `zeDeviceGetProperties` / `zeDeviceGetPciPropertiesExt` / `zeDeviceGetMemoryProperties`), matching `arcint`'s `--device GPU.N|B60|B70|A770|CPU` contract cleanly without relying on unstable DRM numbering.
+   - Set `ONEAPI_DEVICE_SELECTOR` / `ZE_AFFINITY_MASK` deterministically before `ggml_backend_load_all()` (mirroring `GGML_OPENCL_DEVICES` discipline in `backend_llama.cpp`: warn and override inherited env vars; unset on `--device CPU`).
+   - Refactor `backend_llama.cpp`, `spill_guard.{h,cpp}`, `dory.{h,cpp}`, `swa_window.h`, `handlers.cpp`, and `lever_report.{h,cpp}` so backend name, card VRAM source (`driver` vs `level_zero`/`opencl`), and backend capability probes are backend-agnostic.
+4. **SYCL patch namespace in `contrib/llama.cpp/patches/`:**
+   - Establish clean SYCL patch numbering (`0700+` or `sycl-*` after current `0624`) so `apply-series.sh` applies both OpenCL and SYCL patches cleanly with zero fuzz on `74e7f44`.
+
+### Wave 0 Gate
+- Both `-DARCINT_BACKEND=opencl` and `-DARCINT_BACKEND=sycl` configure, build, and pass all host unit tests (`ctest`).
+- `sycl-ls` / `arcint --device B60` enumerates `8086:e211` deterministically with `libze_loader >= 1.34.0` (`measured-here`).
+- Stock `ggml-sycl` `test-backend-ops` runs on B60 and establishes the Wave 0 baseline pass/fail matrix.
+
+---
+
+## 5. MVP 1 — Simplest Served Model: `arcint-writer` (Cydonia 24B v4.3 Q4_K_M)
+
+### 5.1 Why `arcint-writer` Is MVP 1
+
+Auditing all 12 units in `contrib/systemd/README.md` (`code`), `arcint-writer.service` is the cleanest, lowest-complexity production model served by `arcint`:
+
+| Property | `arcint-writer` (`cydonia-24b`) | Excluded Complexity (Deferred to MVP 2–7) |
+|---|---|---|
+| Architecture | Dense Mistral Small 3.2 GQA transformer, `head_dim = 128`, SwiGLU, RMSNorm, RoPE | No MoE, no GDN/SSM, no loops (`dory2`/`inkling2`/`nanbeige`), no vision/audio |
+| Weights | `TheDrummer_Cydonia-24B-v4.3-Q4_K_M.gguf` (`Q4_K`, `Q6_K`, `Q5_K` / `Q8_0` output) | No IQ2/IQ3/IQ4_NL planar, no FV51 trellis, no MXFP4/NVFP4 |
+| KV Cache | `--llama-kv q8_0`, `--n-ctx 98304` (uniform Q8_0 K & V) | No `q4_0` V-cache, no paged KV host streaming, no SWA checkpoint split |
+| Decoding | Plain autoregressive serving (`--temp 1.0 --min-p 0.05 --repetition-penalty 1.05`) | No MTP, no DSpark, no DFlash, no EAGLE-3, no device verify-walk |
+| Card & Baseline | Arc Pro B60 (`8086:e211`), single card (`GPU.0`), fits fully in 24 GiB VRAM | No multi-card split, no host-RAM expert cache, no prefill slot loan |
+
+### 5.2 MVP 1 OpenCL → SYCL Kernel & Runtime Scope
+
+MVP 1 touches only the core dense transformer path — **23 `.cl` files** (out of 109; 10 already have stock `ggml-sycl` counterparts to benchmark first) plus core runtime plumbing:
+
+| Component | OpenCL Reference Files | Stock `ggml-sycl` Status (`code` — verify in Wave 0) | MVP 1 Migration Action |
+|---|---|---|---|
+| **1. Quantized Decode Matvec (`MUL_MAT`, `M=1`)** | `mul_mv_kq_q8_1.cl`, `mul_mv_q8_0_f32_flat.cl`, `gemv_noshuffle_q{4,5,6}_k_f32_32b_trans.cl` | Stock `ggml-sycl` has DP4A `mmvq` (`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`) | Measure stock `ggml-sycl` `mmvq` on B60 first; if behind OpenCL `22–25 t/s`, port `arcint`'s aligned 16B loads + subgroup-16 DP4A reductions & flat `Q8_0` decode kernel (compare against Strata `sycl/` aligned 16B pattern). |
+| **2. Quantized Prefill GEMM (`MUL_MAT`, `M>1`)** | `mul_mm_kq_f16.cl`, `mul_mm_kq_i8.cl`, `mul_mm_kq_2d.cl`, `mul_mm_kq_few.cl` | Stock `ggml-sycl` dequantizes + calls oneMKL GEMM — **known 30–130% slower on B60 prefill** (`measured-here`) | **Primary perf work for MVP 1:** implement Xe2 SYCL XMX DPAS GEMMs using `sycl::ext::oneapi::experimental::matrix::joint_matrix` (or `sycl-tla` Xe2 2D-block-load tiles + ESIMD if needed for GRF control) for `Q4_K`/`Q6_K`/`Q5_K`/`Q8_0` with few-column (`M <= 16`) and bulk (`M >= 32`) paths. |
+| **3. FlashAttention (`FLASH_ATTN_EXT`, `head_dim=128`, `q8_0` KV)** | `flash_attn_dpas.cl`, `flash_attn_dpas2.cl`, `flash_attn_gqa_dpas.cl`, `flash_attn_f32_f16.cl` | Stock `ggml-sycl` FA lacks `arcint`'s Xe2 DPAS GQA prompt/decode depth-split kernels & `q8_0` KV perf | Port Xe2 DPAS prefill FA (`head_dim=128`, GQA staged + `q8_0` KV dequant in-register) and depth-scaled split-K decode FA for 16k–98k depth without OOM or throughput collapse. |
+| **4. KV View Writes & Quantized KV Cache** | `cpy.cl`, `set_rows.cl` + patch `0209` (`ggml-opencl.cpp`) | Verify `ggml-sycl` `CPY`/`SET_ROWS` view writes into `q8_0` KV tensors | Port patch `0209` semantics if `ggml-sycl` refuses or mis-offsets view writes into `q8_0` tensors; add `test-backend-ops` coverage. |
+| **5. Core Norms, RoPE, Activations, Elementwise** | `rms_norm.cl`, `rope_apply_f32.cl`, `glu.cl`, `silu.cl`, `get_rows.cl`, `add.cl`, `mul.cl`, `scale.cl` | Mostly present in stock `ggml-sycl` | Reuse stock `ggml-sycl` where `test-backend-ops` passes and profile shows `< 2%` step time; port fused `rms_norm` / `glu` / `rope` only if profiler shows launch-overhead regression. |
+| **6. Command Queue, Memory & Launch Discipline** | `0000-06-graph-launches-and-transfers.patch`, `cl-program-cache.cpp` | `ggml-sycl` uses in-order SYCL queues + Level Zero immediate command lists | Enable `SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS=1` (or UR equivalent), USM host-pinned staging buffers for PCIe 4.0 x8 H2D (~14 GB/s), AOT device binaries (eliminating cold OpenCL JIT minutes), and verify zero extra host syncs per decode step. |
+
+### 5.3 MVP 1 Step-by-Step Plan
+
+1. **MVP 1a — Correctness Bring-Up (Stock `ggml-sycl` + minimal fixes):**
+   - Boot `arcint-writer` (`TheDrummer_Cydonia-24B-v4.3-Q4_K_M.gguf`, `--n-ctx 98304 --llama-kv q8_0`) on B60 (`8086:e211`) with `-DARCINT_BACKEND=sycl`.
+   - Fix any missing ops, `q8_0` KV view-write issues, or VRAM residency overflows so 98,304 ctx loads cleanly in 24 GiB VRAM.
+   - Capture baseline SYCL-stock vs OpenCL numbers (pp512, pp4096, pp16k, decode, peak VRAM, KL) in the same card window (`measured-here`).
+2. **MVP 1b — Prefill Parity (Xe2 XMX GEMM + DPAS FlashAttention):**
+   - Port/build Xe2 `Q4_K` / `Q6_K` / `Q8_0` XMX DPAS prefill GEMM (`joint_matrix` / `sycl-tla` 2D block loads) to close the pp512 / pp4096 gap.
+   - Port Xe2 DPAS FlashAttention (`head_dim=128`, `q8_0` KV, depth splits) to close the pp16k / 98k depth gap.
+3. **MVP 1c — Decode Parity & Launch Hygiene:**
+   - Profile a decode step at 512 and 16k depth on B60; close any remaining decode gap via aligned-load `Q4_K`/`Q6_K`/`Q8_0` matvec and kernel fusion (`rms_norm`, `glu`, RoPE) as justified by profile shares.
+4. **MVP 1d — Card Window Gate Sign-Off:**
+   - Run the full paired OpenCL vs SYCL acceptance window on B60.
+
+### 5.4 MVP 1 Exit Gate (All Required Before Moving to MVP 2)
+
+| Check | Requirement | Tool / Record |
+|---|---|---|
+| Op correctness | `test-backend-ops` 100% green on B60 for `MUL_MAT`, `FLASH_ATTN_EXT`, `RMS_NORM`, `ROPE`, `GLU`/`SILU`, `CPY`, `SET_ROWS`, `GET_ROWS`, `SOFT_MAX` | `test-backend-ops` |
+| Logit fidelity (KL) | Mean KL `<= +0.03 nats` and argmax agreement within `<= 1.0 pt` vs paired OpenCL baseline on Cydonia 24B (`q8_0` KV) | `tools/capture_vs_capture.py` |
+| Answer quality | 10-run interleaved battery vs OpenCL baseline, one-sided Fisher `p >= 0.05` (`ANSWERS PASS`) | `tests/acceptance/answers.py` |
+| Residency & stability | `--n-ctx 98304 --llama-kv q8_0` loads resident in B60 VRAM (`<= 24,480 MiB`), 0 GTT eviction, 0 GPU hangs, 0 downgrades | `docs/sop-card-window.md` 2 s sampler |
+| Throughput parity | Within `<= 5%` of paired OpenCL baseline on B60 across pp512 (~1,407 t/s), pp4096 (~1,225 t/s), pp16k (~451 t/s), and decode (~22–25 t/s) — or faster | Same-window paired benchmark |
+
+---
+
+## 6. Full Migration Roadmap (MVP 2 through Wave 8)
+
+Each subsequent wave adds one served model family and its exact OpenCL kernel subset, reusing the Wave 0/MVP 1 SYCL foundation and passing the same Section 3 gate before advancing.
+
+### MVP 2 — `arcint-agent` (Qwen3.8-27B Q4_K_M + MTP 5 + 262k Context + GDN Replay)
+- **Target unit:** `contrib/systemd/arcint-agent.service` (`GPU.0` B60, `:8087`, `--n-ctx 262144 --llama-kv q8_0:q4_0 --llama-mtp 5 --llama-mtp-vocab ...`, `LLAMA_GDN_REPLAY=1`).
+- **OpenCL kernels to port (15 `.cl` files + replay/async host plumbing):**
+  - `q4_0` V-cache support in SYCL FlashAttention + `0209` SWA checkpoints (`q8_0:q4_0` KV).
+  - GatedDeltaNet & SSM kernels: `gated_delta_net.cl`, `gated_delta_net_intel.cl`, `gdn_glue_r5g.cl`, `ssm_conv.cl`, `solve_tri.cl`, `softplus.cl`.
+  - Speculation & device-side sampling/verify: `top_k.cl`, `top_k_ordered.cl`, `verify_walk.cl`, masked argmax (`0612`), async `get_tensor_async` & sampled-ID reads (`0590`/`0591`).
+  - Dense decode fusions & matvecs: `mul_mv_q8_0_r5g.cl`, `mul_mv_f16_f32_1row.cl`, `mul_mv_f16_f32_l4.cl`, `mul_mv_f32_f32.cl`, `mul_mv_q5_0_f32_flat.cl`, `mul_mm_q40_i8_sg8.cl`, fused QK-norm+RoPE.
+- **Gate:** 262,144-token context loads on B60 with `LLAMA_GDN_REPLAY=1` (no eviction), needle at 40% of ~255k prompt passes, MTP 5 decode & prefill parity vs OpenCL, KL & Fisher gates pass.
+
+### MVP 3 — `arcint-coder` (Qwen3.6-27B-A3B MoE + MTP 4 on A770/B60 + Multi-Card Layer Split)
+- **Target unit:** `contrib/systemd/arcint-coder.service` (`GPU.1` A770 / B70, `:8080`, `98,304` ctx, `q8_0:q4_0` KV, MTP 4) + `--llama-layer-split` across two cards.
+- **OpenCL kernels to port (21 `.cl` files + multi-card Level Zero contexts):**
+  - MoE routing & fusion: `moe_route.cl`, `moe_sort_by_expert.cl`, `moe_combine.cl`, `moe_add_id_glu.cl`, `add_id.cl`, `mul_mat_id_utils.cl`.
+  - MoE GEMV (`MUL_MAT_ID`, `M=1` and small-M verify): `gemv_moe_q4_0_f32_ns.cl`, `gemv_moe_q4_1_f32_ns.cl`, `gemv_moe_q4_k_f32_ns.cl`, `gemv_moe_q5_0_f32_ns.cl`, `gemv_moe_q5_1_f32_ns.cl`, `gemv_moe_q5_k_f32_ns.cl`, `gemv_moe_q6_k_f32_ns.cl`, `mul_mv_id_f32_f32.cl`, `mul_mv_id_q4_0_f32_8x_flat.cl`, `mul_mv_id_q5_0_f32_8x_flat.cl`, `mul_mv_id_q8_0_f32.cl`, `mul_mv_id_q8_0_f32_flat.cl`.
+  - MoE XMX prefill GEMM: `mul_mm_id_i8_sg8.cl` (A770 Xe-HPG subgroup-8), `mul_mm_id_i8_2d.cl` (Xe2 subgroup-16 2D block loads), `mul_mm_id_q4_0_i8.cl`.
+  - Multi-card isolation: one SYCL context/queue per card, cross-card transfer path for `LLAMA_SPLIT_MODE_LAYER`, per-device lock parity with patch `0583`.
+- **Gate:** A770 98k context loads without paging (peak `<= 16.7 GiB`), B60/B70 MoE prefill/decode parity (`Qwen3.6-35B-A3B` ~`2,332 / 85 t/s` class), multi-card layer split green, KL & Fisher gates pass.
+
+### MVP 4 — `arcint-flashnext` (Qwen3.8-Flash-Next IQ3_S/IQ2_XS + Expert Cache + Slot Loan + Arcwell)
+- **Target unit:** `contrib/systemd/arcint-flashnext.service` (B60/B70, `:8089`, `131,072`–`262,144` ctx, `--llama-expert-cache`, `--llama-slot-loan`, `GGML_OPENCL_BANK_STREAM=1`, `LLAMA_EXPERT_CACHE_CPU_MISSES=1`, MTP 3).
+- **OpenCL kernels & runtime subsystems to port (7 `.cl` files + major USM memory subsystem):**
+  - Low-bit IQ & Laminar/Indexer kernels: `mul_mv_iq_q8_1.cl` (`IQ2_XS`/`IQ3_XXS`/`IQ3_S`/`IQ4_XS`/`IQ4_NL` + planar layouts), `mul_mm_few_i8.cl`, `mul_mm_kq_i8_wide.cl`, `fwht_f32.cl`, `dsv4_hc.cl`, `lightning_indexer.cl`, `r5a_attn.cl`, `ggml-opencl-alias.h` / USM alias pages.
+  - **Host-RAM USM expert bank & VRAM slot cache** (`0000-03`, `0000-08`, `0000-11`): port OpenCL USM host allocations (`clHostMemAllocINTEL`) → SYCL `sycl::malloc_host` / `sycl::malloc_device` + Level Zero async copy engine queue for non-blocking bank streaming + CPU-miss doorbell + prefill slot loan (`DRM_XE_DEVICE_QUERY_MEM_REGIONS` residency accounting & eviction guard).
+  - **`arcwell` NVMe→VRAM P2P expert fill (`0605`):** port `ggml-opencl-arcwell.{h,cpp}` to Level Zero USM device pointers / DMA-BUF interop (`zeMemAllocDevice` / external memory).
+- **Note:** `~/src/Strata-ref/sycl/` already proved SYCL host-pinned expert mirroring over PCIe 4.0 x8 on B60 (`37.8 t/s` decode, `620.5 t/s` 20k prefill, `measured-here`); leverage its USM residency patterns directly.
+- **Gate:** 20k & 104k needle pass, VRAM/GTT sampler shows 0 eviction during slot loan, decode & prefill parity on B60 and B70, KL & Fisher gates pass.
+
+### MVP 5 — `arcint-dory2` & Looped / DFlash / Generic Ops
+- **Target unit:** `contrib/systemd/arcint-dory2.service` (`dory2` 4B BF16 & quantized arms, dynamic loops 1–4, `per_loop` / `last_loop` KV, `rs_replay`) plus `qwen35_loop`, `nanbeige`, and `dflash2`.
+- **OpenCL kernels to port (22 `.cl` files):**
+  - Loop & depth mixing: `loop_control.cl`, `loop_control_small.cl`, `depth_mix.cl`, `norm_clip.cl`, SLM nGPT SLERP (`0597`), rectangular GDN (`0614`/`0619`).
+  - DFlash & dynamic conv: `dflash_walk.cl`, `dflash2_conv.cl`, `dyn_conv.cl`, `conv_store.cl`.
+  - Remaining elementwise/tensor utility kernels (verify stock `ggml-sycl` coverage first; port gaps/fusions only): `unary_ext.cl`, `expm1.cl`, `clamp.cl`, `tanh.cl`, `sigmoid.cl`, `sqr.cl`, `sqrt.cl`, `abs.cl`, `div.cl`, `sub.cl`, `fill.cl`, `concat.cl`, `repeat.cl`, `argsort.cl`.
+- **Gate:** `tools/verify_2_0_0_card_window.py --only dory2` passes across `k = 1, 2, 4` and `per_loop`/`last_loop`, `rs_replay` matches OpenCL, KL `<= 0.03 nats` vs BF16 reference.
+
+### MVP 6 — `arcint-neutrino2` (FV51 Trellis Quant + Inkling2 FA + FP4 + EAGLE-3 v2)
+- **Target unit:** `contrib/systemd/arcint-neutrino2.service` (`GPU.1` B70, `:8093`, FV51 trellis quant, `inkling2_loop`, EAGLE-3 v2 NF4 draft head) + FP4/MXFP4/NVFP4 workloads.
+- **OpenCL kernels to port (12 `.cl` files):**
+  - FV51 trellis & Xe2 SLM/DPAS: `fv51_trellis.cl`, `fv51_trellis_i8.cl`, `fv51_rot_embed.cl`, `mul_mm_fv51.cl` (including patch `0623`/`0624` cb65k, SG16 XMX INT8 DPAS trellis + repack, route-packed `BM=8`).
+  - Inkling2 FA: `flash_attn_port.cl`, `flash_attn_dec27.cl` (relative bias & sinks).
+  - FP4 family: `mul_mm_mxfp4.cl`, `mul_mm_nvfp4.cl`, `mul_mm_nvfp4_i8.cl`, `mul_mv_id_mxfp4_f32.cl`, `mul_mv_id_mxfp4_f32_flat.cl`, `gemv_moe_mxfp4_f32_ns.cl`.
+- **Gate:** `tools/verify_2_0_0_card_window.py --only neutrino2` passes (FV51 op cases, 32k/131k needle, EAGLE-3 v2 acceptance & speed parity vs OpenCL, zero downgrades).
+
+### MVP 7 — Multimodal & Satellite Binaries (`arcint-vlm`, `arcint-tts`, `arcint-stt`, `arcint-imggen*`)
+- **Target units:** `arcint-vlm.service`, `arcint-tts.service`, `arcint-stt.service`, `arcint-imggen.service`, `arcint-imggen-qwen.service`, `arcint-imggen-flux.service`.
+- **OpenCL kernels & build scripts to port (9 `.cl` files + 2 satellite build scripts):**
+  - Vision / VAE / DiT / Audio kernels: `conv3d.cl`, `conv3d_f16_f32.cl`, `conv_direct.cl`, `leaky_relu.cl`, `gelu.cl`, `relu.cl`, `cvt.cl`, `mul_mm_f32_f32_k16.cl`, `mul_mm_f32_f32_l4_lm.cl`.
+  - Update `contrib/sdcpp/build-sdcpp.sh` to build `stable-diffusion.cpp` against `arcint`'s SYCL `ggml` (`-DSD_SYCL=ON -DSD_OPENCL=OFF`, `--backend SYCL0` / `GPU` naming check) and verify FLUX.2 klein, Z-Image Turbo, Qwen-Image, and RealESRGAN_x4plus.
+  - Update `contrib/whisper/build-whisper.sh` to build `whisper.cpp` against `arcint`'s SYCL `ggml` (`-DGGML_SYCL=ON`) and verify Whisper large-v3-turbo `/v1/audio/transcriptions`.
+- **Gate:** All VLM (`image_url`), TTS, STT, and imggen (`/v1/images/generations`, `/v1/images/edits`, `/sdcpp/v1/upscale`) cells pass against OpenCL references on B60.
+
+### Wave 8 — Cutover, Packaging, CI & OpenCL Retirement
+- Flip `ARCINT_BACKEND` default from `opencl` to `sycl` in `CMakeLists.txt`.
+- Update `contrib/packaging/{arcint,arcint-imggen,arcint-stt}/`, `docker/Dockerfile.arcint`, `.github/workflows/build-toolbox.yml`, `contrib/systemd/*.service` (replace `GGML_OPENCL_*` env vars with audited `GGML_SYCL_*` equivalents), `DESIGN.md`, `README.md`, and `docs/switches.md`.
+- Run full release-gate card window across every served unit (`docs/release-checklist.md`).
+- Remove `ggml-opencl` patches, `src/exec/opencl_card_select.{h,cpp}`, and OpenCL tests in a clean final retirement commit.
+
+---
+
+## 7. Complete OpenCL-to-SYCL Kernel Accounting (109 / 109 `.cl` Files)
+
+Every distinct `.cl` file touched or added across the 439 patches at `45be87ad` (`code`) is assigned to a wave:
+
+| Wave | Count | `.cl` Files | Primary SYCL Mechanism |
+|---|---:|---|---|
+| **MVP 1** (`arcint-writer`) | 23 | `add.cl`, `cpy.cl`, `flash_attn_dpas.cl`, `flash_attn_dpas2.cl`, `flash_attn_f32_f16.cl`, `flash_attn_gqa_dpas.cl`, `gemv_noshuffle_q4_k_f32_32b_trans.cl`, `gemv_noshuffle_q5_k_f32_32b_trans.cl`, `gemv_noshuffle_q6_k_f32_32b_trans.cl`, `get_rows.cl`, `glu.cl`, `mul.cl`, `mul_mm_kq_2d.cl`, `mul_mm_kq_f16.cl`, `mul_mm_kq_few.cl`, `mul_mm_kq_i8.cl`, `mul_mv_kq_q8_1.cl`, `mul_mv_q8_0_f32_flat.cl`, `rms_norm.cl`, `rope_apply_f32.cl`, `scale.cl`, `set_rows.cl`, `silu.cl` *(10 already have stock `ggml-sycl` counterparts to benchmark first)* | Stock `ggml-sycl` where parity holds + `joint_matrix` / `sycl-tla` Xe2 2D block loads for GEMM & FA + aligned-load sub-group DP4A for decode `mmvq` |
+| **MVP 2** (`arcint-agent`) | 15 | `gated_delta_net.cl`, `gated_delta_net_intel.cl`, `gdn_glue_r5g.cl`, `mul_mm_q40_i8_sg8.cl`, `mul_mv_f16_f32_1row.cl`, `mul_mv_f16_f32_l4.cl`, `mul_mv_f32_f32.cl`, `mul_mv_q5_0_f32_flat.cl`, `mul_mv_q8_0_r5g.cl`, `softplus.cl`, `solve_tri.cl`, `ssm_conv.cl`, `top_k.cl`, `top_k_ordered.cl`, `verify_walk.cl` | SYCL `sub_group` shuffles/reductions, SLM staging, `sycl::ext::intel::experimental::grf_size<128>` where GRF-sensitive |
+| **MVP 3** (`arcint-coder` + MoE) | 21 | `add_id.cl`, `gemv_moe_q4_0_f32_ns.cl`, `gemv_moe_q4_1_f32_ns.cl`, `gemv_moe_q4_k_f32_ns.cl`, `gemv_moe_q5_0_f32_ns.cl`, `gemv_moe_q5_1_f32_ns.cl`, `gemv_moe_q5_k_f32_ns.cl`, `gemv_moe_q6_k_f32_ns.cl`, `moe_add_id_glu.cl`, `moe_combine.cl`, `moe_route.cl`, `moe_sort_by_expert.cl`, `mul_mat_id_utils.cl`, `mul_mm_id_i8_2d.cl`, `mul_mm_id_i8_sg8.cl`, `mul_mm_id_q4_0_i8.cl`, `mul_mv_id_f32_f32.cl`, `mul_mv_id_q4_0_f32_8x_flat.cl`, `mul_mv_id_q5_0_f32_8x_flat.cl`, `mul_mv_id_q8_0_f32.cl`, `mul_mv_id_q8_0_f32_flat.cl` | SG8 (A770) & SG16 (Xe2) `joint_matrix` route-packed MoE tiles + sub-group router/sort/combine |
+| **MVP 4** (`arcint-flashnext`) | 7 | `dsv4_hc.cl`, `fwht_f32.cl`, `lightning_indexer.cl`, `mul_mm_few_i8.cl`, `mul_mm_kq_i8_wide.cl`, `mul_mv_iq_q8_1.cl`, `r5a_attn.cl` | SYCL USM host-pinned expert bank + async L0 copy queue + SWAR/local-SLM codebook IQ decode + FWHT sub-group butterfly |
+| **MVP 5** (`arcint-dory2` / loops / DFlash / util) | 22 | `abs.cl`, `argsort.cl`, `clamp.cl`, `concat.cl`, `conv_store.cl`, `depth_mix.cl`, `dflash2_conv.cl`, `dflash_walk.cl`, `div.cl`, `dyn_conv.cl`, `expm1.cl`, `fill.cl`, `loop_control.cl`, `loop_control_small.cl`, `norm_clip.cl`, `repeat.cl`, `sigmoid.cl`, `sqr.cl`, `sqrt.cl`, `sub.cl`, `tanh.cl`, `unary_ext.cl` | Reuse stock `ggml-sycl` for basic elementwise ops; port custom loop-control, DFlash2 grouped causal conv, and nGPT SLERP kernels |
+| **MVP 6** (`arcint-neutrino2` / FV51 / FP4) | 12 | `flash_attn_dec27.cl`, `flash_attn_port.cl`, `fv51_rot_embed.cl`, `fv51_trellis.cl`, `fv51_trellis_i8.cl`, `gemv_moe_mxfp4_f32_ns.cl`, `mul_mm_fv51.cl`, `mul_mm_mxfp4.cl`, `mul_mm_nvfp4.cl`, `mul_mm_nvfp4_i8.cl`, `mul_mv_id_mxfp4_f32.cl`, `mul_mv_id_mxfp4_f32_flat.cl` | Xe2 `joint_matrix` INT8 DPAS + SLM codebook staging (`cb65k`) + route-packed `BM=8` trellis & FP4 dequant tiles |
+| **MVP 7** (VLM / TTS / STT / imggen) | 9 | `conv3d.cl`, `conv3d_f16_f32.cl`, `conv_direct.cl`, `cvt.cl`, `gelu.cl`, `leaky_relu.cl`, `mul_mm_f32_f32_k16.cl`, `mul_mm_f32_f32_l4_lm.cl`, `relu.cl` | SYCL direct conv/conv3d + F32 XMX/TF32 or F32 tiles + stock `ggml-sycl` activations |
+| **Total** | **109** | All 109 `.cl` files accounted for (23 + 15 + 21 + 7 + 22 + 12 + 9 = 109) | |
+
+---
+
+## 8. OpenCL → SYCL Translation Playbook (Intel Xe-HPG & Xe2)
+
+| OpenCL Construct in `arcint` | SYCL / Level Zero Equivalent | Notes / Gotchas |
+|---|---|---|
+| `intel_sub_group_f16_f16_matrix_mad_k16` / INT8 DPAS builtins | `sycl::ext::oneapi::experimental::matrix::joint_matrix_mad` or ESIMD `xmx::dpas` | Validate generated VISA/GEN ISA with `ocloc` / `ZE_ENABLE_TRACING_LAYER` or IGC dump; if `joint_matrix` spills GRFs on a hot tile, drop to ESIMD for that specific kernel. |
+| `intel_sub_group_2d_block_load_*` (Xe2) | `sycl::ext::oneapi::experimental::matrix::joint_matrix_load` / `sycl-tla` `Xe2` block-2D traits / ESIMD `lsc_load_2d` | Gate on Xe2 (`bmg-g21`/`bmg-g31`); keep A770 (`dg2-g10`, no 2D block loads) on SG8/SLM fallback path. |
+| `[[intel::reqd_sub_group_size(16)]]` / `(8)` | `[[sycl::reqd_sub_group_size(16)]]` / `(8)` | Compile separate specializations for A770 (SG8 where needed) and Xe2 (SG16). |
+| `-cl-intel-256-GRF-per-thread` / `GGML_OPENCL_GDN_GRF128` | `sycl::ext::intel::experimental::grf_size<128>` / `<256>` / `grf_size_automatic` compile properties | Explicit per-kernel property — cleaner than OpenCL per-program build strings. |
+| `__local` SLM arrays & `barrier(CLK_LOCAL_MEM_FENCE)` | `sycl::local_accessor` + `sycl::group_barrier(item.get_group())` | Check SLM bank sizing per Xe-core (Xe2 128 KiB SLM) for `cb65k` trellis staging. |
+| `clHostMemAllocINTEL` / `clDeviceMemAllocINTEL` / USM alias | `sycl::malloc_host`, `sycl::malloc_device`, Level Zero `zeMemAlloc*` / virtual memory API (`zeVirtualMemReserve` + `zePhysicalMemCreate`) | Required for MVP 4 expert cache, slot loan, and `arcwell`. |
+| Runtime `clBuildProgram` + `cl-program-cache.cpp` | Ahead-of-time (`-fsycl-targets=spir64_gen -Xs "-device bmg-g21,bmg-g31,dg2-g10"`) + optional SYCLBIN | Eliminates cold-start OpenCL JIT stalls (multi-minute startup noted in `arcint-dory2.service` / `arcint-neutrino2.service`). |
+| `GGML_OPENCL_DEVICES=plat:dev` | `ONEAPI_DEVICE_SELECTOR=level_zero:<idx>` / `ZE_AFFINITY_MASK` resolved from PCI ID via `sycl_card_select` | Never rely on DRM card index or implicit enumeration order. |
+
+---
+
+## 9. Risks & Mitigations
+
+1. **Level Zero loader ABI trap:** Debian's `libze_loader` `1.20.6` segfaults every SYCL binary under oneAPI 2026.1+ (`measured-here`). **Mitigation:** enforce `libze_loader >= 1.34.0` in CMake, `.deb` packaging (`Depends:`), Docker image, and `sycl_card_select` startup guard.
+2. **Compiler & runtime dependency weight:** oneAPI `icpx` + SYCL runtime libs (`libsycl.so`, `libur_loader.so`, `libur_adapter_level_zero.so`) are heavier than `libOpenCL.so`. **Mitigation:** verify minimal runtime-only package dependencies in `contrib/packaging/` during Wave 0/MVP 1, and track whether upstream Clang / AdaptiveCpp can serve as a secondary build path later.
+3. **Register pressure / IGC codegen differences:** SYCL `joint_matrix` passes through SYCL-to-SPIR-V + IGC and can occasionally allocate more GRFs than hand-written OpenCL DPAS `.cl`. **Mitigation:** use explicit `grf_size` properties, inspect IGC spill warnings (`-Xs "-options -ze-opt-large-register-file"` only per-kernel when measured), and fall back to ESIMD for any kernel where `joint_matrix` misses OpenCL's measured throughput ceiling.
+4. **Driver `fdinfo` & VRAM accounting under Level Zero (`xe`):** Confirm in Wave 0/MVP 1 whether Level Zero opens 1 or 2 `xe` DRM clients per process and verify `spill_guard` / `slot_loan` (`DRM_XE_DEVICE_QUERY_MEM_REGIONS`) residency math matches `fdinfo` exactly.
+5. **Dual-maintenance drift during migration:** Keeping 307 OpenCL patches alive while porting to SYCL risks patch conflicts. **Mitigation:** isolate all new SYCL work into `ggml-sycl` patches (`0700+`), freeze new OpenCL-only tuning on `movetosycl`, and periodically rebase/merge `development` into `movetosycl` at wave boundaries.
+
+---
+
+## 10. Current State & Next Actions
+
+- **2026-12-27:** Branch `movetosycl` opened from `development` (`45be87ad`); campaign charter, 109-kernel inventory, and MVP 1–Wave 8 roadmap written.
+- **Immediate next steps (Wave 0 → MVP 1a):**
+  1. Verify oneAPI DPC++ (`icpx`) and `libze_loader >= 1.34.0` availability on the GPU build/test host (currently neither `icpx` nor `libze_loader` is installed on the local dev box checked 2026-12-27; confirm build container / GPU host setup).
+  2. Implement `ARCINT_BACKEND=sycl` CMake option + `src/exec/sycl_card_select.{h,cpp}` + unit tests.
+  3. Build `arcint` with stock `ggml-sycl`, run `test-backend-ops` on B60 (`8086:e211`), and capture the MVP 1a baseline on `arcint-writer` (Cydonia 24B v4.3 Q4_K_M, `q8_0` KV, 98,304 ctx) against OpenCL in the same card window.
