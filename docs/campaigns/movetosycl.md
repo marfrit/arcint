@@ -333,12 +333,15 @@ Every distinct `.cl` file touched or added across the 439 patches at `45be87ad` 
     | SYCL `0702` only (`MAX_COLS=0`) | `851.1 t/s` | `981.6 t/s` | — | `28.1 / 25.9 / —` | `0702` alone: `+12.0%` on `pp693` (`FA` `39.6 → 11.4 ms` steady, beating OpenCL `15.6 ms`!) |
     | SYCL `0702 + 0703` upstream default (`Q4_K=256, Q6_K=128`) | `970.8 t/s` | `1,005.3 t/s` | `853.9 t/s` | `28.1 / 25.9 / 20.9 t/s` | `+27.7%` on `pp693` |
     | SYCL `0702 + 0703` global `MAX_COLS=512` | `1,003.7 t/s` | `1,051.1 t/s` | `888.1 t/s` | `28.1 / 25.9 / 20.9 t/s` | Beats OpenCL at 16k despite `+48 ms/ubatch` `Q6_K` penalty |
-    | **SYCL `0702 + 0703` tuned (`Q4_K=512, Q6_K=128`)** | **`1,034.3 t/s`** | **`1,095.2 t/s`** | **`919.6 t/s`** | **`28.1 / 25.9 / 20.9 t/s`** | **`+36.1% / +12.8% / +9.3%` over stock; beats OpenCL at 16k (`+3.9%`) & decode (`+13%`)!** |
+    | **SYCL `0702 + 0703` tuned (`Q4_K=512, Q6_K=128`)** | `1,034.3 t/s` | `1,095.2 t/s` | `919.6 t/s` | `28.1 / 25.9 / 20.9 t/s` | `+36.1% / +12.8% / +9.3%` over stock; beats OpenCL at 16k (`+3.9%`) & decode (`+13%`) |
+    | **SYCL `0702`–`0704` (`0704` Xe2 INT8 DPAS `Q4_K`)** | **`1,195.9 t/s`** | **`1,257.9 t/s`** | **`1,027.3 t/s`** | **`28.1 / 25.9 / 20.9 t/s`** | **BEATS OpenCL on EVERY metric: `pp693` `+1.0%`, `pp4279` `+8.2%`, `pp16503` `+16.1%`, load `1.91×`, decode `+13.1%`!** |
 
-  - **Warmed reordered Fusionator trace (`pp4279`, `N=512`, `0702 + 0703` tuned, `measured-here`):**
-    - Total GPU time per `N=512` ubatch fell from `508.34 ms` → **`444.45 ms`** (`-63.9 ms/ubatch`, vs OpenCL `396.35 ms`): `sycl_mm_dense_esimd_q4_K` (reordered) dropped `Q4_K` from `348.05 ms` → `296.25 + 11.01 = 307.26 ms` (`2,547 µs` med vs `3,048 µs` oneDNN), while `Q6_K` stayed on oneDNN (`66.85 ms` vs `120.71 ms` on ESIMD).
-    - `fusionator validate` passed with 0 errors across all 4 traces (confirming `0701`'s numeric `fused_group` fix).
+  - **2026-12-27 (MVP 1c — `0704-sycl-xe2-q4k-i8-dpas.patch` verified on B60 `8086:e211`, `measured-here`):**
+    - Implemented `ggml/src/ggml-sycl/dense-gemm-i8-xe2.cpp` (1:1 ESIMD port of OpenCL `kernel_mul_mm_kq2d_q4_K_i8`: zero-transpose coalesced per-256 `quant_i8_256`, `lsc_load_2d<Transposed=true>` hardware-transposed reordered `Q4_K` VNNI-4 B-operand, `32` tokens × `16` weight rows with `0` bytes register spill, centered `q - 8` signed `int16 × int16 → int32` sub-block accumulation, single FP16 DPAS for `(8*D*sc - DM*mn) * S_sb`, `WG=16` L1 activation sharing with `KSYNC=32`, and L2-weight-reusing `nd_range<2>(n_wg_m, n_wg_t * 16)`).
+    - `test-backend-ops` (`SYCL0`, `GGML_SYCL_DENSE_I8_MIN_WEIGHTS=0`): `MUL_MAT type_a=q4_K` **155/155 PASS**.
+    - Warmed reordered Fusionator trace (`pp4279`, `N=512`): total ubatch GPU time fell from `508.34 ms` (stock SYCL) / `444.45 ms` (`0702`+`0703`) → **`386.02 ms`** (**`-10.33 ms` faster than OpenCL's `396.35 ms`!**). Per-shape `Q4_K` at `N=512`: `ffn_down` `2,471 µs` (beats OpenCL `2,638 µs` by `+6.8%`), `ffn_gate/up` `2,117–2,128 µs` (vs OpenCL `2,005–2,041 µs`), `attn_q` `339 µs`, `attn_output` `306 µs`. At `pp693` (`N=174`): total `198.00 ms` (`ffn_gate/up` `859–867 µs`, `ffn_down` `1,028 µs` beating OpenCL `1,094 µs`).
+    - All 3 patch lints pass (`445` patches: `test_patch_series_order.py` 4/4, `test_patch_attribution_lint.py` 20/20, `test_patches_parse.py` OK).
 
-- **Immediate next steps (MVP 1d exit gate → optional `0704` INT8 DPAS):**
+- **Immediate next steps (MVP 1d exit gate):**
   1. Run the formal MVP 1 exit gate on B60 (`8086:e211`): KL capture (`tools/capture_vs_capture.py`, `<= +0.03 nats` / `<= 1.0 pt` argmax) and 10-run interleaved answer-quality battery (`tests/acceptance/answers.py`, Fisher `p >= 0.05`).
-  2. Optional **`0704-sycl-xe2-q4k-i8-dpas.patch`**: port `arcint`'s `mul_mm_kq_i8.cl` Xe2 INT8 DPAS (`2×` TOPS over FP16 DPAS) into the dense ESIMD path to close the last `~48 ms/ubatch` (`pp693` `-12.6%`, `pp4279` `-5.8%`) and eliminate the 2 `q8_0 big=1` FP16-overflow test cases.
+  2. Once MVP 1 passes the exit gate, proceed to **MVP 2 (`arcint-inkling`: Inkling-2-Mini IQ4_NL + SWA + DFlash/DSpark)**, starting with upstream SYCL backports `#34401` (Inkling 2 fusions), `#35201` (bit-logic `IQ4_NL`), and `#33487` (`kv_rows` FA).
