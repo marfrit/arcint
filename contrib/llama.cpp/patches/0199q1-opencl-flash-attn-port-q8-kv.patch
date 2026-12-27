@@ -93,8 +93,15 @@ index d93264f5b..8b3067743 100644
  
  // THE decision whether the port serves an op that carries its sources. supports_op and the
  // launch both call this, and neither has a rule of its own: the pure gate on the op
-@@ -16800,22 +16805,31 @@ static bool ggml_cl_port_decide(ggml_backend_opencl_context * backend_ctx, const
+@@ -16800,29 +16805,38 @@ static bool ggml_cl_port_decide(ggml_backend_opencl_context * backend_ctx, const
                           backend_ctx->gpu_family == INTEL, why)) {
+         return false;
+     }
+     // A770 (Alchemist, sg8) has no cl_intel_subgroup_2d_block_io: the port kernel's
+     // __builtin_IB_subgroup_block_read_* builtins fault (CL_OUT_OF_HOST_MEMORY) there.
+     // Xe2 only, as in 0000-01's has_intel_dpas && has_intel_2d_block && !sg8 gate.
+     if (!backend_ctx->has_intel_2d_block) {
+         *why = "no-2d-block";
          return false;
      }
 -    if (ggml_cl_port_kernel(backend_ctx) == nullptr || backend_ctx->kernel_fa_port_q16 == nullptr) {
