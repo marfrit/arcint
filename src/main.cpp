@@ -208,6 +208,14 @@ int main(int argc, char** argv) {
     ctx.responses = std::make_shared<lgc::api::ResponseStore>(lgc::api::ResponseStore::Limits{
         cfg.responses_store_entries, static_cast<uint64_t>(cfg.responses_store_bytes),
         cfg.responses_store_ttl_s});
+    if (!cfg.responses_dir.empty()) {
+        ctx.responses->set_persist_dir(cfg.responses_dir);
+        const int loaded = ctx.responses->load_persisted_snapshots();
+        if (loaded > 0) {
+            lgc::log::info("load", "restored %d persisted response snapshot%s from %s",
+                           loaded, loaded == 1 ? "" : "s", cfg.responses_dir.c_str());
+        }
+    }
     // named lanes: a pool each, admitting by name
     std::vector<std::unique_ptr<lgc::api::SlotPool>> lane_pools;
     ctx.lanes = lgc::api::make_lanes(cfg, lane_pools);

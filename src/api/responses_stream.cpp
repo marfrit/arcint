@@ -578,6 +578,14 @@ private:
         const bool stored = will_remember(*ctx_, resp_) && out.complete;
         json ext = resource.contains("arcint") && resource["arcint"].is_object() ? resource["arcint"]
                                                                                  : json::object();
+        if (req_.has_session) {
+            ext["v"]       = 1;
+            ext["session"] = req_.session;
+        }
+        if (req_.has_priority) {
+            ext["v"]        = 1;
+            ext["priority"] = req_.priority;
+        }
 #if ARCINT_OUTIDS_RED == 10
         add_output_ids(ext, req_, out, stored, /*with_array=*/false);   // red case 10 (M-j)
 #else

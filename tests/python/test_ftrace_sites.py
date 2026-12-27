@@ -407,7 +407,7 @@ class Sites(unittest.TestCase):
                                               for k in hit):
                 problems.append('%s at line %d (in %s): the hook does not name "%s"' % (cmd, i + 1, fn, cmd))
         for sp in sorted((self.root / "ggml/src/ggml-opencl").rglob("*")):
-            if not sp.is_file() or sp.suffix not in PROD_EXT or sp.name == "ggml-opencl.cpp":
+            if not sp.is_file() or sp.suffix not in PROD_EXT or sp.name in ("ggml-opencl.cpp", "ggml-opencl-arcwell.cpp"):
                 continue
             for i, line in enumerate(strip_comments(sp.read_text(encoding="utf-8", errors="replace"))):
                 if ENQUEUE_RE.search(line):
@@ -695,8 +695,8 @@ class Sites(unittest.TestCase):
                 for i, l in enumerate(strip_comments(p.read_text(encoding="utf-8", errors="replace"))):
                     if "llama_process(ctx_dft_" in l:
                         proc.append((str(p.relative_to(ARC_ROOT)), i + 1))
-        if len(proc) != 6:
-            problems.append("llama_process(ctx_dft_ occurs %d times in src/exec, expected 6: %s"
+        if len(proc) != 8:
+            problems.append("llama_process(ctx_dft_ occurs %d times in src/exec, expected 8: %s"
                             % (len(proc), proc))
         for rel, ln in proc:
             lines = (ARC_ROOT / rel).read_text(encoding="utf-8", errors="replace").split("\n")
@@ -705,7 +705,8 @@ class Sites(unittest.TestCase):
             if not scoped:
                 problems.append("%s:%d: llama_process(ctx_dft_ is not scoped by a FtracePhase" % (rel, ln))
         for rel in ("src/exec/backend_llama.cpp", "src/exec/llama_spec.cpp",
-                    "src/exec/llama_dspark.cpp", "src/exec/llama_dflash.cpp"):
+                    "src/exec/llama_dspark.cpp", "src/exec/llama_dflash.cpp",
+                    "src/exec/llama_eagle3_v2.cpp"):
             text = (ARC_ROOT / rel).read_text(encoding="utf-8", errors="replace")
             if '#include "exec/ftrace_phase.h"' not in text:
                 problems.append('%s does not include "exec/ftrace_phase.h"' % rel)

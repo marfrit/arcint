@@ -62,7 +62,8 @@ public:
     // the slot is taken and cleared where it is released, which is the only
     // place either happens — a route cannot leave the previous request's id
     // behind. Empty: nothing is bound, and /slots reports no id for the slot.
-    Lease acquire_for(double timeout_seconds, std::string_view request_id = {});
+    Lease acquire_for(double timeout_seconds, std::string_view request_id = {},
+                      bool prefer_back = false);
     // Non-blocking, for a continuation's slot affinity: index < 0 = invalid, 0
     // = taken, else the lease. Never waits and never picks another index.
     Lease try_acquire(int index, std::string_view request_id = {});
@@ -199,7 +200,8 @@ nlohmann::json loop_guard_json(const GenerationStats& stats);
 // `request_id` is the id this request is answered with; it is bound to the slot
 // for the life of the lease (GET /slots reports it for a busy slot).
 std::optional<HttpResult> acquire_slot(const Context& ctx, SlotPool::Lease& out,
-                                       std::string_view request_id = {});
+                                       std::string_view request_id = {},
+                                       bool prefer_back = false);
 // The same for a request resolved to `lane` (resolve_lane; -1: no named
 // lanes). `slot` is the backend sequence to generate on: the lease's index
 // without named lanes, the lane's own sequence with them. A busy lane is
@@ -207,7 +209,8 @@ std::optional<HttpResult> acquire_slot(const Context& ctx, SlotPool::Lease& out,
 // taken instead.
 std::optional<HttpResult> acquire_slot(const Context& ctx, int lane, SlotPool::Lease& out,
                                        int& slot, int affinity_slot = -1,
-                                       std::string_view request_id = {});
+                                       std::string_view request_id = {},
+                                       bool prefer_back = false);
 
 nlohmann::json health(const Context& ctx);
 nlohmann::json props(const Context& ctx);
@@ -330,7 +333,8 @@ struct PromptFit {
 };
 std::optional<HttpResult> prepare_from_chat(const Context& ctx, ChatRequest req,
                                             PreparedChat& out,
-                                            const PromptFit* fit = nullptr);
+                                            const PromptFit* fit = nullptr,
+                                            const std::vector<int>* explicit_prompt_ids = nullptr);
 std::optional<HttpResult> prepare_completion(const Context& ctx, const nlohmann::json& body,
                                              PreparedCompletion& out);
 // /v1/audio/speech: the availability refusals ("this build has no TTS", no

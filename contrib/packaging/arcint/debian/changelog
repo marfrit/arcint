@@ -1,3 +1,24 @@
+arcint (2.0.1-1) trixie; urgency=medium
+
+  * PERF (Neutrino-2 FV51 + EAGLE-3 v2, patches 0623/0624/0625): Fusionator-
+    and ocloc-guided Intel Xe2 optimization sprint: cb65k L2 LUT, F16
+    LOOP_CONTROL (0 downgrades), coalesced SG16 R51 rotation (hsz=128/256/1024),
+    SLM LUT raw NF M=1, opt-in 128-GRF LSC d32x8t SG16 INT8 DPAS kernels for
+    NF3/4/5 + trellis + exact LM Tier 3 (422 GB/s) + auto-sized VRAM MoE INT8
+    cache (GGML_OPENCL_FV51_I8=0|1|2|3, 393 GB/s), interleaved moe_combine
+    fusion (-303 launches/tok), 1D concat fast path, and EAGLE-3 v2 GPU tensor
+    placement (-30.5 ms/verify). Measured on Arc Pro B60: M=1 9.0 -> 34.8 t/s,
+    EAGLE-3 v2 9.1 -> 69.7 t/s (verify 342 -> 48.5 ms), 8.4K prefill 89 ->
+    1,250 pp t/s, 0 downgrades, exact greedy parity.
+  * NEW (Responses API): --responses-dir persistence, session/priority KV
+    preservation (with preserve_kv prefill step() fix), input_ids, and explicit
+    KV snapshots.
+  * FIX (build & tests): -Werror build-deb.sh cleanliness and synced ctest -L
+    unit gates including all 13 FV51 host-replay suites (117/117 pass, 440/440
+    patches clean on 74e7f44).
+
+ -- Markus Fritsche <mfritsche@reauktion.de>  Sun, 27 Dec 2026 02:40:00 +0100
+
 arcint (2.0.0-1) trixie; urgency=medium
 
   * NEW (architectures): Dory 2.0 4B (`dory2`, rectangular GDN S_K=64/S_V=32,

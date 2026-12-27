@@ -142,7 +142,8 @@ TEST(qwen4_template_tool_calls_and_results_reordered) {
     req.messages.push_back({"tool", "12 C", {}, "", "call_1", {}, {}});
     req.tools.push_back({"get_weather", "Current weather for a city",
                          nlohmann::json::parse(R"({"type":"object","properties":{"city":{"type":"string"}},)"
-                                               R"("required":["city"]})")});
+                                               R"("required":["city"]})"),
+                         {}});
     CHECK_EQ(render(req),
              expand(
                  "@S@system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to "
@@ -549,7 +550,8 @@ ChatRequest preserve_tools(bool preserve, bool loop_open) {
     }
     req.tools.push_back({"get_weather", "Current weather for a city",
                          nlohmann::json::parse(R"({"type":"object","properties":{"city":{"type":"string"}},)"
-                                               R"("required":["city"]})")});
+                                               R"("required":["city"]})"),
+                         {}});
     req.preserve_thinking     = preserve;
     req.has_preserve_thinking = true;
     return req;

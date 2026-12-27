@@ -81,7 +81,7 @@ std::optional<HttpResult> refuse_images(const ChatRequest& req) {
 // so the count has to as well; otherwise /tokenize reports one token fewer than
 // the generation's usage. The count is the final vector's size.
 HttpResult count_result(const Context& ctx, const GenerationInput& in, bool with_pieces) {
-    std::vector<int> ids = in.prompt_ids_text;
+    std::vector<int> ids = !in.prompt_ids.empty() ? in.prompt_ids : in.prompt_ids_text;
     Tokenizer&       tok = ctx.backend->tokenizer();
     const int        bos = tok.bos_id();
     const bool       add_bos = ctx.backend->template_caps().value("add_bos", false);
@@ -131,8 +131,10 @@ HttpResult tokenize_request(const Context& ctx, const json& body) {
     // 3. a Responses body: the same prepare the Responses route calls, but a
     //    count is not a turn -- a 4xx here must not evict the referenced
     //    stored entry (the count path is how a client asks whether the next
-    //    turn fits).
-    if (body.contains("input")) {
+    //    turn fits). Also accepts Responses bodies with arcint.input_ids.
+    if (body.contains("input") ||
+        (body.contains("arcint") && body["arcint"].is_object() &&
+         body["arcint"].contains("input_ids"))) {
         ResponseRequest req;
         if (auto err = parse_response_request(body, req)) return *err;
         if (auto err = refuse_images(req.chat)) return *err;   // the new input

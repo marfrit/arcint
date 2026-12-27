@@ -2374,6 +2374,50 @@ public:
             out[static_cast<size_t>(s)] = static_cast<int>(llama_memory_seq_pos_max(mem, s)) + 1;
         return out;
     }
+
+    bool capture_slot_state(int slot, const std::vector<int>& expected_tokens,
+                            std::vector<uint8_t>& out,
+                            std::vector<int>& captured_tokens) override {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (ctx_ == nullptr || slot < 0 || slot >= lanes_ || expected_tokens.empty()) return false;
+        const auto& have = slot_tokens_[static_cast<size_t>(slot)];
+        if (have.empty()) return false;
+        // The slot's tokens may have an engine-prepended BOS when add_bos is on,
+        // and may be 1 token shorter than prompt+output when a stop string ended
+        // the turn before decoding the last emitted token.
+        size_t offset = 0;
+        const llama_token bos = vocab_ ? llama_vocab_bos(vocab_) : LLAMA_TOKEN_NULL;
+        if (vocab_ && llama_vocab_get_add_bos(vocab_) && bos != LLAMA_TOKEN_NULL &&
+            have.front() == bos && expected_tokens.front() != bos) {
+            offset = 1;
+        }
+        const size_t have_body = have.size() >= offset ? have.size() - offset : 0;
+        const size_t min_body  = expected_tokens.size() > 1 ? expected_tokens.size() - 1 : expected_tokens.size();
+        if (have_body < min_body) return false;
+        const size_t cmp_len = std::min(have_body, expected_tokens.size());
+        if (!std::equal(expected_tokens.begin(),
+                        expected_tokens.begin() + static_cast<long>(cmp_len),
+                        have.begin() + static_cast<long>(offset))) {
+            return false;
+        }
+        const size_t sz = llama_state_seq_get_size(ctx_, slot);
+        // Cap at 2 GiB so a huge full-context FP16 KV cannot OOM the host.
+        static constexpr size_t kMaxSnapshotBytes = 2ull << 30;
+        if (sz == 0 || sz > kMaxSnapshotBytes) return false;
+        out.resize(sz);
+        if (llama_state_seq_get_data(ctx_, out.data(), sz, slot) != sz) {
+            out.clear();
+            return false;
+        }
+        captured_tokens = have;
+        return true;
+    }
+
+    bool restore_slot_state(int slot, const std::vector<int>& tokens,
+                            const std::vector<uint8_t>& state) override {
+        std::lock_guard<std::mutex> lk(mu_);
+        return restore_slot_state_locked(slot, tokens, state);
+    }
 #ifdef ARCINT_LLAMA_SLOT_LOAN
     // /props reads this under the context's lock: "off"/"armed"/"out"/"poisoned"/
     // "broken". A poisoned or broken state exits the process (patch 0068's
@@ -2566,10 +2610,22 @@ public:
         std::vector<int>&  have = slot_tokens_[static_cast<size_t>(seq)];
         std::vector<float> logits(n_vocab_);
 
+        // arcint.priority == "background": preserve the lane's interactive KV
+        // state, token list, and checkpoints across this background turn.
+        PreserveKvGuard preserve_kv(*this, seq, in.preserve_kv);
+
         // ------------------------------------------------------------ prefill
         const auto t_prefill = clock_type::now();
         {
             std::lock_guard<std::mutex> lk(mu_);
+            preserve_kv.capture_locked();
+            if (!in.preserve_kv && in.cache_prompt && in.restore_kv_state &&
+                !in.restore_kv_state->empty() && !in.restore_kv_tokens.empty()) {
+                const size_t cur_common = kv_prefix_common(have, prompt, prompt.size(), true);
+                if (cur_common < in.restore_kv_tokens.size()) {
+                    restore_slot_state_locked(seq, in.restore_kv_tokens, *in.restore_kv_state);
+                }
+            }
 #ifdef ARCINT_LLAMA_SLOT_LOAN
             // A previous request's scope failed and left a loan out: its slots
             // are not the file's, so answer no request until the operator
@@ -3479,12 +3535,27 @@ private:
         std::vector<int>&  have = slot_tokens_[static_cast<size_t>(seq)];
         std::vector<float> rows;   // the verified rows' logits
 
+        // arcint.priority == "background": preserve the lane's interactive KV
+        // state, token list, and checkpoints across this background turn.
+        PreserveKvGuard preserve_kv(*this, seq, in.preserve_kv);
+
         // ------------------------------------------------------------ prefill
         // All but the last prompt token: the loop below starts from it.
         const auto   t_prefill = clock_type::now();
         const size_t n_pre     = prompt.size() - 1;
         {
             std::lock_guard<std::mutex> lk(mu_);
+            preserve_kv.capture_locked();
+            if (!in.preserve_kv && in.cache_prompt && in.restore_kv_state &&
+                !in.restore_kv_state->empty() && !in.restore_kv_tokens.empty()) {
+                const size_t cur_common = kv_prefix_common(have, prompt, n_pre, true);
+                if (cur_common < in.restore_kv_tokens.size()) {
+                    if (restore_slot_state_locked(seq, in.restore_kv_tokens, *in.restore_kv_state) &&
+                        spec_) {
+                        spec_->seq_rm(seq, 0);
+                    }
+                }
+            }
 #ifdef ARCINT_LLAMA_SLOT_LOAN
             // as generate(): a loan left out refuses the request, read under mu_
             if (!slot_loan::request_start_ok(llama_context_slot_loan_out(ctx_)))
@@ -3630,11 +3701,18 @@ private:
                 // (llama.cpp's server drafts and batches its slots the same way);
                 // the rows leave the context under the lock, before another
                 // decode overwrites them
-                StepReq req{ seq, id_last, have.size(), n_max, &draft, &batch, &rows, &probs,
-                             false, 0, 0.0, 0.0, false, 0, {}, {} };
-                req.topk   = use_topk && n_max > 0;   // a one-row verify has no top-k graph result
-                req.topk_k = topk_k;
-                req.vwalk  = use_vwalk && n_max > 0 && sampler.hint_eligible();   // a one-row verify is a plain decode
+                StepReq req;
+                req.seq     = seq;
+                req.id_last = id_last;
+                req.pos     = have.size();
+                req.n_max   = n_max;
+                req.draft   = &draft;
+                req.batch   = &batch;
+                req.rows    = &rows;
+                req.probs   = &probs;
+                req.topk    = use_topk && n_max > 0;   // a one-row verify has no top-k graph result
+                req.topk_k  = topk_k;
+                req.vwalk   = use_vwalk && n_max > 0 && sampler.hint_eligible();   // a one-row verify is a plain decode
                 if (step_combined(req) != 0) throw std::runtime_error("llama_decode failed during verify");
                 stats.draft_propose_seconds += req.t_propose;
                 stats.draft_verify_seconds += req.t_verify;
@@ -3961,7 +4039,7 @@ private:
             // lane for its whole remaining run after the client has left.
             if (stop_requested(in) || (in.peer_alive && !in.peer_alive())) return false;
             size_t e = at;
-            if (step(at, list.empty(), newest(), e)) save_ckpt_locked(seq, at);
+            if (step(at, list.empty(), newest(), e) && !in.preserve_kv) save_ckpt_locked(seq, at);
             const FtracePhase ftp(GGML_FTRACE_PHASE_PREFILL);
             if (!decode(prompt.data() + at, e - at, at))
                 throw std::runtime_error("llama_decode failed during prefill");
@@ -4058,6 +4136,87 @@ private:
         auto& list = ckpts_[static_cast<size_t>(seq)];
         while (!list.empty() && list.back().n_tokens > n) list.pop_back();
     }
+
+    // Restores a full sequence KV snapshot onto `seq` (caller holds mu_).
+    bool restore_slot_state_locked(int seq, const std::vector<int>& tokens,
+                                   const std::vector<uint8_t>& state) {
+        if (ctx_ == nullptr || seq < 0 || seq >= lanes_ || tokens.empty() || state.empty())
+            return false;
+        llama_memory_t mem = llama_get_memory(ctx_);
+        llama_memory_seq_rm(mem, seq, -1, -1);
+        if (llama_state_seq_set_data(ctx_, state.data(), state.size(), seq) != state.size()) {
+            llama_memory_seq_rm(mem, seq, -1, -1);
+            slot_tokens_[static_cast<size_t>(seq)].clear();
+            ckpts_[static_cast<size_t>(seq)].clear();
+            log::warn("slot", "lane %d: restoring KV snapshot (%zu bytes) failed", seq, state.size());
+            return false;
+        }
+        slot_tokens_[static_cast<size_t>(seq)] = tokens;
+        ckpts_[static_cast<size_t>(seq)].clear();
+        log::info("slot", "lane %d: restored KV snapshot (%zu tokens, %.1f MiB)", seq,
+                  tokens.size(), static_cast<double>(state.size()) / (1u << 20));
+        return true;
+    }
+
+    // RAII guard for arcint.priority == "background": saves the lane's KV,
+    // token history, and checkpoints before a background turn and restores them
+    // unconditionally on exit so interactive sessions keep their warm KV cache.
+    struct PreserveKvGuard {
+        LlamaBackend&           self;
+        int                     seq;
+        bool                    enabled;
+        bool                    captured = false;
+        std::vector<uint8_t>    saved_kv;
+        std::vector<int>        saved_tokens;
+        std::vector<Checkpoint> saved_ckpts;
+
+        PreserveKvGuard(LlamaBackend& s, int q, bool en) : self(s), seq(q), enabled(en) {}
+
+        void capture_locked() {
+            if (!enabled || self.ctx_ == nullptr || seq < 0 || seq >= self.lanes_) return;
+            const auto& have = self.slot_tokens_[static_cast<size_t>(seq)];
+            if (have.empty()) return;
+            const size_t sz = llama_state_seq_get_size(self.ctx_, seq);
+            static constexpr size_t kMaxPreserveBytes = 2ull << 30;
+            if (sz == 0 || sz > kMaxPreserveBytes) {
+                log::verbose("slot", "lane %d: background preserve_kv skipped (state %zu bytes)",
+                             seq, sz);
+                return;
+            }
+            saved_kv.resize(sz);
+            if (llama_state_seq_get_data(self.ctx_, saved_kv.data(), sz, seq) != sz) {
+                saved_kv.clear();
+                return;
+            }
+            saved_tokens = have;
+            saved_ckpts  = self.ckpts_[static_cast<size_t>(seq)];
+            captured     = true;
+            log::verbose("slot", "lane %d: saved interactive KV (%zu tokens, %.1f MiB) for background turn",
+                         seq, saved_tokens.size(), static_cast<double>(sz) / (1u << 20));
+        }
+
+        ~PreserveKvGuard() {
+            if (!captured || self.ctx_ == nullptr) return;
+            try {
+                std::lock_guard<std::mutex> lk(self.mu_);
+                llama_memory_t mem = llama_get_memory(self.ctx_);
+                llama_memory_seq_rm(mem, seq, -1, -1);
+                if (llama_state_seq_set_data(self.ctx_, saved_kv.data(), saved_kv.size(), seq) ==
+                    saved_kv.size()) {
+                    self.slot_tokens_[static_cast<size_t>(seq)] = std::move(saved_tokens);
+                    self.ckpts_[static_cast<size_t>(seq)]       = std::move(saved_ckpts);
+                    if (self.spec_) self.spec_->seq_rm(seq, 0);
+                    log::verbose("slot", "lane %d: restored interactive KV after background turn", seq);
+                } else {
+                    llama_memory_seq_rm(mem, seq, -1, -1);
+                    self.slot_tokens_[static_cast<size_t>(seq)].clear();
+                    self.ckpts_[static_cast<size_t>(seq)].clear();
+                    log::warn("slot", "lane %d: failed to restore interactive KV after background turn", seq);
+                }
+            } catch (...) {
+            }
+        }
+    };
 
     bool is_stop(const SamplerParams& sp, int tok) const {
         if (!sp.ignore_eos && llama_vocab_is_eog(vocab_, tok)) return true;

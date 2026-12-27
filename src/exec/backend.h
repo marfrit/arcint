@@ -383,6 +383,14 @@ struct GenerationInput {
     // reuse and no checkpoint resume. KV kept after the full prefill is still
     // available to a later request that allows reuse.
     bool cache_prompt = true;
+    // arcint.priority == "background": preserve the slot's existing KV state,
+    // token history, and checkpoints around this turn so background requests
+    // (naming, compaction, summaries) never evict an active interactive session.
+    bool preserve_kv = false;
+    // Optional captured KV snapshot to restore onto the slot before prefix
+    // matching (when the slot no longer holds the referenced response's tokens).
+    std::shared_ptr<const std::vector<uint8_t>> restore_kv_state;
+    std::vector<int>                            restore_kv_tokens;
     // When non-empty, THESE are the prompt and `prompt` is not tokenised
     // (CompletionRequest::prompt_ids; the KLD gate's replay of the reference
     // capture's token windows).
@@ -672,7 +680,25 @@ public:
     // backend has nothing to report.
     virtual std::vector<int> kv_positions() const { return {}; }
 
-    // One enrolled voice's waveform for `in.text` (docs/milestone-1.2.0.md A4).
+    // Explicit snapshot capture/restore for a slot's KV sequence state.
+    // capture_slot_state succeeds when `slot` currently holds `expected_tokens`
+    // (allowing an engine-prepended BOS or a 1-token stop-string tail) and
+    // copies the serialized sequence state into `out` and the exact slot token
+    // vector into `captured_tokens`.
+    // restore_slot_state loads a previously captured state back into `slot`.
+    virtual bool capture_slot_state(int slot, const std::vector<int>& expected_tokens,
+                                    std::vector<uint8_t>& out,
+                                    std::vector<int>& captured_tokens) {
+        (void)slot; (void)expected_tokens; (void)out; (void)captured_tokens;
+        return false;
+    }
+    virtual bool restore_slot_state(int slot, const std::vector<int>& tokens,
+                                    const std::vector<uint8_t>& state) {
+        (void)slot; (void)tokens; (void)state;
+        return false;
+    }
+
+    // One enrolled voice's waveform for `in.text` (docs/speech-service.md).
     // `slot` is the lane. On success `wav` holds the container's bytes and
     // `error` is empty; on refusal or failure `error` says why and `wav` is
     // untouched. The container is named by the request's response_format

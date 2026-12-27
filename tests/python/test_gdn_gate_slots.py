@@ -106,7 +106,11 @@ class GdnGateSlots(unittest.TestCase):
         base = self.t[DELTA_BASE]
         site = base.split("ggml_gated_delta_net_ext(ctx0, q, k, v, g, b, s, nullptr, nullptr, nullptr, nullptr, false);", 1)
         self.assertEqual(len(site), 2, "the gathered node is built without pending inputs")
-        self.assertTrue(site[1].lstrip().startswith("gdn_keep_gating_inputs(result, g, b);"))
+        after = site[1].lstrip()
+        self.assertTrue(
+            after.startswith("gdn_keep_gating_inputs(result, g, b);")
+            or (after.startswith("if (S_k == S_v) {") and "gdn_keep_gating_inputs(result, g, b);" in after.split("}", 1)[0])
+        )
 
     def test_cpu_selects_by_mode(self):
         t = self.t[CPU_OPS]

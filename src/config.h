@@ -369,6 +369,9 @@ struct Config {
     int responses_store_entries = 32;
     int responses_store_bytes   = 16 * 1024 * 1024;
     int responses_store_ttl_s   = 24 * 60 * 60;
+    // --responses-dir DIR: optional directory for persisting pinned /v1/responses
+    // snapshots across restarts (metadata JSON + optional KV blob). Empty: in-memory only.
+    std::string responses_dir;
 
     // Prefill chunk in tokens (llama.cpp's n_batch), 0 = the default 2048.
     // Bounding the chunk bounds activation memory, which is how deep context

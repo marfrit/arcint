@@ -18,6 +18,22 @@ plugin patch series, its patch level part of the package version (`+p1` …
 was retired in 0.8.0. Citations "DESIGN §x" in the entries before 0.8.0
 point into `DESIGN.md` at the tag `openvino-history` (`docs/history.md`).
 
+## 2.0.1 — 2026-12-27
+
+PERF (Neutrino-2 FV51 + EAGLE-3 v2 on Intel Xe2, patches 0623/0624/0625):
+- **Fusionator- and `ocloc disasm`-guided Xe2 kernel optimization sprint** taking Neutrino-2 FV51 on Arc Pro B60 (32K ctx, KV `q8_0:q4_0`, 0 downgrades, 0 CPU placements, 1/1 graph splits, 2.8K needle `hit=True`, exact EAGLE-3 greedy parity, `FV51-I8-CHECK` max NMSE `3.63e-5`):
+  - **Default (`GGML_OPENCL_FV51_I8=0`, exact F32):** SLM LUT raw NF `M=1` (`a0=0`), `cb65k` L2 LUT (256 KB), F16 `LOOP_CONTROL` (eliminating 144 DOWNGRADE fallbacks/token), coalesced multi-WG SG16 R51 rotation (`hsz=128/256/1024`), interleaved `moe_combine` fusion (collapsing 48 MUL + 336 ADD into 48 fused launches), and 1D concat fast path (`2.54 → 0.012 ms`) raise default `M=1` decode from `~9.0 t/s` (`0620`) / `15.6 t/s` (`0623`) to **`19.1 t/s`** (+22% over `0623`, 2.1× over `0620`).
+  - **Opt-in lean INT8 DPAS (`GGML_OPENCL_FV51_I8=2`, ~7.7 GiB VRAM):** adds coalesced SG16 trellis shadow repack, one-time SG16 INT8 NF3/4/5 repack + LSC `d32x8t` block-read DPAS kernels (`128-GRF`, `0` spills across all 11 kernels), and exact SG16 INT8 LM Tier 3 cache (`234 MiB`, `422 GB/s` = 95.2% B60 roofline): **`29.4 t/s`** `M=1` decode, **`49.5 t/s`** EAGLE-3 v2 (`d=4`, `vw=1`, verify `65.5–72.5 ms`), **`985.5 pp t/s`** 8.7K prefill.
+  - **Opt-in auto-sized MoE INT8 cache (`GGML_OPENCL_FV51_I8=3`):** caches exact decoded SG16 INT8 MoE experts up to `CL_DEVICE_GLOBAL_MEM_SIZE - 8 GiB` (loop-core → `gate_up` → `down` priority; 15+ layers on 24 GB B60, all 24/24 layers on 32 GB B70; `393 GB/s` = 88.5% B60 roofline): **`34.7–34.8 t/s`** `M=1` decode (**3.9×** over `0620`), **`69.7 t/s`** EAGLE-3 v2 (`d=4`, `vw=1`, `79.5%` accept / `4.03 tok/verify`, verify **`48.5–49.1 ms`**, **7.0×** faster verify), **`1,108–1,250 pp t/s`** 8.4K–8.7K prefill (**~14–20×** over `0620`/`0623`), **`933–1,436 pp t/s`** 28.8K–30K prefill.
+  - **EAGLE-3 v2 GPU tensor placement (`src/llama-arch.cpp`):** moves 5 global `eagle3_v2` tensors (`TAP_NORM`, `FUSE_CH`, `STEP_BIAS`, `GATE_TGT`, `INPUT_DFLARE_NORM`) from `LLM_TENSOR_LAYER_INPUT` (CPU) to `LLM_TENSOR_LAYER_OUTPUT` (GPU VRAM), eliminating a `72.35 MiB` CPU compute buffer and `72.00 MiB` GPU→CPU PCIe copy per `inject()` call (`ctx_other` `6,746 → 296 us`, `-30.5 ms/verify`).
+
+NEW (API & persistence):
+- **Responses API session/priority KV preservation, `input_ids`, and explicit snapshots (`--responses-dir`):** adds on-disk response persistence, priority/session KV lane preservation (`preserve_kv`), raw `input_ids` support, and explicit KV snapshot endpoints, plus `backend_llama` fix so `preserve_kv=true` never short-circuits prefill `step()`.
+
+FIX (build & CI gates):
+- Fixed `-Werror=missing-field-initializers` and unused-function warnings for `build-deb.sh` (`8731ee7b`).
+- Synced `ctest -L unit` gates with 2.0.0/2.0.1 ops (`572afdb7`) and `tests/test_opencl_fv51.cpp` with all 13 Pass 1–6 FV51 host-replay suites (`117/117` unit tests pass, `440/440` patches apply cleanly on `74e7f44`).
+
 ## 2.0.0 — 2026-12-26
 
 NEW (architectures, B60 card-verified):

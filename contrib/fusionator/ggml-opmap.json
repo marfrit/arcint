@@ -483,6 +483,21 @@
   },
   "QKV_FUSE": {
    "class": "contraction"
+  },
+  "DFLASH2_CONV": {
+   "class": "contraction"
+  },
+  "FV51_ROT": {
+   "class": "opaque"
+  },
+  "FV51_EMBED": {
+   "class": "gather"
+  },
+  "FV51_TRELLIS_MM": {
+   "class": "contraction"
+  },
+  "FV51_TRELLIS_MM_ID": {
+   "class": "contraction"
   }
  }
 }

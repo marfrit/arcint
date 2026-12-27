@@ -250,6 +250,8 @@ std::string usage_text() {
         "  --responses-store-bytes B    retained bytes per lane (default: 16777216);\n"
         "                            0 disables the byte bound\n"
         "  --responses-store-ttl S      entry TTL in seconds (default: 86400)\n"
+        "  --responses-dir DIR          directory for persisted /v1/responses snapshots\n"
+        "                               (optional; empty keeps snapshots in memory only)\n"
         "\n"
         "memory\n"
         "  --n-ctx N                 context length (default: the model's trained\n"
@@ -1071,6 +1073,9 @@ ArgParse parse_args(int argc, char** argv, Config& cfg) {
             if (!value(v) || !parse_int(v, cfg.responses_store_ttl_s)) {
                 return fail("--responses-store-ttl needs an integer (seconds)");
             }
+        } else if (arg == "--responses-dir") {
+            if (!value(v) || v.empty()) return fail("--responses-dir needs a directory path");
+            cfg.responses_dir = std::string(v);
         } else if (arg == "--stub-delay-ms") {
             if (!value(v) || !parse_int(v, cfg.stub_delay_ms)) {
                 return fail("--stub-delay-ms needs an integer");
