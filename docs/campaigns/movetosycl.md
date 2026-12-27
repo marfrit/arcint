@@ -266,25 +266,25 @@ Every distinct `.cl` file touched or added across the 439 patches at `45be87ad` 
   - Card: Arc Pro B60 (`8086:e211`, 24 GiB, driver `libze-intel-gpu1 26.27.39122.11-0`, `libze1 1.20.6-1`, oneAPI `2026.1.1`, ZFS ARC `4.11 GiB`).
   - Binaries: OpenCL `arcint 2.0.0-1` (`572afdb7`, sha256 `3e243d635cf8...`) vs SYCL AOT `bmg-g21` `arcint 2.0.1` (`10c93df7`, sha256 `c7447dae6573...`).
   - **Root cause found & fixed:** Unified Runtime Level-Zero V2 fails on first kernel launch (`urEnqueueKernelLaunchWithArgsExp` → `UR_RESULT_ERROR_UNSUPPORTED_FEATURE` / error 44) against Debian trixie's `libze1 1.20.6`. Setting `SYCL_UR_USE_LEVEL_ZERO_V2=0` (now defaulted in `backend_llama.cpp` when unset) resolves it cleanly.
-  - **Note on `test-backend-ops`:** Upstream `ggml-sycl/CMakeLists.txt` attaches `-fsycl-targets=spir64_gen` as `PRIVATE` on static `ggml-sycl`, so `test-backend-ops` linked without device images (`exit 139` on kernel launch; `CPY(f32->f32)` Level Zero memcpy passed `OK`). Needs `PUBLIC` link options in a Wave 0 `ggml-sycl` patch before re-running the full `test-backend-ops` matrix.
-  - **Paired `arcint-writer` results (`TheDrummer_Cydonia-24B-v4.3-Q4_K_M.gguf`, `--n-ctx 98304 --llama-kv q8_0`, greedy `temp=0 top_k=1 seed=42`, 1 warmup excluded, same card window):**
+  - **Wave 0 `test-backend-ops` on B60 (`8086:e211`, SYCL0 AOT `bmg-g21` with patch `0700-sycl-aot-public-link.patch`, `SYCL_UR_USE_LEVEL_ZERO_V2=0`, `measured-here`):**
+    - `RMS_NORM`: **61/61 PASS** · `ROPE`: **710/710 PASS** · `CPY`: **443/443 PASS** · `SET_ROWS`: **603/603 PASS** · `GET_ROWS`: **256/256 PASS** · `SOFT_MAX`: **241/241 PASS** · `SWIGLU`: **24/24 PASS** · `FLASH_ATTN_EXT` (`hsk=128`, `q8_0`/`f16`): **885/885 PASS**.
+    - `MUL_MAT` (`q4_K`/`q6_K`/`q8_0`/`f16`): **962/964 PASS** (only 2 failures: `q8_0 big=1 spread=1` at `n=1024/1025`, where `|CPU| ~ 6.3e6–1.36e7` overflows FP16 in `to_fp16_sycl` + FP16 GEMM; all `q4_K`/`q6_K`/`f16` and normal-range `q8_0` pass).
+  - **MVP 1a / 1b residency & fidelity (`measured-here`):** Warm load `5.51 s` (SYCL) vs `10.51 s` (OpenCL, **1.9× faster**); 98,304 ctx `q8_0` KV loads with `verdict=fits`, `downgrades=[]`, peak `vram0=22,542 MiB / gtt=242 MiB` (vs OpenCL `22,054 / 136 MiB`, 0 eviction); 16.5k greedy 128-tok output is **563/563 chars byte-for-byte identical** to OpenCL (`25.76 s` vs `25.59 s` end-to-end).
+  - **MVP 1b 5-arm prefill & decode sweep on B60 (Cydonia 24B Q4_K_M, `q8_0` KV, 98,304 ctx, warmed 2nd-call rates, `measured-here`):**
 
-    | Metric | OpenCL `2.0.0-1` | SYCL AOT `bmg-g21` (stock `74e7f44`, L0 V1) | Delta (SYCL vs OpenCL) |
-    |---|---:|---:|---:|
-    | Warm load wall | `10.51 s` | **`5.51 s`** | **1.9× faster** |
-    | Decode @ 200 tok (`tg128`) | `25.2 t/s` | **`28.2 t/s`** | **+11.9% faster** |
-    | Decode @ 693 tok (`tg128`) | `24.8 t/s` | **`28.1 t/s`** | **+13.3% faster** |
-    | Decode @ 4,279 tok (`tg128`) | `22.9 t/s` | **`25.9 t/s`** | **+13.1% faster** |
-    | Decode @ 16,503 tok (`tg128`) | `18.5 t/s` | **`20.9 t/s`** | **+13.0% faster** |
-    | Prefill @ 693 tok | `1,183.7 t/s` | `739.6 t/s` | `-37.5%` |
-    | Prefill @ 4,279 tok | `1,162.2 t/s` | `942.2 t/s` | `-18.9%` |
-    | Prefill @ 16,503 tok | `884.9 t/s` | **`841.2 t/s`** | **`-4.9%`** (already inside 5% parity) |
-    | End-to-end wall @ 16.5k + 128 tok | `25.59 s` | **`25.76 s`** | `+0.7%` |
-    | Greedy 16.5k output (563 chars) | 563 chars | **563 / 563 exact match** | byte-for-byte identical |
-    | Residency / downgrades (98k ctx) | `fits`, `[]`, `22,054 MiB` vram0 / `136 MiB` gtt | `fits`, `[]`, `22,542 MiB` vram0 / `242 MiB` gtt | `+488 MiB`, 0 eviction |
-    | Peak host `VmRSS` | `704 MiB` | `13,867 MiB` | investigate mmap/staging retention |
+    | Arm | `pp693` (2nd call) | `pp4279` (2nd call) | `pp16503` | Decode `0.7k / 4k / 16.5k` | Disposition |
+    |---|---:|---:|---:|---:|---|
+    | OpenCL `2.0.0-1` (reference) | `1,183.7 t/s` | `1,162.2 t/s` | `884.9 t/s` | `24.8 / 22.9 / 18.5 t/s` | Reference |
+    | SYCL default (`DNN=1`, `XMX_MAX_COLS=80`, `GRAPH=0`) | `760.2 t/s` | `971.0 t/s` | `813.7–841.2 t/s` | **`28.0 / 25.9 / 20.9 t/s`** | Best stock arm |
+    | SYCL `GGML_SYCL_ENABLE_DNN=0` (oneMKL GEMM) | `750.3 t/s` | `958.8 t/s` | `831.9 t/s` | `28.0 / 25.9 / 20.9 t/s` | Ties oneDNN |
+    | SYCL `GGML_SYCL_XMX_MAX_COLS=2048` | `521.1 t/s` | `563.2 t/s` | `512.6 t/s` | `28.0 / 25.8 / 20.9 t/s` | Narrow-batch ESIMD does not scale to wide N |
+    | SYCL `DNN=0` + `XMX_MAX_COLS=2048` | `520.9 t/s` | `563.1 t/s` | `512.7 t/s` | `28.0 / 25.9 / 20.9 t/s` | Same |
+    | SYCL `GGML_SYCL_ENABLE_GRAPH=1` | `760.1 t/s` | `970.2 t/s` | `840.7 t/s` | `27.8 / 25.6 / 20.7 t/s` | Slightly slower decode + capture cost |
 
-- **Immediate next steps (MVP 1b → MVP 1d):**
-  1. Add Wave 0 SYCL patch making `ggml-sycl` AOT link options `PUBLIC` so `test-backend-ops` carries `spir64_gen` device code, and run the full MVP 1 `test-backend-ops` matrix on B60.
-  2. Investigate and close the small/medium prefill gap (`pp693`: `740 vs 1,184 t/s`, `pp4279`: `942 vs 1,162 t/s`) — profile `GGML_SYCL_FORCE_MMQ`, `GGML_SYCL_ENABLE_XMX_ESIMD` (`GGML_SYCL_XMX_MAX_COLS`), `GGML_SYCL_ENABLE_GRAPH`, and `oneMKL` vs Xe2 XMX dequant-GEMM tiles — plus check the `13.9 GiB` host RSS retention after load.
-  3. Run the formal MVP 1 exit gate on B60: KL capture (`tools/capture_vs_capture.py`, `<= +0.03 nats` / `<= 1.0 pt` argmax) and 10-run interleaved answer-quality battery (`tests/acceptance/answers.py`, Fisher `p >= 0.05`).
+  - **Root cause of remaining prefill gap & host RSS (`code` + `measured-here`):**
+    1. **Prefill (`pp693` -35.8%, `pp4279` -16.5%):** `fused-gemm.cpp:1062` (`fg_plain_ok`) explicitly excludes dense K-quants (`Q4_K`/`Q6_K`/`Q5_K`/`Q8_0`), so every prefill chunk (`N > 80`) runs `to_fp16_sycl` (materializing ~44 GB of FP16 weights to VRAM across 40 layers) + oneDNN/oneMKL FP16 GEMM (reading them back), adding ~0.22–0.32 s per chunk vs OpenCL's in-register fused DPAS GEMM (`mul_mm_kq_i8.cl` / `mul_mm_kq_2d.cl`). Additionally, `fattn-onednn.cpp:78` requires `K->ne[1] >= 1024`, bypassing oneDNN SDPA at `pp693`.
+    2. **Host `VmRSS` (`13,867 MiB` vs OpenCL `704 MiB`):** Benign clean file-backed `mmap()` pages (`use_mmap=true` is enabled on SYCL and touched during pinned staging copy to VRAM; OpenCL declines `mmap` and uses `fread`).
+
+- **Immediate next steps (MVP 1b kernel port → MVP 1d exit gate):**
+  1. Port `arcint`'s in-register fused `Q4_K` / `Q6_K` Xe2 XMX INT8/FP16 DPAS prefill GEMM (`mul_mm_kq_i8.cl` / `mul_mm_kq_2d.cl` → `0701-sycl-xe2-kq-dpas-gemm.patch`) to eliminate the `to_fp16_sycl` VRAM round-trip on dense prefill (target: close `pp693` from `760` → `>= 1,125 t/s` and `pp4279` from `971` → `>= 1,105 t/s`, and also eliminate the 2 `q8_0 big=1` FP16-overflow failures in `test-backend-ops`).
+  2. Run the formal MVP 1 exit gate on B60: KL capture (`tools/capture_vs_capture.py`, `<= +0.03 nats` / `<= 1.0 pt` argmax) and 10-run interleaved answer-quality battery (`tests/acceptance/answers.py`, Fisher `p >= 0.05`).
