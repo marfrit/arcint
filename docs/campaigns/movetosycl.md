@@ -626,3 +626,58 @@ The SYCL arm shows **3.3× more at-stake time** in sibling opportunities than Op
 - **2d (gates):** the paired KL gate (`tools/capture_vs_capture.py` against the CPU f32 reference `inkling-ref.kld`, `n_ctx=4096`, `n_vocab=200058`, PPL 2.6582), the 10-run answer battery, and the 262,144-context load without `--llama-allow-spill`.
 
 **Not attempted here, per the TQ #488 scope:** the 0706+ backports, the 2c/2d gates, and the KL capture.
+
+---
+
+## 12. MVP 2b — Upstream SYCL Backports (`0706` #34401, `0707` #35201, `0708` #33487)
+
+**Date:** 2026-12-27. **Engineer:** MVP 2b (TQ #489), branch `feat/sycl-mvp2b` (base `4702f7b7`), integrated onto `movetosycl`. **Card:** Arc Pro B60 (`8086:e211`), `SYCL0` AOT `bmg-g21`, oneAPI `2026.1.1`.
+
+- **2026-12-27 (MVP 2b — upstream SYCL backports `0706`/`0707`/`0708` landed on `feat/sycl-mvp2b`, `measured-here`):**
+  - Branch `feat/sycl-mvp2b`, integrated onto `movetosycl` (`7bca906c`), carries three new patches on the pinned `74e7f44` series, one per upstream PR:
+    - `contrib/llama.cpp/patches/0706-sycl-inkling2-fusions.patch` — upstream PR `#34401` (`sycl: port CUDA's Inkling 2 fusions`, merge `692475695d22`, head `e2a0809d0d6b`), verbatim diff, 4 files (+1191 lines): `inkling2.{cpp,hpp}`, the `ggml_sycl_try_fuse_inkling2()` hook in `topk-moe.cpp` and the widened `ggml_sycl_check_fusion_memory_ranges()`.
+    - `contrib/llama.cpp/patches/0707-sycl-iq4nl-bit-logic-decode.patch` — upstream PR `#35201` (`sycl: decode IQ4_NL/IQ4_XS codes with bit logic instead of a table`, merge `cda1baf93966`, head `b7a0e8f1d710`), hand-ported (upstream context differs by one blank line in `vecdotq.hpp`): `iq4nl_codes_to_int8()` replaces the byte-table lookup at the three call sites (`vec_dot_iq4_nl_q8_1`, `vec_dot_iq4_xs_q8_1`, `reorder_vec_dot_iq4_32::decode`).
+    - `contrib/llama.cpp/patches/0708-sycl-fa-kv-rows.patch` — upstream PR `#33487` (`sycl: Add kv_rows support for GGML_OP_FLASH_ATTN_EXT on SYCL`, merge `5595b906da7f`, head `9dfc3ed008dc`), adapted to the pinned tree (12 files, +539/−242): the `KV_rows` kernel argument, per-slice row indirection in the TILE/VEC/DPAS kernels, `n_kv` from `kv_rows->ne[0]`, `nb13/nb23 = 0`, oneDNN/MKL per-slice gather, TILE small-list gather into the reserved FA scratch buffer, and the all-padding-slice normalization (`fattn_normalize`, `KQ_sum == 0` guards in VEC/MKL/TILE). Adapted because the pin lacks the indexed-bias support (`ggml_flash_attn_ext_bias_is_indexed`, `src[6]/src[7]`), the F16 DPAS arm (`GGML_SYCL_FA_DPAS_F16_KV`, PR `#35447`), and upstream's `tests/test-backend-ops/attention.cpp` split (single-file `tests/test-backend-ops.cpp` here).
+    - `0708` also fixes two pinned-tree defects the upstream diff assumes already fixed: the `DKQ=576,DV=512` TILE dispatcher's `gqa_ratio % 4 != 0` `GGML_ABORT` (baseline `4702f7b7` aborts identically on `FLASH_ATTN_EXT hsk=576`), and arcint's own `ggml_flash_attn_ext_n_kv()` (patches `0119`/`0587`) returning `K->ne[1]` instead of `kv_rows->ne[0]` — without that, `ggml_flash_attn_ext_mask_col0() = K->ne[1] - mask->ne[0] > 0` sent the **CPU reference** to the paged path, which widened the mask over the whole cache and compared the SYCL kernel against a different op (every kv_rows case failed with ERR ~0.29–0.35 until fixed; `measured-here`).
+    - `0705-sycl-downgrade-lines-and-counts.patch` carried a stale hunk (a `(Q4_K || Q5_K) -> Q4_K` rewrite that `0704` already makes), so `apply-series.sh` failed on a fresh pin at patch 446; the hunk is removed and the series now applies **449/449** with zero fuzz (`measured-here`, fresh extract of `~/src/llama-74e7f44.tar.gz`).
+  - **Lints (`measured-here`):** `tests/python/test_patch_attribution_lint.py` **20/20 OK** (`EXPECTED_PATCHES` 446 → 449), `test_patch_series_order.py` **4/4 OK**, `test_downgrade_check.py` **7/7 OK**, `test_patches_parse.py` **rc=0**. Every new patch carries a `Co-Authored-By: Antigravity <noreply@google.com>` trailer; no private hostnames in tracked files.
+  - **`test-backend-ops` on B60 (`8086:e211`, `SYCL0` AOT `bmg-g21`, `ONEAPI_DEVICE_SELECTOR=level_zero:0 SYCL_UR_USE_LEVEL_ZERO_V2=0 SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS=1`, 449-patch build `test-backend-ops` sha256 `5148019f…`, `measured-here`):**
+
+    | Op family | Result | Notes |
+    |---|---|---|
+    | `FLASH_ATTN_EXT` (all) | **5022/5025** | 3 FAIL are pre-existing on the `4702f7b7` baseline (identical ERR/NaN): 2 × `hsk=256 nh=4 nr23=[6,1] kv=245760 type_K=q8_0,type_V=q4_0 nb=5/7` (ERR 0.00053/0.00051) and 1 × `FLASH_ATTN_EXT(hkv=4,G=6,kv=131072,nb=6,hide=0,vfloor=1)` (ERR 0.635, `FA_DEC27`) |
+    | `FLASH_ATTN_EXT` kv_rows (new) | **110/110** | the two upstream cases + all `n_slices=1/3/8`, `type_KV=f16/bf16/q8_0/q4_0` |
+    | `FLASH_ATTN_EXT` `hsk=128` | **910/910** | `q8_0` K / `q4_0` V mixed-KV: 16/16 OK (`kv=1013/4096`, `nb=1..512`, `kv_view=1`); the 29 `not supported` are all `bias=1` indexed-bias cases |
+    | `MUL_MAT` `iq4_nl`/`iq4_xs`/`q8_0`/`f16` | **970/972** | the 2 FAIL are pre-existing on the baseline: `type_a=q8_0,big=1` at `m=3072,n=1024,k=2304` and `m=24,n=1025,k=2304` (FP16 overflow, NaN) |
+    | `MUL_MAT_ID` `iq4_nl`/`iq4_xs`/`q8_0`/`f16` | **all OK** | `0707`'s second call site |
+    | `CPY` | **443/443** | includes `q8_0`/`q4_0` destination views |
+    | `SET_ROWS` | **603/603** | 61 `type_dst=q8_0/q4_0` cases OK, incl. view sources (`v=1`) |
+    | `GET_ROWS` | **256/256** | |
+    | fused Inkling op families | **578/584** | `DEPTH_MIX`/`LOOP_CONTROL`/`NORM_CLIP`/`DYN_CONV`/`CONV_STATE_STORE` are **not supported on SYCL** (they run on CPU — arcint emits the dedicated ops, not the unfused chain `0706`'s matchers target); `SITU` 4 cases `not supported`; `TOP_K` 6 FAIL are pre-existing on the baseline |
+  - **Paired B60 benchmark for `0707` (`MUL_MAT` `iq4_nl`/`iq4_xs`, `m=4096 k=14336`, same window/card, pre-patch `test-backend-ops` sha256 `85372ce0…` vs post-patch `5148019f…`, `measured-here`):**
+
+    | `type_a` | `n` | pre-patch | post-patch | Speedup |
+    |---|---:|---:|---:|---:|
+    | `iq4_nl` | 1 | 151.27 µs | **87.70 µs** | **1.72×** |
+    | `iq4_nl` | 2 | 157.50 µs | **88.86 µs** | **1.77×** |
+    | `iq4_nl` | 4 | 188.78 µs | **102.65 µs** | **1.84×** |
+    | `iq4_nl` | 8 | 239.33 µs | **161.69 µs** | **1.48×** |
+    | `iq4_nl` | 512 | 1888.42 µs | 1858.60 µs | 1.02× |
+    | `iq4_xs` | 1 | 152.07 µs | **87.43 µs** | **1.74×** |
+    | `iq4_xs` | 8 | 242.76 µs | **169.41 µs** | **1.43×** |
+
+    The win is on the decode mat-vec (the `IQ4_NL` Inkling-2 Mini weight path); prefill (`n=512`) is unchanged.
+  - **Mixed-KV `q8_0:q4_0` (`q4_0` V-cache) verdict (`measured-here`, `code`):**
+    - `FLASH_ATTN_EXT` at `hsk=128` with `K=q8_0` + `V=q4_0` is **supported and correct** on SYCL: 16/16 `test-backend-ops` cases OK (the `0707`/`0708` build and the baseline alike; `GGML_SYCL_FA_ALL_QUANTS` is defined in `common.hpp`), and the 29 `not supported` cases in the same filter are all indexed-bias (`bias=1`) cases.
+    - `CPY` (443/443) and `SET_ROWS` (603/603) cover `q8_0`/`q4_0` destination tensors and views, and both pass.
+    - The OpenCL `0209` view-write defect (a `q8_0`/`q4_0` view write returning without writing) **does not exist on SYCL**: `ggml_backend_sycl_buffer_set_tensor` is a plain byte copy at `tensor->data + offset`, and `ggml_new_tensor_impl` folds `view_offs` into `tensor->data`, so a view write lands at the base's `view_offs + offset` (`code`). No silent fallback was added.
+    - `ARCINT_LLAMA_KV_VIEW_WRITES` is still only set for the OpenCL backend in `CMakeLists.txt` (the SYCL configure prints "q8_0/q4_0 SWA checkpoint view-writes remain gated off until verified in MVP 2"), and `swa_ckpt_restore_refused()` refuses only `on_opencl`, so the SYCL path neither refuses nor loses a view write — but a served `q8_0:q4_0` SWA checkpoint restore on SYCL has **not** been exercised end-to-end in this session. Hand-off item for MVP 2c/2d.
+  - **Not landed / evaluated:**
+    - **PR `#35865`** (`SYCL: copy same-device tensors with a plain memcpy`, 17 lines): evaluated from source; a same-device `memcpy` fast path in `ggml_sycl_cpy_tensor_2d`/`ggml_backend_sycl_buffer_set_tensor`. Not landed: it needs a measured leg on the `q8_0:q4_0` KV page moves and a paired benchmark that was not run in this session; no number is claimed.
+    - **PR `#34832`** (`sycl: overlap K/V staging with compute in the DPAS decode FA kernel`, 307 lines): evaluated from source; it rebases onto upstream's F16 DPAS arm and `tests/test-backend-ops/attention.cpp`, neither of which exists on this pin (`git apply --check` fails at `fattn-dpas.cpp:238` and the missing `attention.cpp`). Not landed; the port would be a hand-rewrite of the DPAS kernel's staging loops on the q4_0/q8_0-only DPAS arm.
+    - **`0706` (PR `#34401`) is landed and green in `test-backend-ops`, but is not expected to move arcint's Inkling-2 numbers**: arcint emits dedicated ops (`GGML_OP_DEPTH_MIX`, `NORM_CLIP`, `LOOP_CONTROL`, `DYN_CONV`, `CONV_STATE_STORE`, `GLU SITU`) that SYCL does not support, so they run on CPU; `0706`'s matchers target the *unfused* chain and only the non-FV51 MoE SITU path (`LLM_FFN_SITU` via `build_moe_ffn`) can still match `try_fuse_situ`. The real Inkling-2 win is SYCL support for those dedicated ops (MVP 2c/2d).
+  - **Blockers / hand-off for 2c/2d:**
+    - SYCL support for arcint's Inkling-2 dedicated ops (`DEPTH_MIX`, `NORM_CLIP`, `LOOP_CONTROL`, `DYN_CONV`, `CONV_STATE_STORE`, `SITU`) — none is in `ggml-sycl`; they run on CPU (`measured-here`).
+    - The three pre-existing `FLASH_ATTN_EXT` failures (q8_0:q4_0 `kv=245760 nb=5/7`, `FA_DEC27` `kv=131072`) and the two `MUL_MAT q8_0 big=1` NaN cases are inherited from the `4702f7b7` baseline, not caused by `0706`–`0708`.
+    - An end-to-end served `q8_0:q4_0` SWA checkpoint restore on SYCL (the `ARCINT_LLAMA_KV_VIEW_WRITES` gate) is still unverified.
+    - PR `#35865` and `#34832` remain unlanded (see above).
