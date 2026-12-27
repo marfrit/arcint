@@ -1,6 +1,6 @@
 # movetosycl — Full Migration of arcint from OpenCL (`ggml-opencl`) to SYCL (`ggml-sycl`)
 
-**Open** (2026-12-27, operator). Branch: `movetosycl` (branched from `development` at `45be87ad`, pinned `llama.cpp` `74e7f44650e264c311e777cd894e24f9847dc050`).
+**Open** (2026-12-27, operator). Branch: `movetosycl` (rebased onto `development` v2.0.1 at `87b290ab`, pinned `llama.cpp` `74e7f44650e264c311e777cd894e24f9847dc050`, 440 patches).
 
 ---
 
@@ -72,8 +72,9 @@ All work on `movetosycl` obeys `CLAUDE.md`, `AGENTS.md`, `docs/sop-card-window.m
 ### Deliverables
 1. **Toolchain pin & container/host check:**
    - Intel oneAPI DPC++ (`icpx` 2026.x) + oneMKL headers/libs (optional if replaced by custom Xe2 kernels, kept initially for stock `ggml-sycl` fallback).
-   - **Hard requirement:** Level Zero loader `libze_loader.so.1` **>= 1.34.0** (Debian's 1.20.6 segfaults every SYCL program in UR device enumeration under oneAPI 2026.1+, `measured-here` in `DESIGN.md` §2). Add a configure/startup version check that refuses to run against `< 1.34.0`.
-   - AOT device targets configurable in CMake (`ARCINT_SYCL_AOT_TARGETS`, default `bmg-g21,bmg-g31,dg2-g10` for release builds; single target for fast dev iteration).
+   - **Level Zero loader note (updated 2026-12-27, `measured-here`):** Under Intel compute runtime `26.27.39122.11-0` (`libze-intel-gpu1`) + oneAPI 2026.1.1 (Unified Runtime over Level-Zero V2), Debian trixie's `libze1 1.20.6-1` enumerates both `8086:e211` (B60) and `8086:e223` (B70) cleanly without segfaulting. Keep runtime verification in Wave 0/MVP 1 rather than hard-refusing `1.20.6`.
+   - **AOT & XMX sub-group note (`code` — `ggml/src/ggml-sycl/CMakeLists.txt` at `74e7f44`):** Upstream `ggml-sycl` sets `GGML_SYCL_XMX_AOT_SG=16` for pure Xe2 target lists (`bmg-g21` or `bmg-g21,bmg-g31`) and `8` for pure Xe-HPG (`dg2-g10`), but sets `0` (disabling XMX dequant-GEMM tiles) if mixed across SG8 and SG16 families. Build separate Xe2 (`bmg-g21,bmg-g31`) and Xe-HPG (`dg2-g10`) AOT targets rather than mixing them in one `-DARCINT_SYCL_AOT_TARGETS` string.
+   - **Pinned `74e7f44` `ggml-sycl` built-in capabilities (`measured-here` from SYCL build banner):** `GGML_SYCL_DNNL=yes`, `GGML_SYCL_F16=yes`, `GGML_SYCL_SUPPORT_XMX=yes`, `GGML_SYCL_GRAPH=yes`, `GGML_SYCL_SUPPORT_LEVEL_ZERO_API=yes`, `GGML_SYCL_SUPPORT_VMM=yes`, with `GGML_SYCL_FA_ONEDNN=1`, `GGML_SYCL_FA_DPAS=1`, `GGML_SYCL_ENABLE_ESIMD=1`, `GGML_SYCL_ENABLE_XMX_ESIMD=1`, `GGML_SYCL_MMVQ_WIDE=1`, `GGML_SYCL_MMID_ESIMD=1`, `GGML_SYCL_ENABLE_FUSION=1`, `GGML_SYCL_BMG_VRAM_CHECK=1`. Measure this baseline directly in MVP 1a before writing custom kernels.
 2. **CMake dual-backend wiring (`CMakeLists.txt`):**
    - Introduce `ARCINT_BACKEND` (`opencl` default on `movetosycl` until Wave 8; `sycl` opt-in).
    - When `ARCINT_BACKEND=sycl`: set `GGML_SYCL=ON`, `GGML_OPENCL=OFF`, `GGML_SYCL_F16=ON`, configure `icpx` flags + AOT flags, link `sycl` / `ze_loader`, and gate OpenCL-only configure checks (`0116`, `0209` grep on `ggml-opencl.cpp`) to OpenCL builds while adding equivalent SYCL capability checks.
@@ -251,8 +252,17 @@ Every distinct `.cl` file touched or added across the 439 patches at `45be87ad` 
 
 ## 10. Current State & Next Actions
 
-- **2026-12-27:** Branch `movetosycl` opened from `development` (`45be87ad`); campaign charter, 109-kernel inventory, and MVP 1–Wave 8 roadmap written.
-- **Immediate next steps (Wave 0 → MVP 1a):**
-  1. Verify oneAPI DPC++ (`icpx`) and `libze_loader >= 1.34.0` availability on the GPU build/test host (currently neither `icpx` nor `libze_loader` is installed on the local dev box checked 2026-12-27; confirm build container / GPU host setup).
-  2. Implement `ARCINT_BACKEND=sycl` CMake option + `src/exec/sycl_card_select.{h,cpp}` + unit tests.
-  3. Build `arcint` with stock `ggml-sycl`, run `test-backend-ops` on B60 (`8086:e211`), and capture the MVP 1a baseline on `arcint-writer` (Cydonia 24B v4.3 Q4_K_M, `q8_0` KV, 98,304 ctx) against OpenCL in the same card window.
+- **2026-12-27 (Wave 0 scaffolding — GREEN, `measured-here`):**
+  - Branch `movetosycl` rebased onto `development` v2.0.1 (`87b290ab`); campaign charter and 109-kernel inventory committed.
+  - Added `-DARCINT_BACKEND=opencl|sycl` and `-DARCINT_SYCL_AOT_TARGETS` (with `-fsycl-max-parallel-link-jobs`) to `CMakeLists.txt` and `ARCINT_BACKEND` to `cmake/build_info.h.in`.
+  - Implemented Level Zero PCI-ID card selection (`src/exec/sycl_card_select.{h,cpp}` + `tests/test_sycl_card_select.cpp`), wired `src/exec/backend_llama.cpp` and `src/api/handlers.cpp` under `ARCINT_LLAMA_SYCL`, updated `tests/test_swa_window.cpp` to skip the OpenCL-0209 marker check on SYCL builds, and kept `ARCINT_BACKEND=opencl` default and unchanged.
+  - Verified on build host (Intel oneAPI DPC++ `2026.1.1`, `oneMKL SYCL 2026.1`, `oneDNN 2026.0`, `intel-ocloc 26.27.39122.11`, `libze-dev 1.20.6-1`):
+    - Device-free full `arcint-test`: **1388 cases run, 0 failed, 2 skipped** (`syclcard`: 3/3, `openclcard`: 19/19).
+    - OpenCL configure check (`-DARCINT_LLAMA=ON -DARCINT_BACKEND=opencl`): **PASS**.
+    - Full SYCL AOT (`bmg-g21`) build against pinned `74e7f44` + 440 patches: **PASS** (`arcint` 321 MiB, `arcint-test syclcard`: 3/3).
+  - Verified read-only on dual-Battlemage GPU host (zero GPU allocation; live serving units untouched):
+    - `arcint 2.0.1 Release, IntelLLVM 2026.1.1` enumerated both GPUs via Level Zero with PCI IDs, BDFs, and VRAM: `level_zero:0 (Intel(R) Arc(TM) Pro B60 Graphics, pci 8086:e211 @ 0000:06:00.0), 22.7 GiB` and `level_zero:1 (Intel(R) Arc(TM) Pro B70 Graphics, pci 8086:e223 @ 0000:0f:00.0), 30.3 GiB`, enforcing multi-GPU explicit-choice refusal cleanly.
+- **Immediate next steps (Wave 0 GPU gate → MVP 1a):**
+  1. Schedule a B60 (`8086:e211`) card window per `docs/sop-card-window.md` (both B60 and B70 are currently serving live user units).
+  2. Run `test-backend-ops` (SYCL AOT `bmg-g21`) on B60 to record the Wave 0 op pass/fail baseline.
+  3. Boot `arcint-writer` (`TheDrummer_Cydonia-24B-v4.3-Q4_K_M.gguf`, `--n-ctx 98304 --llama-kv q8_0`, `--device 8086:e211`) on SYCL and capture the MVP 1a baseline (pp512, pp4096, pp16k, decode, peak VRAM, KL) paired against OpenCL in the same card window.

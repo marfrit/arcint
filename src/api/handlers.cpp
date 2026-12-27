@@ -782,7 +782,11 @@ json props(const Context& ctx) {
           {"draft", st.mem_draft_device},
           {"process_unlisted", st.mem_unlisted},
           {"card", st.mem_card},
+#ifdef ARCINT_LLAMA_SYCL
+          {"card_source", st.mem_card_from_driver ? "driver" : "level_zero"},
+#else
           {"card_source", st.mem_card_from_driver ? "driver" : "opencl"},
+#endif
           {"driver_used", st.mem_used_known ? json(st.mem_driver_used) : json(nullptr)},
           {"process_vram0", st.mem_process_vram0},
           {"other_clients", st.mem_other_clients},
@@ -801,7 +805,11 @@ json props(const Context& ctx) {
                    arr.push_back(json{{"total", c.total}, {"weights", c.weights}, {"context", c.context},
                                       {"compute", c.compute}, {"cache", c.cache}, {"draft", c.draft},
                                       {"other", c.other}, {"unlisted", c.unlisted},
+#ifdef ARCINT_LLAMA_SYCL
+                                      {"card_source", c.driver ? "driver" : "level_zero"},
+#else
                                       {"card_source", c.driver ? "driver" : "opencl"},
+#endif
                                       {"fits", c.fits}, {"fit_n_ctx", c.fit_n_ctx},
                                       {"fit_cache_mib", c.fit_cache_flag_mib},
                                       {"fit_cache_bytes", c.fit_cache}, {"state", c.verdict}});

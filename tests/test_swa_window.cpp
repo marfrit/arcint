@@ -139,6 +139,8 @@ TEST(swa_window_the_build_finds_0209_in_its_llama_tree) {
     // a filter that used to run 0 cases now runs this one and reports the skip.
 #ifndef ARCINT_LLAMA
     t::skip("not a libllama build (ARCINT_LLAMA off): the 0209 marker is not checked here");
+#elif defined(ARCINT_LLAMA_SYCL)
+    t::skip("SYCL backend build (ARCINT_LLAMA_SYCL): OpenCL patch 0209 marker is not applicable");
 #elif !defined(ARCINT_SERIES_HAS_0209)
     t::skip("not a build against this source's series (no 0209 in contrib/llama.cpp/patches)");
 #else

@@ -31,7 +31,11 @@
 
 #include <gguf.h>
 #include <llama.h>
+#ifdef ARCINT_LLAMA_SYCL
+#include "ggml-sycl.h"
+#else
 #include "ggml-opencl.h"
+#endif
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "exec/kv_stream_refusal.h"
@@ -73,7 +77,11 @@ extern "C" int stbi_info_from_memory(unsigned char const* buffer, int len, int* 
 #include "exec/bytes.h"   // Bytes: a checkpoint's state, allocated and not written
 #include "exec/chat_json.h"
 #include "exec/llama_layer_split.h"
+#ifdef ARCINT_LLAMA_SYCL
+#include "exec/sycl_card_select.h"
+#else
 #include "exec/opencl_card_select.h"
+#endif
 #include "exec/dory_loop_draft_plan.h"
 #include "exec/llama_spec.h"
 #include "exec/dspark_ring.h"   // dspark_shortlist_resolve
@@ -597,6 +605,33 @@ public:
             const char* v = getenv(name);
             return v != nullptr && v[0] != 0;
         };
+#ifdef ARCINT_LLAMA_SYCL
+        const SyclDeviceSelection sel = sycl_select_device(
+            wanted, sycl_enumerate, cfg.device_given,
+            env_set("ZE_AFFINITY_MASK"), env_set("ONEAPI_DEVICE_SELECTOR"));
+        if (!sel.error.empty()) throw std::runtime_error(sel.error);
+        const std::vector<SyclDeviceDesc>& cards = sel.cards;
+        const bool split = cards.size() > 1;
+        if (split && cfg.llama_layer_split <= 0)
+            throw std::runtime_error("two cards need --llama-layer-split K");
+        std::string card_names;
+        for (const SyclDeviceDesc& c : cards) card_names += (card_names.empty() ? "" : " + ") + c.name;
+        const std::string dev_ids = oneapi_device_selector_value(cards);
+        if (!sel.cpu) {
+            const char* old_sel = getenv("ONEAPI_DEVICE_SELECTOR");
+            if (old_sel != nullptr && old_sel[0] != 0 && dev_ids != old_sel)
+                log::warn("load", "--device %s: ONEAPI_DEVICE_SELECTOR=%s in the environment, using %s",
+                          cfg.device.c_str(), old_sel, dev_ids.c_str());
+            setenv("ONEAPI_DEVICE_SELECTOR", dev_ids.c_str(), 1);
+            // Enable immediate command lists for lower launch latency on Level Zero
+            if (!env_set("SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS"))
+                setenv("SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS", "1", 0);
+        } else if (const char* old_sel = getenv("ONEAPI_DEVICE_SELECTOR"); old_sel != nullptr && old_sel[0] != 0) {
+            log::warn("load", "--device CPU: ONEAPI_DEVICE_SELECTOR=%s in the environment, unset (a CPU start names no device)",
+                      old_sel);
+            unsetenv("ONEAPI_DEVICE_SELECTOR");
+        }
+#else
         const DeviceSelection sel = select_device(wanted, opencl_enumerate, cfg.device_given,
                                                   env_set("ZE_AFFINITY_MASK"));
         if (!sel.error.empty()) throw std::runtime_error(sel.error);
@@ -606,7 +641,7 @@ public:
             throw std::runtime_error("two cards need --llama-layer-split K");
         std::string card_names;
         for (const ClDeviceDesc& c : cards) card_names += (card_names.empty() ? "" : " + ") + c.name;
-        const std::string cl_ids = ggml_opencl_devices_value(cards);
+        const std::string dev_ids = ggml_opencl_devices_value(cards);
         // GGML_OPENCL_DEVICES wins over the platform/device pair (0023); a value
         // already in the environment that names other devices is replaced, named
         // once, because leaving it would place the model on the operator's cards.
@@ -616,10 +651,10 @@ public:
         // nothing in the environment can put one back on a card.
         if (!sel.cpu) {
             const char* old_devices = getenv("GGML_OPENCL_DEVICES");
-            if (old_devices != nullptr && old_devices[0] != 0 && cl_ids != old_devices)
+            if (old_devices != nullptr && old_devices[0] != 0 && dev_ids != old_devices)
                 log::warn("load", "--device %s: GGML_OPENCL_DEVICES=%s in the environment, using %s", cfg.device.c_str(),
-                          old_devices, cl_ids.c_str());
-            setenv("GGML_OPENCL_DEVICES", cl_ids.c_str(), 1);
+                          old_devices, dev_ids.c_str());
+            setenv("GGML_OPENCL_DEVICES", dev_ids.c_str(), 1);
             unsetenv("GGML_OPENCL_PLATFORM");
             unsetenv("GGML_OPENCL_DEVICE");
         } else if (const char* old_devices = getenv("GGML_OPENCL_DEVICES"); old_devices != nullptr && old_devices[0] != 0) {
@@ -627,6 +662,7 @@ public:
                       old_devices);
             unsetenv("GGML_OPENCL_DEVICES");
         }
+#endif
         llama_log_set(route_llama_log, nullptr);
         llama_backend_init();
 
@@ -679,13 +715,37 @@ public:
         // not the pick refuses the start, before a layer can land on the other
         // card. A CPU start lists no GPU device at all: the CPU is the path.
         if (!sel.cpu) {
+            std::vector<ggml_backend_dev_t> found_gpus;
             for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
                 ggml_backend_dev_t d = ggml_backend_dev_get(i);
-                if (ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU) devs_.push_back(d);
+                if (ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU) found_gpus.push_back(d);
             }
+#ifdef ARCINT_LLAMA_SYCL
+            if (found_gpus.size() != cards.size())
+                throw std::runtime_error(log::format("--device %s: llama.cpp lists %zu SYCL GPU devices for ONEAPI_DEVICE_SELECTOR=%s, not %zu",
+                                                     cfg.device.c_str(), found_gpus.size(), dev_ids.c_str(),
+                                                     cards.size()));
+            // Match and order devs_ to match cards[i] (ONEAPI_DEVICE_SELECTOR may list devices in hardware order).
+            std::vector<bool> used(found_gpus.size(), false);
+            for (size_t i = 0; i < cards.size(); ++i) {
+                bool matched = false;
+                for (size_t j = 0; j < found_gpus.size(); ++j) {
+                    if (!used[j] && cards[i].name == ggml_backend_dev_description(found_gpus[j])) {
+                        devs_.push_back(found_gpus[j]);
+                        used[j] = true;
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched)
+                    throw std::runtime_error(log::format("--device %s: llama.cpp SYCL devices do not match picked %s",
+                                                         cfg.device.c_str(), cards[i].name.c_str()));
+            }
+#else
+            devs_ = std::move(found_gpus);
             if (devs_.size() != cards.size())
                 throw std::runtime_error(log::format("--device %s: llama.cpp lists %zu GPU devices for GGML_OPENCL_DEVICES=%s, not %zu "
-                                                     "(contrib/llama.cpp patch 0023)", cfg.device.c_str(), devs_.size(), cl_ids.c_str(),
+                                                     "(contrib/llama.cpp patch 0023)", cfg.device.c_str(), devs_.size(), dev_ids.c_str(),
                                                      cards.size()));
             // ggml's description is the device's CL_DEVICE_NAME, the name the pick read: a
             // different name is a different card (e.g. a llama.cpp without 0023, which
@@ -696,6 +756,7 @@ public:
                     throw std::runtime_error(log::format("--device %s: llama.cpp's device %zu is %s (%s), not the picked %s",
                                                          cfg.device.c_str(), i, ggml_backend_dev_name(devs_[i]),
                                                          ggml_backend_dev_description(devs_[i]), cards[i].name.c_str()));
+#endif
         }
         // the list is always null-terminated, and a CPU start's is empty: llama.cpp
         // then places no layer on a device (every tensor host memory, the CPU backend
@@ -2214,11 +2275,17 @@ public:
             for (int i = 0; i < lanes_; ++i) lane_desc += log::format(" %s%d", i == 0 ? "" : "+ ", cap_[static_cast<size_t>(i)]);
             lane_desc += log::format(" = %lld ctx in one pool", static_cast<long long>(pool));
         }
-        // where the model runs: the picked cards with the OpenCL device value, or
+        // where the model runs: the picked cards with the backend device value, or
         // the CPU backend (--device CPU: no card was picked, none is named)
+        const char* backend_label =
+#ifdef ARCINT_LLAMA_SYCL
+            "SYCL";
+#else
+            "OpenCL";
+#endif
         const std::string placement =
             sel.cpu ? std::string("on the CPU backend (--device CPU)")
-                    : log::format("on %s, OpenCL %s %s", card_names.c_str(), split ? "devices" : "device", cl_ids.c_str());
+                    : log::format("on %s, %s %s %s", card_names.c_str(), backend_label, split ? "devices" : "device", dev_ids.c_str());
         log::info("load", "llama.cpp %s (%s, %.2f GiB) %s, in %.1f s; %s%s",
                   desc, arch, static_cast<double>(llama_model_size(model_)) / (1u << 30), placement.c_str(),
                   seconds_since(t_load), lane_desc.c_str(),
@@ -2424,12 +2491,20 @@ public:
     // llama_loan_book::poison_exit, operator 2026-10-29), so a live server
     // reports at worst "out" for a moment or "armed".
     std::vector<std::pair<std::string, uint64_t>> downgrades() const override {
+#ifdef ARCINT_LLAMA_SYCL
+#ifdef ARCINT_LLAMA_PLACEMENT
+        return collect_downgrades({ llama_placement_downgrades });
+#else
+        return {};
+#endif
+#else
 #ifdef ARCINT_LLAMA_PLACEMENT
         // 0111: the weights the card declined at load, in host memory (the main model's,
         // the MTP head's and the drafter's together: the counts are the process's)
         return collect_downgrades({ ggml_backend_opencl_downgrades, llama_placement_downgrades });
 #else
         return collect_downgrades({ ggml_backend_opencl_downgrades });
+#endif
 #endif
     }
 
