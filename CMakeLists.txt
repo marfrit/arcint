@@ -320,6 +320,15 @@ if(ARCINT_LLAMA)
   else()
     message(WARNING "ARCINT_LLAMA_DIR lacks contrib/llama.cpp patch 0111: a weight the card declines at load is not reported")
   endif()
+  if(ARCINT_BACKEND STREQUAL "sycl")
+    file(READ "${ARCINT_LLAMA_DIR}/ggml/include/ggml-sycl.h" ARCINT_GGML_SYCL_H)
+    if(ARCINT_GGML_SYCL_H MATCHES "ggml_backend_sycl_downgrades")
+      target_compile_definitions(arcint_core PUBLIC ARCINT_LLAMA_SYCL_DOWNGRADES=1)
+      message(STATUS "contrib/llama.cpp 0705 present: ggml_backend_sycl_downgrades is built")
+    else()
+      message(WARNING "ARCINT_LLAMA_DIR lacks contrib/llama.cpp patch 0705: SYCL backend op/fast-path downgrades are not reported")
+    endif()
+  endif()
   # contrib/llama.cpp 0160: the driver's card figure (llama_device_card_memory) and the
   # reserved graph stats (llama_context_graph_stats). The backend uses the patch's types
   # outside the #ifdef, so a tree without it cannot compile: refused at configure.

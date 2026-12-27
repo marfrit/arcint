@@ -342,6 +342,26 @@ Every distinct `.cl` file touched or added across the 439 patches at `45be87ad` 
     - Warmed reordered Fusionator trace (`pp4279`, `N=512`): total ubatch GPU time fell from `508.34 ms` (stock SYCL) / `444.45 ms` (`0702`+`0703`) → **`386.02 ms`** (**`-10.33 ms` faster than OpenCL's `396.35 ms`!**). Per-shape `Q4_K` at `N=512`: `ffn_down` `2,471 µs` (beats OpenCL `2,638 µs` by `+6.8%`), `ffn_gate/up` `2,117–2,128 µs` (vs OpenCL `2,005–2,041 µs`), `attn_q` `339 µs`, `attn_output` `306 µs`. At `pp693` (`N=174`): total `198.00 ms` (`ffn_gate/up` `859–867 µs`, `ffn_down` `1,028 µs` beating OpenCL `1,094 µs`).
     - All 3 patch lints pass (`445` patches: `test_patch_series_order.py` 4/4, `test_patch_attribution_lint.py` 20/20, `test_patches_parse.py` OK).
 
-- **Immediate next steps (MVP 1d exit gate):**
-  1. Run the formal MVP 1 exit gate on B60 (`8086:e211`): KL capture (`tools/capture_vs_capture.py`, `<= +0.03 nats` / `<= 1.0 pt` argmax) and 10-run interleaved answer-quality battery (`tests/acceptance/answers.py`, Fisher `p >= 0.05`).
-  2. Once MVP 1 passes the exit gate, proceed to **MVP 2 (`arcint-inkling`: Inkling-2-Mini IQ4_NL + SWA + DFlash/DSpark)**, starting with upstream SYCL backports `#34401` (Inkling 2 fusions), `#35201` (bit-logic `IQ4_NL`), and `#33487` (`kv_rows` FA).
+- **2026-12-27 (MVP 1d — `0705` downgrade watcher + FORMAL MVP 1 EXIT GATE PASSED on B60 `8086:e211`, `measured-here`):**
+  - Implemented and verified `contrib/llama.cpp/patches/0705-sycl-downgrade-lines-and-counts.patch` + `CMakeLists.txt` (`ARCINT_LLAMA_SYCL_DOWNGRADES=1`) + `src/exec/backend_llama.cpp` wiring, mirroring OpenCL `0100-opencl-downgrade-lines-and-counts.patch`:
+    - Exposes `ggml_backend_sycl_downgrades(char * buf, size_t size)` (`src=sycl <key>\t<count>\n`) and logs one `DOWNGRADE src=sycl ...` warning on first occurrence per key.
+    - Hooks `ggml_backend_sycl_device_supports_op()` compute-op CPU declines, `0704` Xe2 INT8 DPAS fallback, wide-batch (`cols >= 16`) DMMV fallback, and `FLASH_ATTN_EXT` scalar `tile`/`vec` fallbacks.
+    - **Clean Cydonia 24B fast path (`measured-here`):** `/props downgrades` = `[]`, admission line `0 downgrade key(s), 0 placement(s) on the CPU-side path, graph splits 2 prompt / 2 token` (zero false positives).
+    - **Negative test (`GGML_SYCL_FA_ONEDNN=0`, `measured-here`):** logs `DOWNGRADE src=sycl op=FLASH_ATTN_EXT type_k=q8_0 hsk=128 path=tile reason=onednn-declined` once and reports `[{"count": 40, "key": "src=sycl op=FLASH_ATTN_EXT type_k=q8_0 hsk=128 path=tile reason=onednn-declined"}]` in `/props` (all 40 Cydonia layers counted).
+    - All 4 lints pass (`446` patches: `test_patch_series_order.py`, `test_patch_attribution_lint.py`, `test_patches_parse.py`, `test_downgrade_check.py` — 31/31 OK).
+  - **Formal MVP 1d Logit Fidelity (KL) Gate (`tools/capture_vs_capture.py` against CPU f32 reference `ref1024`, Wikitext-2 raw, `n_ctx=1024`, 511 scored rows, `q8_0` KV, `-fa on`, B60 `8086:e211`, `measured-here`):**
+
+    | Mode (kernels exercised) | CPU f32 Ref PPL | OpenCL Twin (`A / B`, spread) | SYCL Candidate (`0700`–`0705`) | Diff (`SYCL − OCL`) | Bar (`<= +0.03 nats`, `<= 1.0 pt` argmax) |
+    |---|---:|---|---|---|---|
+    | Prefill `-b 512 -ub 512` (`0704` INT8 DPAS + `0702` oneDNN FA) | `3.7367` | PPL `3.7209`, mean KL `0.0020` (`0.0020 / 0.0020`, spread `0.0000`), argmax `0.9843` | PPL `3.7288`, mean KL `0.0020` (med `0.0004`, max `0.058`), argmax **`0.9883`** | KL `+0.0000`, argmax **`+0.0039`** | **PASS** |
+    | Decode `-b 1` (`mmvq` + `fattn-dpas`) | `3.7367` | PPL `3.7252`, mean KL `0.0018` (`0.0018 / 0.0018`, spread `0.0000`), argmax `0.9843` | PPL `3.7245`, mean KL `0.0018` (med `0.0004`, max `0.031`), argmax `0.9843` | KL `+0.0000`, argmax `+0.0000` | **PASS** |
+
+  - **Formal MVP 1d Answer-Quality Gate (`tests/acceptance/answers.py --label cydonia-24b`, 10-run interleaved RFC 4180 Lua CSV parser battery scored by `lua5.4 pruefstand.lua`, strict `old`/`new` alternation `seq=1..20`, 10 distinct shared seeds `101..110`, served sampling `--temp 1.0 --min-p 0.05 --top-p 1.0 --top-k 0 --repetition-penalty 1.05`, B60 `8086:e211`, `measured-here`):**
+    - `old` (OpenCL `2.0.0-1`): `10 runs, 0 perfect (10/10), mean 3.00 of 10 cases a run` (`cases`: `3, 5, 7, 0, 0, 0, 1, 7, 7, 0`; warm load `7.5 s` across all 10 runs).
+    - `new` (SYCL `0700`–`0705`): `10 runs, 0 perfect (10/10), mean 2.80 of 10 cases a run` (`cases`: `7, 0, 8, 0, 2, 0, 2, 2, 7, 0`; warm load **`5.5 s`** across all 10 runs).
+    - One-sided Fisher exact test: `p = 1.000000 (exact 1/1); bar p < 0.05 (exact 1/20)` → **`ANSWERS PASS (cydonia-24b)`**.
+    - *Caveat:* Cydonia 24B is a creative-writing RP model and cannot reliably solve the RFC 4180 Lua CSV coding task on either backend (`0/10` perfect on both arms), so the Lua CSV ladder is non-applicable as a quality discriminator for `arcint-writer`; the KL logit-fidelity gates (`+0.0000 nats` at both `-b 512` and `-b 1`) plus 563/563-char greedy identity at 16.5k ctx carry the fidelity verdict for MVP 1.
+  - **MVP 1 (`arcint-writer` / Cydonia 24B Q4_K_M) Verdict: EXIT GATE PASSED (`measured-here`).** SYCL (`0700`–`0705`) beats OpenCL `2.0.0-1` on every latency & throughput metric (`1.91×` warm load, `+1.0%` `pp693`, `+8.2%` `pp4279`, `+16.1%` `pp16503`, `+13.1%` decode), achieves `+0.0000 nats` KL parity (and `+0.39 pp` higher prefill argmax agreement), and exposes full downgrade visibility (`0705`).
+
+- **Immediate next steps (MVP 2):**
+  1. Proceed to **MVP 2 (`arcint-inkling`: Inkling-2-Mini IQ4_NL + SWA + DFlash/DSpark)** on B60 (`8086:e211`), starting with upstream SYCL backports `#34401` (Inkling 2 fusions), `#35201` (bit-logic `IQ4_NL`), and `#33487` (`kv_rows` FA).

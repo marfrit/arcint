@@ -2499,7 +2499,11 @@ public:
     // reports at worst "out" for a moment or "armed".
     std::vector<std::pair<std::string, uint64_t>> downgrades() const override {
 #ifdef ARCINT_LLAMA_SYCL
-#ifdef ARCINT_LLAMA_PLACEMENT
+#if defined(ARCINT_LLAMA_SYCL_DOWNGRADES) && defined(ARCINT_LLAMA_PLACEMENT)
+        return collect_downgrades({ ggml_backend_sycl_downgrades, llama_placement_downgrades });
+#elif defined(ARCINT_LLAMA_SYCL_DOWNGRADES)
+        return collect_downgrades({ ggml_backend_sycl_downgrades });
+#elif defined(ARCINT_LLAMA_PLACEMENT)
         return collect_downgrades({ llama_placement_downgrades });
 #else
         return {};
