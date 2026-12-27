@@ -411,9 +411,9 @@ Boot matrix on B60 (`8086:e211`, `q8_0:q4_0` KV, `--llama-swa-window`, plain —
 | `n_ctx 8192`, `ub 1024` | boots, 27-tok completion returns | — |
 | `n_ctx 16384`, `ub 1024` | boots | — |
 | `n_ctx 24576`, `ub 1024` | boots | — |
-| `n_ctx 28672`, `ub 1024` | boots; peak `vram0 18,424 MiB`, `gtt 561 MiB`, `rss 17,054 MiB` (4k prefill leg) |
-| `n_ctx 32768`, `ub 1024` | **refused** by the spill guard (`compute 6,770 MiB`, total `24,073 MiB` of `23,256 MiB`); boots with `--llama-allow-spill 2` | `25,685` / — (spill) |
-| `n_ctx 65536`, `ub 256` | boots | `21,713` / — |
+| `n_ctx 28672`, `ub 1024` | boots; 27-tok completion returns (`peak` not sampled on this leg — the sampler fix landed later) | — |
+| `n_ctx 32768`, `ub 1024` | **refused** by the spill guard (`compute 6,770 MiB`, total `24,073 MiB` of `23,256 MiB`); boots with `--llama-allow-spill 2` | combined drm-resident `25,685 MiB` (old sampler; vram0/gtt not split) |
+| `n_ctx 65536`, `ub 256` | boots | combined drm-resident `21,713 MiB` (old sampler) |
 | `n_ctx 262144`, `ub 1024` | **does not boot** (49,872 MiB reserve; 24,576 MiB single tensor) | — |
 | `n_ctx 262144`, `ub 64`, `--llama-allow-spill 4` | boots; verdict `state=allowed-spill`, `fits=false`, `fit_n_ctx=254208`; 27-tok completion returns | `23,076` / `1,431` |
 | `n_ctx 262144`, `ub 64` + DSpark `--llama-dflash 3` | **does not boot**: the draft context's `1,024 MiB` K/V buffer cannot allocate (`23,858 MiB already allocated`) | — |
@@ -500,6 +500,8 @@ Admission lines on stderr (`0705`): the same four `DOWNGRADE src=sycl …` keys 
 | `tg d0` 128-tok rate | `38.5 t/s` | `12.8 t/s` |
 | `pp4k` | `634.4 t/s` | `44.0 t/s` |
 | Peak `vram0` / `gtt` | `18,425` / `328 MiB` | `19,637` / `637 MiB` |
+
+The DSpark peak rows are from short 8-token legs; the OpenCL 262,144 served-target leg peaked at `24,096` / `282 MiB` with `verdict fits=true` and `/props downgrades = []`, while SYCL at `262144 ub 64` peaked at `23,076` / `1,431 MiB` with `verdict state=allowed-spill, fits=false`.
 
 The DSpark acceptance rate matches the OpenCL arm (`71.4%` on the 8-token answer; `26.8%` vs `27.8%` on 128 tokens — within one accepted draft of each other). The SYCL rates are 3–27× behind OpenCL because the four declined ops (11.4) run on the CPU.
 
