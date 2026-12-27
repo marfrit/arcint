@@ -1,0 +1,429 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sun, 27 Dec 2026 09:20:00 +0100
+Subject: [PATCH] sycl: 0701 - opt-in ggml-ftrace (Fusionator) graph timing hooks
+
+Wire ggml-ftrace (fusionator-trace v1.0) into ggml-sycl's graph compute
+loop and tag the MUL_MAT / FLASH_ATTN_EXT / fused dispatch paths so
+paired OpenCL vs SYCL prefill/decode Fusionator traces can be captured
+on the same card with zero overhead when GGML_FTRACE_OUT is unset.
+
+When GGML_FTRACE_OUT is set, each non-view compute node is bracketed by
+stream->wait() + steady_clock around ggml_backend_sycl_graph_compute_one
+and emitted via ggml_ftrace_graph_end() with numeric lead-index
+fused_group IDs matching 0277-ggml-ftrace-writer.patch.
+
+Co-Authored-By: Antigravity <noreply@google.com>
+---
+ ggml/src/ggml-sycl/fattn.cpp     |   6 ++
+ ggml/src/ggml-sycl/ggml-sycl.cpp | 194 ++++++++++++++++++++++++++++++++++-----
+ 2 files changed, 179 insertions(+), 21 deletions(-)
+
+diff --git a/ggml/src/ggml-sycl/fattn.cpp b/ggml/src/ggml-sycl/fattn.cpp
+index 0395ca3..e3783c8 100644
+--- a/ggml/src/ggml-sycl/fattn.cpp
++++ b/ggml/src/ggml-sycl/fattn.cpp
+@@ -358,10 +358,12 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
+     }
+ 
+     const best_fattn_kernel fk = ggml_sycl_get_best_fattn_kernel(ggml_sycl_get_device(), dst);
++    extern thread_local const char * g_sycl_ftrace_kernel;
+     switch (fk) {
+         case BEST_FATTN_KERNEL_NONE:
+             GGML_ABORT("Not support Flash-Attention");
+         case BEST_FATTN_KERNEL_ONEDNN:
++            g_sycl_ftrace_kernel = "sycl_fa_onednn";
+             // guarded: ggml_sycl_flash_attn_ext_onednn() is only defined under GGML_SYCL_DNNL;
+             // the reference must be compiled out here or the GGML_SYCL_DNNL=0 build fails to link.
+ #if GGML_SYCL_DNNL
+@@ -369,15 +371,19 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
+ #endif
+             break;
+         case BEST_FATTN_KERNEL_TILE:
++            g_sycl_ftrace_kernel = "sycl_fa_tile";
+             ggml_sycl_flash_attn_ext_tile(ctx, dst);
+             break;
+         case BEST_FATTN_KERNEL_VEC:
++            g_sycl_ftrace_kernel = "sycl_fa_vec";
+             ggml_sycl_flash_attn_ext_vec(ctx, dst);
+             break;
+         case BEST_FATTN_KERNEL_DPAS:
++            g_sycl_ftrace_kernel = "sycl_fa_dpas";
+             ggml_sycl_flash_attn_ext_dpas(ctx, dst);
+             break;
+         case BEST_FATTN_KERNEL_MKL:
++            g_sycl_ftrace_kernel = "sycl_fa_mkl";
+             ggml_sycl_flash_attn_ext_mkl(ctx, dst);
+             break;
+     }
+diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
+index 6fd2190..cc1190a 100644
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -11,6 +11,10 @@
+ //
+ 
+ #include <algorithm>
++#include <chrono>
++#include "ggml-ftrace.h"
++
++thread_local const char * g_sycl_ftrace_kernel = nullptr;
+ #include <array>
+ #include <assert.h>
+ #include <atomic>
+@@ -3323,6 +3327,7 @@ inline void ggml_sycl_op_mul_mat_sycl(
+         } else {
+             stream->memcpy(src1_as_bf16.get(), src1_ddf_i, src1_ncols*ne10*sizeof(bf16_t));
+         }
++        g_sycl_ftrace_kernel = "sycl_mm_bf16_dnnl";
+         DnnlGemmWrapper::row_gemm(ctx, row_diff, src1_ncols, ne10,
+                                   src0_dd_i, DnnlGemmWrapper::to_dt<bf16_t>(),
+                                   src1_as_bf16.get(), DnnlGemmWrapper::to_dt<bf16_t>(),
+@@ -3346,6 +3351,7 @@ inline void ggml_sycl_op_mul_mat_sycl(
+     if (ggml_is_quantized(src0->type) && ggml_is_contiguous(src0) && row_diff == src0->ne[1] &&
+         ggml_sycl_fused_dequant_gemm(src0->type, src0_reordered, src0_dd_i, src1_ddf_i, src1->type, ggml_sycl_src1_prec(dst), dst_dd_i,
+                                      row_diff, src1_ncols, ne10, ldc, ctx.pool(), stream)) {
++        g_sycl_ftrace_kernel = "sycl_mm_fused_dequant";
+         return;
+     }
+ 
+@@ -3383,6 +3389,7 @@ inline void ggml_sycl_op_mul_mat_sycl(
+ 
+ #if GGML_SYCL_DNNL
+         if (g_ggml_sycl_enable_dnn && ggml_sycl_dnnl_has_optimized_gemm(ggml_sycl_get_device())) {
++                g_sycl_ftrace_kernel = (src0->type == GGML_TYPE_F16) ? "sycl_mm_f16_dnnl" : "sycl_mm_dequant_f16_dnnl";
+                 DnnlGemmWrapper::row_gemm(ctx,row_diff, src1_ncols , ne10, src0_ptr,
+                                      DnnlGemmWrapper::to_dt<sycl::half>(), src1_ptr, DnnlGemmWrapper::to_dt<sycl::half>(),
+                                       dst_dd_i, DnnlGemmWrapper::to_dt<float>(), stream);
+@@ -3390,6 +3397,7 @@ inline void ggml_sycl_op_mul_mat_sycl(
+         else
+ #endif
+         {
++            g_sycl_ftrace_kernel = (src0->type == GGML_TYPE_F16) ? "sycl_mm_f16_mkl" : "sycl_mm_dequant_f16_mkl";
+             const float alpha = 1.0f;
+             const float beta  = 0.0f;
+             SYCL_CHECK(CHECK_TRY_ERROR(dpct::gemm(
+@@ -5269,9 +5277,11 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
+         // KQ + KQV multi-batch
+         ggml_sycl_mul_mat_batched_sycl(ctx, src0, src1, dst);
+     } else if (use_dequantize_mul_mat_vec) {
++        g_sycl_ftrace_kernel = "sycl_mm_dmmv";
+         opt_for_reorder(&ctx, src0, src1, dst, mul_mat_algo::DMMV);
+         ggml_sycl_op_mul_mat<no_quantize_q8_1>(ctx, src0, src1, dst, ggml_sycl_op_dequantize_mul_mat_vec);
+     } else if (use_mul_mat_vec_q) {
++        g_sycl_ftrace_kernel = (src1->ne[1] > 1) ? "sycl_mm_xmx_batch" : "sycl_mm_mmvq";
+         opt_for_reorder(&ctx, src0, src1, dst, mul_mat_algo::MMVQ);
+         ggml_tensor_extra_gpu * extra = static_cast<ggml_tensor_extra_gpu *>(src0->extra);
+         if (extra && extra->optimized_feature.reorder) {
+@@ -5280,6 +5290,7 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
+             ggml_sycl_op_mul_mat<quantize_q8_1>(ctx, src0, src1, dst, ggml_sycl_op_mul_mat_vec_q);
+         }
+     } else if (use_mul_mat_q) {
++        g_sycl_ftrace_kernel = "sycl_mm_mmq";
+         ggml_sycl_op_mul_mat<quantize_q8_1>(ctx, src0, src1, dst, ggml_sycl_op_mul_mat_q);
+     } else {
+         ggml_sycl_op_mul_mat<no_quantize_q8_1>(ctx, src0, src1, dst, ggml_sycl_op_mul_mat_sycl);
+@@ -6549,6 +6560,7 @@ static const char * ggml_backend_sycl_get_name(ggml_backend_t backend) {
+ }
+ 
+ static void ggml_backend_sycl_free(ggml_backend_t backend) {
++    if (ggml_ftrace_config_env()->enabled) { ggml_ftrace_close(); }
+     ggml_backend_sycl_context * sycl_ctx = (ggml_backend_sycl_context *)backend->context;
+ 
+     delete sycl_ctx;
+@@ -6773,39 +6785,45 @@ static int ggml_sycl_try_gdn_cache_fusion(const ggml_cgraph * cgraph, int node_i
+     return skip;
+ }
+ 
+-static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
+-    ggml_sycl_conv_window_match conv_window;
+-    for (int i = 0; i < cgraph->n_nodes; i++) {
++static void ggml_backend_sycl_graph_compute_one(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph,
++                                                 ggml_sycl_conv_window_match & conv_window, int & i,
++                                                 const char ** fused_name_out, int * span_out) {
++        *fused_name_out = nullptr;
++        *span_out       = 1;
+         ggml_tensor * node = cgraph->nodes[i];
+         if (ggml_sycl_is_view_or_noop(node)) {
+-            continue;
++            return;
+         }
+         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+-            continue;
++            return;
+         }
+ 
+         // Run the window and cache updates at the convolution.
+         if (conv_window.concat == nullptr && node->op == GGML_OP_CONCAT &&
+             ggml_sycl_match_conv_window(cgraph, i, conv_window)) {
+-            continue;
++            return;
+         }
+         if (conv_window.concat != nullptr) {
+             if (std::find(conv_window.cont, conv_window.cont + conv_window.n_slots, node) != conv_window.cont + conv_window.n_slots ||
+                 std::find(conv_window.cpy, conv_window.cpy + conv_window.n_slots, node) != conv_window.cpy + conv_window.n_slots) {
+-                continue;
++                return;
+             }
+             if (node == conv_window.conv) {
++                g_sycl_ftrace_kernel = "sycl_ssm_conv_window";
+                 ggml_sycl_ssm_conv_window(*sycl_ctx, conv_window);
++                *span_out   = (conv_window.last_idx - i) + 1;
+                 i           = conv_window.last_idx;
+                 conv_window = {};
+-                continue;
++                return;
+             }
+         }
+ 
+         const int nodes_to_skip = ggml_sycl_fuse(*sycl_ctx, cgraph, i);
+         if (nodes_to_skip != 0) {
++            *fused_name_out = "sycl_fuse";
++            *span_out       = nodes_to_skip + 1;
+             i += nodes_to_skip;
+-            continue;
++            return;
+         }
+ #ifndef NDEBUG
+         assert(node->buffer->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device));
+@@ -6820,48 +6838,69 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
+             ggml_sycl_gated_delta_net_fused_cache fused_state_cpy;
+             const int gdn_nodes_to_skip = ggml_sycl_try_gdn_cache_fusion(cgraph, i, fused_state_cpy);
+             if (gdn_nodes_to_skip > 0) {
++                g_sycl_ftrace_kernel = "sycl_gdn_cache_fused";
+                 ggml_sycl_op_gated_delta_net_fused_cache(*sycl_ctx, node, fused_state_cpy);
++                *fused_name_out = "gdn_cache_fused";
++                *span_out       = gdn_nodes_to_skip + 1;
+                 i += gdn_nodes_to_skip;
+-                continue;
++                return;
+             }
+         }
+         if (node->op == GGML_OP_ADD &&
+             ggml_sycl_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL }, {}) &&
+             ggml_sycl_op_add_rms_norm_fused(*sycl_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2])) {
++            g_sycl_ftrace_kernel = "sycl_add_rms_norm_mul_fused";
++            *fused_name_out      = "add_rms_norm_mul";
++            *span_out            = 3;
+             i += 2;
+-            continue;
++            return;
+         }
+         if (node->op == GGML_OP_RMS_NORM &&
+             ggml_sycl_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD }, {})) {
++            g_sycl_ftrace_kernel = "sycl_rms_norm_mul_add_fused";
+             ggml_sycl_op_rms_norm_fused_add(*sycl_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
++            *fused_name_out = "rms_norm_mul_add";
++            *span_out       = 3;
+             i += 2;
+-            continue;
++            return;
+         }
+         if (node->op == GGML_OP_RMS_NORM &&
+             ggml_sycl_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
++            g_sycl_ftrace_kernel = "sycl_rms_norm_mul_fused";
+             ggml_sycl_op_rms_norm_fused(*sycl_ctx, node, cgraph->nodes[i + 1]);
++            *fused_name_out = "rms_norm_mul";
++            *span_out       = 2;
+             i++;
+-            continue;
++            return;
+         }
+         // qwen35 GDN l2 norms are emitted as rms_norm + scalar scale (models.h
+         // build_gdn_l2_norm), which the rms_norm+mul fusion above cannot match
+         if (node->op == GGML_OP_RMS_NORM &&
+             ggml_sycl_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_SCALE }, {})) {
++            g_sycl_ftrace_kernel = "sycl_rms_norm_scale_fused";
+             ggml_sycl_op_rms_norm_scale_fused(*sycl_ctx, node, cgraph->nodes[i + 1]);
++            *fused_name_out = "rms_norm_scale";
++            *span_out       = 2;
+             i++;
+-            continue;
++            return;
+         }
+         if (node->op == GGML_OP_ADD &&
+             ggml_sycl_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_ADD }, {})) {
++            g_sycl_ftrace_kernel = "sycl_add_add_fused";
+             ggml_sycl_op_add_add_fused(*sycl_ctx, node, cgraph->nodes[i + 1]);
++            *fused_name_out = "add_add";
++            *span_out       = 2;
+             i++;
+-            continue;
++            return;
+         }
+         if (node->op == GGML_OP_UNARY &&
+             ggml_sycl_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { ggml_get_unary_op(node) })) {
++            g_sycl_ftrace_kernel = "sycl_unary_mul_fused";
+             ggml_sycl_op_unary_mul_fused(*sycl_ctx, node, cgraph->nodes[i + 1]);
++            *fused_name_out = "unary_mul";
++            *span_out       = 2;
+             i++;
+-            continue;
++            return;
+         }
+         // ADD(bias) + UNARY + MUL(scale) with both broadcast over dim 0, the form the branch
+         // above cannot take; ggml_get_unary_op() asserts, so check the op first.
+@@ -6869,9 +6908,12 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
+             cgraph->nodes[i + 1]->op == GGML_OP_UNARY &&
+             ggml_sycl_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL },
+                                { ggml_get_unary_op(cgraph->nodes[i + 1]) })) {
++            g_sycl_ftrace_kernel = "sycl_add_unary_mul_fused";
+             ggml_sycl_op_add_unary_mul_fused(*sycl_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
++            *fused_name_out = "add_unary_mul";
++            *span_out       = 3;
+             i += 2;
+-            continue;
++            return;
+         }
+ 
+         // Batch consecutive independent same-shape F32 L2_NORM siblings (the GDN q/k
+@@ -6880,28 +6922,40 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
+         if (node->op == GGML_OP_L2_NORM) {
+             const int l2_batch_skip = ggml_sycl_l2_norm_batch_fused(*sycl_ctx, cgraph, i);
+             if (l2_batch_skip > 0) {
++                g_sycl_ftrace_kernel = "sycl_l2_norm_batch_fused";
++                *fused_name_out      = "l2_norm_batch";
++                *span_out            = l2_batch_skip + 1;
+                 i += l2_batch_skip;
+-                continue;
++                return;
+             }
+         }
+ 
+         if (node->op == GGML_OP_SSM_CONV &&
+             ggml_sycl_can_fuse(cgraph, i, { GGML_OP_SSM_CONV, GGML_OP_ADD, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU })) {
++            g_sycl_ftrace_kernel = "sycl_ssm_conv_add_silu_fused";
+             ggml_sycl_ssm_conv_fused(*sycl_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
++            *fused_name_out = "ssm_conv_add_silu";
++            *span_out       = 3;
+             i += 2;
+-            continue;
++            return;
+         }
+ 
+         if (node->op == GGML_OP_SSM_CONV &&
+             ggml_sycl_can_fuse(cgraph, i, { GGML_OP_SSM_CONV, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU })) {
++            g_sycl_ftrace_kernel = "sycl_ssm_conv_silu_fused";
+             ggml_sycl_ssm_conv_fused(*sycl_ctx, node, nullptr, cgraph->nodes[i + 1]);
++            *fused_name_out = "ssm_conv_silu";
++            *span_out       = 2;
+             i++;
+-            continue;
++            return;
+         }
+ 
+         if (node->op == GGML_OP_MUL_MAT && ggml_sycl_mul_mat_glu_fused(*sycl_ctx, cgraph, i)) {
++            g_sycl_ftrace_kernel = "sycl_mul_mat_glu_fused";
++            *fused_name_out      = "mul_mat_glu";
++            *span_out            = 3;
+             i += 2;
+-            continue;
++            return;
+         }
+ 
+         bool ok = ggml_sycl_compute_forward(*sycl_ctx, node);
+@@ -6909,7 +6963,105 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
+             GGML_LOG_ERROR("%s: error: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
+         }
+         GGML_ASSERT(ok);
++}
++
++static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
++    const bool ftrace_cfg_on = ggml_ftrace_config_env()->enabled;
++    bool ftrace_rec = false;
++    if (ftrace_cfg_on) {
++        static std::atomic<bool> dev_registered{false};
++        if (!dev_registered.exchange(true)) {
++            static std::string dev_name;
++            static std::string dev_drv;
++            dpct::device_info prop;
++            dpct::get_device_info(prop, dpct::dev_mgr::instance().get_device(sycl_ctx->device));
++            dev_name = prop.get_name();
++            dev_drv  = dpct::dev_mgr::instance().get_device(sycl_ctx->device).get_info<sycl::info::device::driver_version>();
++            ggml_ftrace_device fdev{};
++            fdev.name               = dev_name.c_str();
++            fdev.driver             = dev_drv.c_str();
++            fdev.bandwidth_gbs      = 453.0;
++            fdev.bandwidth_method   = "nominal-b60";
++            fdev.launch_cost_us     = 2.0;
++            fdev.launch_cost_method = "nominal-l0";
++            ggml_ftrace_set_device("sycl", &fdev);
++        }
++        ftrace_rec = ggml_ftrace_graph_begin();
++    }
++
++    ggml_sycl_conv_window_match conv_window;
++    if (!ftrace_rec) {
++        const char * fn = nullptr;
++        int span = 1;
++        for (int i = 0; i < cgraph->n_nodes; i++) {
++            ggml_backend_sycl_graph_compute_one(sycl_ctx, cgraph, conv_window, i, &fn, &span);
++        }
++        return;
++    }
++
++    std::vector<ggml_ftrace_node> fnodes(cgraph->n_nodes);
++    std::vector<std::string> kbufs;
++    std::vector<std::string> gbufs;
++    kbufs.reserve(cgraph->n_nodes);
++    gbufs.reserve(cgraph->n_nodes);
++    for (auto & fn : fnodes) {
++        fn = ggml_ftrace_node{};
++        fn.device_us = -1.0;
++    }
++
++    queue_ptr st = sycl_ctx->stream();
++    int fg_id = 0;
++    for (int i = 0; i < cgraph->n_nodes; i++) {
++        ggml_tensor * node = cgraph->nodes[i];
++        if (ggml_sycl_is_view_or_noop(node)) {
++            fnodes[i].device_us = 0.0;
++            continue;
++        }
++        if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
++            fnodes[i].skipped = "no-compute-flag";
++            fnodes[i].device_us = 0.0;
++            continue;
++        }
++        const int start_i = i;
++        g_sycl_ftrace_kernel = nullptr;
++        const char * fused_name = nullptr;
++        int span = 1;
++        st->wait();
++        const auto t0 = std::chrono::steady_clock::now();
++        ggml_backend_sycl_graph_compute_one(sycl_ctx, cgraph, conv_window, i, &fused_name, &span);
++        st->wait();
++        const auto t1 = std::chrono::steady_clock::now();
++        const double us = std::chrono::duration<double, std::micro>(t1 - t0).count();
++
++        std::string kname = g_sycl_ftrace_kernel ? std::string(g_sycl_ftrace_kernel)
++                                                 : (std::string("sycl_") + ggml_op_name(node->op));
++        if (node->op == GGML_OP_MUL_MAT && node->src[0] != nullptr) {
++            kname += "_";
++            kname += ggml_type_name(node->src[0]->type);
++        } else if (node->op == GGML_OP_FLASH_ATTN_EXT && node->src[1] != nullptr) {
++            kname += "_";
++            kname += ggml_type_name(node->src[1]->type);
++        }
++        kbufs.push_back(std::move(kname));
++        fnodes[start_i].kernel    = kbufs.back().c_str();
++        fnodes[start_i].launches  = 1;
++        fnodes[start_i].device_us = us;
++        if (span > 1 && fused_name != nullptr) {
++            (void) fg_id;
++            gbufs.push_back(std::to_string(start_i));
++            const char * gid = gbufs.back().c_str();
++            fnodes[start_i].fused_lead  = true;
++            fnodes[start_i].fused_group = gid;
++            fnodes[start_i].fused_name  = fused_name;
++            for (int k = start_i + 1; k <= i && k < cgraph->n_nodes; ++k) {
++                fnodes[k].fused_lead  = false;
++                fnodes[k].fused_group = gid;
++                fnodes[k].fused_name  = fused_name;
++                fnodes[k].device_us   = 0.0;
++            }
++        }
+     }
++    ggml_ftrace_graph_end(cgraph, fnodes.data(), nullptr, 0.0);
+ }
+ 
+ #ifdef GGML_SYCL_GRAPH

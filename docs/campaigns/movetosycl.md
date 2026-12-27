@@ -282,9 +282,44 @@ Every distinct `.cl` file touched or added across the 439 patches at `45be87ad` 
     | SYCL `GGML_SYCL_ENABLE_GRAPH=1` | `760.1 t/s` | `970.2 t/s` | `840.7 t/s` | `27.8 / 25.6 / 20.7 t/s` | Slightly slower decode + capture cost |
 
   - **Root cause of remaining prefill gap & host RSS (`code` + `measured-here`):**
-    1. **Prefill (`pp693` -35.8%, `pp4279` -16.5%):** `fused-gemm.cpp:1062` (`fg_plain_ok`) explicitly excludes dense K-quants (`Q4_K`/`Q6_K`/`Q5_K`/`Q8_0`), so every prefill chunk (`N > 80`) runs `to_fp16_sycl` (materializing ~44 GB of FP16 weights to VRAM across 40 layers) + oneDNN/oneMKL FP16 GEMM (reading them back), adding ~0.22–0.32 s per chunk vs OpenCL's in-register fused DPAS GEMM (`mul_mm_kq_i8.cl` / `mul_mm_kq_2d.cl`). Additionally, `fattn-onednn.cpp:78` requires `K->ne[1] >= 1024`, bypassing oneDNN SDPA at `pp693`.
-    2. **Host `VmRSS` (`13,867 MiB` vs OpenCL `704 MiB`):** Benign clean file-backed `mmap()` pages (`use_mmap=true` is enabled on SYCL and touched during pinned staging copy to VRAM; OpenCL declines `mmap` and uses `fread`).
+    1. **RAM vs Disk & `arcwell` (`measured-here` on B60 `8086:e211` / B70 `8086:e223`):**
+       - Host `VmRSS = 13,867 MiB` on SYCL (vs OpenCL `704 MiB`) is clean, reclaimable file-backed `mmap()` pages (`use_mmap=true` on SYCL; OpenCL disables `mmap` and uses `fread` + chunked upload). On **warm** load (`5.51 s` vs OpenCL `10.51 s`), pages arrive from **host RAM** (page cache / ZFS ARC); on **cold** load (`44.15 s` vs OpenCL `65.59 s`), they arrive from **disk**.
+       - During **prefill itself**, weight dequantization (`to_fp16_sycl` + oneDNN GEMM) is pure **VRAM → VRAM** and never touches disk or host RAM.
+       - **`arcwell` (`0605`) does not help MVP 1 (Cydonia 24B on B60 `8086:e211`)** for two independent reasons: (a) `arcwell` is bound to `0000:0f:00.0` (B70 `8086:e223`, `/dev/nvme0n1`), not B60 `0000:06:00.0`; and (b) `/models` is ZFS (`rpool`), which does not support `FS_IOC_FIEMAP` block extents. `arcwell` applies to **MVP 4 (`arcint-flashnext` on raw NVMe ext4 + B70 `8086:e223`)** once ported to Level Zero DMA-BUF external memory.
+    2. **Paired Fusionator Prefill Trace (`0701-sycl-ftrace-hooks.patch`, B60 `8086:e211`, Cydonia 24B Q4_K_M, `q8_0` KV, `measured-here`):**
+       - **`pp693` (step 1: `N=171` at `depth=512`, KV len `683`):** OpenCL `157.50 ms` vs SYCL `372.02 ms` (`+214.51 ms`, `2.36×`):
+         - **`MUL_MAT` `q4_K` + `q6_K` (`+186.0 ms` = `+151.3 ms` steady + `34.6 ms` first-call oneDNN JIT for `N=171`):** SYCL runs 2-pass `to_fp16_sycl` + oneDNN FP16 GEMM (`315.27 ms`) vs OpenCL's fused in-register INT8 DPAS `kernel_mul_mm_kq2d_q4_K_i8` + FP16 `kq2d_q6_K` (`129.31 ms`). Breakdown: `ffn_gate[q4_K]` `+47.93 ms` steady (`+12.14 ms` JIT), `ffn_up[q4_K]` `+48.30 ms`, `ffn_down[q4_K]` `+19.86 ms`, `ffn_down[q6_K]` `+19.30 ms`, `attn_{q,o,k,v}` `+15.94 ms` steady (`+22.49 ms` JIT).
+         - **`FLASH_ATTN_EXT` `q8_0` (`+23.95 ms`, `2.53×` slower):** `fattn-onednn.cpp:78` gates quantized-KV oneDNN SDPA at `K->ne[1] >= 1024`, forcing `K=683` onto scalar `sycl_fa_tile_q8_0` (`988.8 µs/layer`, `39.55 ms`) vs OpenCL XMX `flash_attn_f32_f16_dpas2` (`389.4 µs/layer`, `15.60 ms`).
+         - **Other ops (`+2.28 ms` net):** `SWIGLU` SYCL `-1.20 ms` faster (`7.34` vs `8.54 ms`); `ROPE` `+1.64 ms`, `SET_ROWS` `+1.34 ms`, `ADD+RMS_NORM` `+1.05 ms`, `f32` FWHT `+1.77 ms`.
+       - **`pp4279` (step 1: full ubatch `N=512` at `depth=512`, KV len `1024`):** OpenCL `396.35 ms` vs SYCL `508.34 ms` (`+111.99 ms` total, **`+89.37 ms` steady-state** excluding a one-time `22.62 ms` first-layer oneDNN SDPA JIT):
+         - **`FLASH_ATTN_EXT` `q8_0` — SYCL wins `1.67×` steady-state (`-17.82 ms`):** `sycl_fa_onednn_q8_0` runs at `667.2 µs/layer` (`26.69 ms` steady) vs OpenCL `flash_attn_f32_f16_dpas2` at `1,113.1 µs/layer` (`44.51 ms`).
+         - **`SWIGLU` — SYCL wins `1.51×` (`-10.84 ms`):** `21.17 ms` vs `32.01 ms`.
+         - **`ADD + RMS_NORM + MUL` — SYCL wins (`-0.44 ms`):** fused `add_rms_norm_mul` `6.86 ms` vs OpenCL `7.30 ms`.
+         - **`MUL_MAT` `q4_K` + `q6_K` (`+114.69 ms`, `1.37×` — 100% of the remaining prefill gap!):**
+           - `ffn_gate[q4_K] 5120×32768 N=512`: OpenCL `2,041 µs` (`79.51 ms`) vs SYCL `3,048 µs` (`118.93 ms`, **`+39.42 ms`**).
+           - `ffn_up[q4_K] 5120×32768 N=512`: OpenCL `2,005 µs` (`78.07 ms`) vs SYCL `3,030 µs` (`118.21 ms`, **`+40.14 ms`**).
+           - `ffn_down[q4_K] 32768×5120 N=512`: OpenCL `2,638 µs` (`52.79 ms`) vs SYCL `3,197 µs` (`63.93 ms`, **`+11.14 ms`**).
+           - `attn_{q,o,k,v}[q4_K]`: **`+18.17 ms`**.
+           - `ffn_down[q6_K] 32768×5120 N=512`: OpenCL `3,439 µs` (`64.83 ms`, FP16 DPAS) vs SYCL `3,596 µs` (`68.36 ms`, FP16 oneDNN) — only **`+3.52 ms` (`+4.6%`)**, proving that at `N=512` B60's FP16 XMX ceiling is ~`3.0–3.6 ms` and the **`+108.9 ms` `q4_K` advantage in OpenCL specifically comes from `mul_mm_kq_i8.cl` using B60's `2×`-throughput INT8 DPAS XMX**!
+    3. **Prior-art survey (`code` + upstream `ggml-org/llama.cpp` as of 2026-12-27, vs pinned `74e7f44` from 2026-12-03):**
+       - **Already merged upstream post-`74e7f44` (backportable directly):**
+         - **PR `#32728` / `#32730` / `#32733` / `#32750`** (merged 2026-12-06 → 2026-12-26): **`sycl: XMX enablement 1/4–4/4` — Dense & MoE on-line dequant ESIMD XMX GEMM** (`ggml_sycl_dense_dequant_gemm_esimd`). Eliminates 2-pass `to_fp16_sycl` + oneDNN VRAM round-trip and per-`N` JIT for `N <= 256–512` (PR `#32750` reports `+55%` to `+185%` at `ub=64..256` and `+25%` at `ub=512` on dense 27B Q4_K_XL on a single B60; PR `#32730` reports `+32.9%` prefill / `+10.3%` decode on Flash-Next MoE!). Uses FP16 DPAS, so it closes `N <= 256` (`pp693`) completely and helps `N=512` partially, while leaving the `2×` INT8 DPAS gap at `N=512` open.
+         - **PR `#34401`** (merged 2026-12-16): `sycl: port CUDA's Inkling 2 fusions` (directly accelerates MVP 2 `arcint-inkling`!).
+         - **PR `#35201`** (merged 2026-12-27): `sycl: decode IQ4_NL/IQ4_XS codes with bit logic instead of a table` (directly accelerates MVP 2 `IQ4_NL`!).
+         - **PR `#35447`** (merged 2026-12-26): `sycl: use DPAS for F16 KV decode on Xe2 at head size 128`.
+         - **PR `#33487`** (merged 2026-12-26): `sycl: Add kv_rows support for GGML_OP_FLASH_ATTN_EXT on SYCL` (needed for SWA / paged KV).
+         - **PR `#35865`** (merged 2026-12-27): `SYCL: copy same-device tensors with a plain memcpy`.
+         - **PR `#32944`** (merged 2026-12-01, verify if in `74e7f44`): `sycl: Add GDN Replay support`.
+       - **Open upstream PRs worth watching/cherry-picking:**
+         - **PR `#34832`**: `sycl: overlap K/V staging with compute in the DPAS decode FA kernel` (faster quantized-KV decode).
+         - **PR `#35005`**: `SYCL: gdn fused prefill optimization` (relevant to MVP 2/3/4 Gated Delta Net).
+         - **PR `#32961`**: `sycl: Enable MMQ for Q4_0/Q4_1/Q5_0/Q5_1/Q8_0` (re-enables MMQ with `q8_1` tail-zero fix; K-quants still blocked on `#32607` `QI > WARP_SIZE`).
+         - **PR `#32604`**: Xe-LPG+ XMX ESIMD GEMM (`Uzlopak/xmx-mul-mat`).
+       - **In-repo / local prior art:** `arcint`'s own OpenCL `mul_mm_kq_i8.cl` (in-register Q4_K/Q5_K/Q6_K × INT8 `dpas` XMX — the exact source of OpenCL's `+108.9 ms` lead at `N=512`) and local `sycl-tla` Xe2 CUTLASS templates.
 
-- **Immediate next steps (MVP 1b kernel port → MVP 1d exit gate):**
-  1. Port `arcint`'s in-register fused `Q4_K` / `Q6_K` Xe2 XMX INT8/FP16 DPAS prefill GEMM (`mul_mm_kq_i8.cl` / `mul_mm_kq_2d.cl` → `0701-sycl-xe2-kq-dpas-gemm.patch`) to eliminate the `to_fp16_sycl` VRAM round-trip on dense prefill (target: close `pp693` from `760` → `>= 1,125 t/s` and `pp4279` from `971` → `>= 1,105 t/s`, and also eliminate the 2 `q8_0 big=1` FP16-overflow failures in `test-backend-ops`).
-  2. Run the formal MVP 1 exit gate on B60: KL capture (`tools/capture_vs_capture.py`, `<= +0.03 nats` / `<= 1.0 pt` argmax) and 10-run interleaved answer-quality battery (`tests/acceptance/answers.py`, Fisher `p >= 0.05`).
+- **Immediate next steps (MVP 1c prefill closure → MVP 1d exit gate):**
+  1. **`0702-sycl-fa-onednn-kv-threshold.patch`** (tiny, ~5 lines): lower `fattn-onednn.cpp:78` quantized-KV threshold from `K->ne[1] >= 1024` to `K->ne[1] >= 256` (when `Q->ne[1] >= 32`) → eliminates the `+23.95 ms` `sycl_fa_tile_q8_0` fallback at `pp693` (`K=683`), bringing FA from `39.55 ms` down to `~15 ms`.
+  2. **`0703-sycl-xmx-dense-online-dequant.patch`** (backport upstream PRs `#32728`/`#32730`/`#32733`/`#32750` merged 2026-12-26) **OR** direct **`0703-sycl-xe2-kq-i8-dpas-gemm.patch`** (port `arcint`'s `mul_mm_kq_i8.cl` INT8 DPAS XMX kernel to ESIMD/SYCL for `Q4_K`/`Q6_K`/`Q5_K`/`Q8_0`):
+     - Backporting `#32728`–`#32750` gives immediate dense + MoE online-dequant XMX across ALL quant types (helping MVP 1 `pp693` AND MVP 2/3/4/5/6/7!) AND eliminates oneDNN per-`N` JIT.
+     - Adding an **Xe2 INT8 DPAS (`s8×u8`/`s8×s8`) ESIMD path for `Q4_K` (and `Q6_K`/`Q8_0`)** on top of the dense ESIMD framework closes the remaining `~108 ms` `N=512` gap (making SYCL **faster than OpenCL on `pp693`, `pp4279`, `pp16503`, load, AND decode**, and also eliminating the 2 `q8_0 big=1` FP16-overflow failures in `test-backend-ops`).
+  3. Run the formal MVP 1 exit gate on B60: KL capture (`tools/capture_vs_capture.py`, `<= +0.03 nats` / `<= 1.0 pt` argmax) and 10-run interleaved answer-quality battery (`tests/acceptance/answers.py`, Fisher `p >= 0.05`).
