@@ -262,7 +262,29 @@ Every distinct `.cl` file touched or added across the 439 patches at `45be87ad` 
     - Full SYCL AOT (`bmg-g21`) build against pinned `74e7f44` + 440 patches: **PASS** (`arcint` 321 MiB, `arcint-test syclcard`: 3/3).
   - Verified read-only on dual-Battlemage GPU host (zero GPU allocation; live serving units untouched):
     - `arcint 2.0.1 Release, IntelLLVM 2026.1.1` enumerated both GPUs via Level Zero with PCI IDs, BDFs, and VRAM: `level_zero:0 (Intel(R) Arc(TM) Pro B60 Graphics, pci 8086:e211 @ 0000:06:00.0), 22.7 GiB` and `level_zero:1 (Intel(R) Arc(TM) Pro B70 Graphics, pci 8086:e223 @ 0000:0f:00.0), 30.3 GiB`, enforcing multi-GPU explicit-choice refusal cleanly.
-- **Immediate next steps (Wave 0 GPU gate → MVP 1a):**
-  1. Schedule a B60 (`8086:e211`) card window per `docs/sop-card-window.md` (both B60 and B70 are currently serving live user units).
-  2. Run `test-backend-ops` (SYCL AOT `bmg-g21`) on B60 to record the Wave 0 op pass/fail baseline.
-  3. Boot `arcint-writer` (`TheDrummer_Cydonia-24B-v4.3-Q4_K_M.gguf`, `--n-ctx 98304 --llama-kv q8_0`, `--device 8086:e211`) on SYCL and capture the MVP 1a baseline (pp512, pp4096, pp16k, decode, peak VRAM, KL) paired against OpenCL in the same card window.
+- **2026-12-27 (MVP 1a B60 card window — FIRST PAIRED BASELINE, `measured-here`):**
+  - Card: Arc Pro B60 (`8086:e211`, 24 GiB, driver `libze-intel-gpu1 26.27.39122.11-0`, `libze1 1.20.6-1`, oneAPI `2026.1.1`, ZFS ARC `4.11 GiB`).
+  - Binaries: OpenCL `arcint 2.0.0-1` (`572afdb7`, sha256 `3e243d635cf8...`) vs SYCL AOT `bmg-g21` `arcint 2.0.1` (`10c93df7`, sha256 `c7447dae6573...`).
+  - **Root cause found & fixed:** Unified Runtime Level-Zero V2 fails on first kernel launch (`urEnqueueKernelLaunchWithArgsExp` → `UR_RESULT_ERROR_UNSUPPORTED_FEATURE` / error 44) against Debian trixie's `libze1 1.20.6`. Setting `SYCL_UR_USE_LEVEL_ZERO_V2=0` (now defaulted in `backend_llama.cpp` when unset) resolves it cleanly.
+  - **Note on `test-backend-ops`:** Upstream `ggml-sycl/CMakeLists.txt` attaches `-fsycl-targets=spir64_gen` as `PRIVATE` on static `ggml-sycl`, so `test-backend-ops` linked without device images (`exit 139` on kernel launch; `CPY(f32->f32)` Level Zero memcpy passed `OK`). Needs `PUBLIC` link options in a Wave 0 `ggml-sycl` patch before re-running the full `test-backend-ops` matrix.
+  - **Paired `arcint-writer` results (`TheDrummer_Cydonia-24B-v4.3-Q4_K_M.gguf`, `--n-ctx 98304 --llama-kv q8_0`, greedy `temp=0 top_k=1 seed=42`, 1 warmup excluded, same card window):**
+
+    | Metric | OpenCL `2.0.0-1` | SYCL AOT `bmg-g21` (stock `74e7f44`, L0 V1) | Delta (SYCL vs OpenCL) |
+    |---|---:|---:|---:|
+    | Warm load wall | `10.51 s` | **`5.51 s`** | **1.9× faster** |
+    | Decode @ 200 tok (`tg128`) | `25.2 t/s` | **`28.2 t/s`** | **+11.9% faster** |
+    | Decode @ 693 tok (`tg128`) | `24.8 t/s` | **`28.1 t/s`** | **+13.3% faster** |
+    | Decode @ 4,279 tok (`tg128`) | `22.9 t/s` | **`25.9 t/s`** | **+13.1% faster** |
+    | Decode @ 16,503 tok (`tg128`) | `18.5 t/s` | **`20.9 t/s`** | **+13.0% faster** |
+    | Prefill @ 693 tok | `1,183.7 t/s` | `739.6 t/s` | `-37.5%` |
+    | Prefill @ 4,279 tok | `1,162.2 t/s` | `942.2 t/s` | `-18.9%` |
+    | Prefill @ 16,503 tok | `884.9 t/s` | **`841.2 t/s`** | **`-4.9%`** (already inside 5% parity) |
+    | End-to-end wall @ 16.5k + 128 tok | `25.59 s` | **`25.76 s`** | `+0.7%` |
+    | Greedy 16.5k output (563 chars) | 563 chars | **563 / 563 exact match** | byte-for-byte identical |
+    | Residency / downgrades (98k ctx) | `fits`, `[]`, `22,054 MiB` vram0 / `136 MiB` gtt | `fits`, `[]`, `22,542 MiB` vram0 / `242 MiB` gtt | `+488 MiB`, 0 eviction |
+    | Peak host `VmRSS` | `704 MiB` | `13,867 MiB` | investigate mmap/staging retention |
+
+- **Immediate next steps (MVP 1b → MVP 1d):**
+  1. Add Wave 0 SYCL patch making `ggml-sycl` AOT link options `PUBLIC` so `test-backend-ops` carries `spir64_gen` device code, and run the full MVP 1 `test-backend-ops` matrix on B60.
+  2. Investigate and close the small/medium prefill gap (`pp693`: `740 vs 1,184 t/s`, `pp4279`: `942 vs 1,162 t/s`) — profile `GGML_SYCL_FORCE_MMQ`, `GGML_SYCL_ENABLE_XMX_ESIMD` (`GGML_SYCL_XMX_MAX_COLS`), `GGML_SYCL_ENABLE_GRAPH`, and `oneMKL` vs Xe2 XMX dequant-GEMM tiles — plus check the `13.9 GiB` host RSS retention after load.
+  3. Run the formal MVP 1 exit gate on B60: KL capture (`tools/capture_vs_capture.py`, `<= +0.03 nats` / `<= 1.0 pt` argmax) and 10-run interleaved answer-quality battery (`tests/acceptance/answers.py`, Fisher `p >= 0.05`).

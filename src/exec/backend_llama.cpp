@@ -623,9 +623,16 @@ public:
                 log::warn("load", "--device %s: ONEAPI_DEVICE_SELECTOR=%s in the environment, using %s",
                           cfg.device.c_str(), old_sel, dev_ids.c_str());
             setenv("ONEAPI_DEVICE_SELECTOR", dev_ids.c_str(), 1);
-            // Enable immediate command lists for lower launch latency on Level Zero
+            // Enable immediate command lists for lower launch latency on Level Zero.
             if (!env_set("SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS"))
                 setenv("SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS", "1", 0);
+            // Unified Runtime Level-Zero V2 calls urEnqueueKernelLaunchWithArgsExp
+            // (zeCommandListAppendLaunchKernelWithArguments), which fails with error 44
+            // (UR_RESULT_ERROR_UNSUPPORTED_FEATURE) on Debian trixie's libze1 1.20.6
+            // (measured-here 2026-12-27 on B60 8086:e211). Default to the L0 V1 adapter
+            // unless the operator explicitly sets SYCL_UR_USE_LEVEL_ZERO_V2.
+            if (!env_set("SYCL_UR_USE_LEVEL_ZERO_V2"))
+                setenv("SYCL_UR_USE_LEVEL_ZERO_V2", "0", 0);
         } else if (const char* old_sel = getenv("ONEAPI_DEVICE_SELECTOR"); old_sel != nullptr && old_sel[0] != 0) {
             log::warn("load", "--device CPU: ONEAPI_DEVICE_SELECTOR=%s in the environment, unset (a CPU start names no device)",
                       old_sel);
