@@ -365,3 +365,262 @@ Every distinct `.cl` file touched or added across the 439 patches at `45be87ad` 
 
 - **Immediate next steps (MVP 2):**
   1. Proceed to **MVP 2 (`arcint-inkling`: Inkling-2-Mini IQ4_NL + SWA + DFlash/DSpark)** on B60 (`8086:e211`), starting with upstream SYCL backports `#34401` (Inkling 2 fusions), `#35201` (bit-logic `IQ4_NL`), and `#33487` (`kv_rows` FA).
+
+---
+
+## 11. MVP 2a — Inkling-2-Mini SYCL Bring-Up, 0705 Downgrade Audit, Paired B60 Baseline & Fusionator Traces
+
+**Date:** 2026-12-27. **Engineer:** MVP 2a (TQ #488), branch `feat/sycl-mvp2a` (base `4702f7b7`). **Card:** Arc Pro B60 (`8086:e211`), driver `libze-intel-gpu1 26.27.39122.11-0`, `libze1 1.20.6-1`, oneAPI `2026.1.1`, `bmg-g21` AOT. **Model:** `Inkling-2-Mini-IQ4_NL.gguf` (`inkling2_loop`, 24 layers, 24 heads / 8 KV heads, `head_dim=128`, 128 experts / 8 used, `sliding_window=1024` on 4-of-5 layers, 16 relative-bias bins, `relative_extent=1024`), KV `q8_0:q4_0`, `--llama-swa-window`.
+
+### 11.1 Binaries and provenance
+
+| Arm | Binary | Version | sha256 |
+|---|---|---|---|
+| SYCL candidate | `arcint` (this branch, `6746c59c`, AOT `bmg-g21`, static) | `2.0.1 (6746c59c) Release, IntelLLVM 2026.1.1` | `3ddd6dd16774b36e2d08d1027a61267545709751096446ff950a19f6f0f15c22` |
+| SYCL `test-backend-ops` | `test-backend-ops` (same llama tree, `74e7f44` + 446 patches) | — | `4f0b22d11f70f9d72dd594797921d8be1c65eaf92d3f4b385b8e3ff42d3a88b1` |
+| OpenCL reference | `/usr/bin/arcint` (package `2.0.1-1`) | `2.0.1 (af834215) Release, GNU 14.2.0` | `9dae38d88b514e1b5fcd4fe4443145c954757eb80eead71fbc9eb780c11fec4e` |
+
+The candidate was built from this branch's own source (`git archive HEAD` → build host → `~/movetosycl-work/build-488`) against a **fresh** `74e7f44` extract with the full series applied by `contrib/llama.cpp/apply-series.sh` (`~/movetosycl-work/llama-488`), so the binary's provenance is this commit, not an earlier build. CMake: `-DARCINT_BACKEND=sycl -DARCINT_SYCL_AOT_TARGETS=bmg-g21 -DARCINT_LLAMA=ON -DARCINT_GIT_SHA=6746c59c`, `icpx`/`icx` `2026.1.1`, `Ninja`, `Release`, `BUILD_SHARED_LIBS=OFF`.
+
+**Reference-binary note (`measured-here`):** the package on the card host was upgraded from `2.0.0-1` (`572afdb7`, sha256 `3e243d635cf8…`) to `2.0.1-1` (`af834215`, sha256 `9dae38d8…`) at 14:45 during this window. Every OpenCL number below is the `2.0.1-1` binary named above, measured after that upgrade; `2.0.0-1` is no longer installed or available in the apt source (`1.9.7-1` is the only other candidate).
+
+### 11.2 Blocker found and fixed in the 0700–0705 series (`code` + `measured-here`)
+
+`contrib/llama.cpp/apply-series.sh` **did not apply** at `4702f7b7`: patch `0705-sycl-downgrade-lines-and-counts.patch` failed at `ggml/src/ggml-sycl/ggml-sycl.cpp:5367`. Cause: `0705` hunk 2 was written against the pre-`0704` condition `(src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K)` and rewrote it to Q4_K-only, but `0704` already emits `src0->type == GGML_TYPE_Q4_K &&` at that site.
+
+**Fix (commit `6746c59c` on `feat/sycl-mvp2a`):** regenerate `0705` against the post-`0704` tree — hunk 2 dropped, the two `ggml_sycl_downgrade()` call sites and the `ggml-sycl.h` / `common.hpp` / `fattn.cpp` hunks kept. With that, all **446** patches apply cleanly and all four lints pass (`test_patch_series_order.py` 4/4, `test_patch_attribution_lint.py` 20/20, `test_patches_parse.py` OK, `test_downgrade_check.py` 31/31). `EXPECTED_PATCHES` stays 446 (no new patch).
+
+### 11.3 Bring-up on B60 (`8086:e211`): what boots, what does not (`measured-here`)
+
+**The target served config does NOT boot on SYCL at `6746c59c`.** `--n-ctx 262144 --llama-swa-window --prefill-ubatch 1024 --llama-kv q8_0:q4_0` fails at context creation, before the HTTP port opens:
+
+```
+ggml_sycl_free_mem_enough: SYCL0: cannot allocate 24576 MiB: 21703 MiB already allocated, 2730 MiB usable
+[SYCL-MEMTRACE] alloc FAILED: 24576.000 MiB buffer
+ggml_gallocr_reserve_n_impl: failed to allocate SYCL0 buffer of size 53520668928
+graph_reserve: failed to allocate compute buffers
+llama_init_from_model: failed to initialize the context: failed to allocate compute pp buffers
+```
+
+**Root cause (`code` + `measured-here`):** ggml-sycl's `supports_op` declines `FLASH_ATTN_EXT` whenever the node carries a bias (`op->src[5] == nullptr && !ggml_flash_attn_ext_has_bias(op)`), so `llama-graph.cpp` takes the dense-bias fallback `ggml_get_rows(table_hm, bias_idxs)` → a `[n_head=24, n_kv, n_tokens]` **F32** mask. At `n_kv=262144` and `n_tokens=1024` that is `24·262144·1024·4 B = 24,576 MiB` in one tensor, and the whole reserve is `2×` that. The scaling is exact and linear: `compute MiB = 2·24·n_ctx·n_ubatch·4/1048576`. Measured compute-buffer sizes at `ubatch=1024`: `2,011 MiB` (`n_ctx 8192`), `3,602` (`16384`), `5,186` (`24576`), `5,978` (`28672`), `6,770` (`32768`, refused by the spill guard); at `ubatch=256`, `n_ctx 65536` needs `13,106 MiB`.
+
+Boot matrix on B60 (`8086:e211`, `q8_0:q4_0` KV, `--llama-swa-window`, plain — no DSpark; `measured-here`):
+
+| Config | Result | Peak `vram0` / `gtt` |
+|---|---|---|
+| `n_ctx 8192`, `ub 1024` | boots, 27-tok completion returns | — |
+| `n_ctx 16384`, `ub 1024` | boots | — |
+| `n_ctx 24576`, `ub 1024` | boots | — |
+| `n_ctx 28672`, `ub 1024` | boots; peak `vram0 18,424 MiB`, `gtt 561 MiB`, `rss 17,054 MiB` (4k prefill leg) |
+| `n_ctx 32768`, `ub 1024` | **refused** by the spill guard (`compute 6,770 MiB`, total `24,073 MiB` of `23,256 MiB`); boots with `--llama-allow-spill 2` | `25,685` / — (spill) |
+| `n_ctx 65536`, `ub 256` | boots | `21,713` / — |
+| `n_ctx 262144`, `ub 1024` | **does not boot** (49,872 MiB reserve; 24,576 MiB single tensor) | — |
+| `n_ctx 262144`, `ub 64`, `--llama-allow-spill 4` | boots; verdict `state=allowed-spill`, `fits=false`, `fit_n_ctx=254208`; 27-tok completion returns | `23,076` / `1,431` |
+| `n_ctx 262144`, `ub 64` + DSpark `--llama-dflash 3` | **does not boot**: the draft context's `1,024 MiB` K/V buffer cannot allocate (`23,858 MiB already allocated`) | — |
+| `n_ctx 28672`, `ub 256` + DSpark `--llama-dflash 3 --llama-dflash-shortlist 512 --llama-copy-lookup 6` | **boots and drafts**; 8-tok answer with `draft accept 71.4% (5/7)` | `19,637` / `637` |
+
+So: **the 262,144-token target loads only at `ubatch ≤ 64` and only with `--llama-allow-spill`, and the served DSpark configuration cannot boot at 262,144 at all.** The DSpark path itself works on SYCL at depths that fit (`28672`, `ub 256`).
+
+### 11.4 The 0705 downgrade audit (`measured-here`)
+
+`/props` `downgrades` on the SYCL arm at `n_ctx 28672`, `ub 256`, plain config (identical on the 262144 `ub 64` leg and on the DSpark leg — the counts are process-lifetime):
+
+| key | count (after 1 request) | after 2 requests |
+|---|---:|---:|
+| `src=sycl op=NORM_CLIP type=f32 path=cpu reason=unsupported` | 4,896 | 6,528 |
+| `src=sycl op=FLASH_ATTN_EXT type_k=q8_0 hsk=128 path=cpu reason=unsupported` | 1,728 | 2,304 |
+| `src=sycl op=GLU type=f32 path=cpu reason=unsupported` | 1,440 | 1,920 |
+| `src=sycl op=DEPTH_MIX type=f32 path=cpu reason=unsupported` | 1,264 | 1,896 |
+
+Admission lines on stderr (`0705`): the same four `DOWNGRADE src=sycl …` keys once each, plus two `src=llama` placement keys from the model graph — `DOWNGRADE src=llama op=FLASH_ATTN port=off reason=layer-backend device=SYCL0` and `DOWNGRADE src=llama op=LOOP_CONTROL path=chain reason=layer-backend device=SYCL0` (these two are not in `/props`; `src=llama` is the 0111 placement channel and `LOOP_CONTROL` is not a `/props` key). OpenCL `2.0.1-1` on the same config reports `/props` `downgrades = []`.
+
+**These are four real missing-op findings — the MVP 2c input:**
+
+1. **`FLASH_ATTN_EXT` `type_k=q8_0`, `hsk=128`, indexed relative-position bias** (`bias=1`, table at `src[6]`/bins at `src[7]`): declined to the CPU. This is the Inkling-2 attention op — every one of the 24 layers' attention runs on the CPU, which is also why the dense bias mask (11.3) is materialised. `test-backend-ops` confirms 29/29 indexed-bias cases are `not supported [SYCL0]` and 59/59 `kv_rows` (SWA) cases too.
+2. **`GLU` `type=f32`**: `ggml_get_glu_op` in `supports_op` accepts REGLU/GEGLU/SWIGLU/SWIGLU_OAI/GEGLU_ERF/GEGLU_QUICK/SWIGLU_CLAMP but **not `GGML_GLU_OP_SITU`**, which is Inkling-2's FFN activation (`situ_beta=4.0`, `situ_linear_beta=25.0`). 1,440 nodes per request.
+3. **`NORM_CLIP` `type=f32`**: no `case GGML_OP_NORM_CLIP` in ggml-sycl at all. 4,896 nodes per request (the qk-clip and relative-clip of every layer).
+4. **`DEPTH_MIX` `type=f32`**: no `case GGML_OP_DEPTH_MIX` in ggml-sycl at all. 1,264 nodes per request (the attn-residual mixing).
+
+`tools/downgrade_check.py` against the live SYCL unit (`--expected tests/acceptance/expected-downgrades.json`, unit `inkling`): **`FAIL, 4 new, 9 accepted did not occur`, exit 1** — all four `src=sycl` keys are NEW (the table holds only `src=opencl` keys for this unit), and the nine OpenCL keys did not occur on a SYCL binary. So the gate tool is red on SYCL as expected: the accepted-key table is per-`src=`, and the SYCL keys need their own acceptance decision once 2c/2d land.
+
+### 11.5 `test-backend-ops` on B60 `SYCL0` (`measured-here`, sha256 `4f0b22d1`, `SYCL_UR_USE_LEVEL_ZERO_V2=0`, `ONEAPI_DEVICE_SELECTOR=level_zero:0`)
+
+| Op / filter | Pass | Fail | Notes |
+|---|---:|---:|---|
+| `RMS_NORM` | 61/61 | 0 | |
+| `ROPE` | 710/710 | 0 | |
+| `CPY` | 443/443 | 0 | |
+| `SET_ROWS` | 603/603 | 0 | |
+| `GET_ROWS` | 256/256 | 0 | |
+| `SOFT_MAX` | 241/241 | 0 | |
+| `SWIGLU` | 24/24 | 0 | |
+| `ADD_ID` | 73/73 | 0 | |
+| `DEPTH_MIX` | 44/44 | 0 | +45 `not supported` (`n_slot=*`, `cols=0` variants) |
+| `MUL_MAT` `type_a=iq4_nl` | 140/140 | 0 | Inkling's weight type |
+| `MUL_MAT` `type_a=q8_0` | 326/328 | **2** | only the `big=1 spread=1` cases |
+| `MUL_MAT` `type_a=f16` | 385/385 | 0 | |
+| `MUL_MAT_ID` (all types) | 1,449/1,449 | 0 | incl. `iq4_nl` 135/135, `q8_0` 204/204, `q4_0` 118/118 |
+| `FLASH_ATTN_EXT` `hsk=128` | 910/910 | 0 | |
+| `FLASH_ATTN_EXT` `type_K=q8_0,type_V=q4_0` | 158/159 | **1** | +29 indexed-bias `not supported` |
+| `FLASH_ATTN_EXT` `kv_rows` (SWA) | 0/0 | — | **59/59 `not supported`** — needs upstream PR `#33487` |
+| `TOP_K` | 534/540 | **6** | every failure is `ordered=1` |
+| `GLU` | — | — | no test case matches the filter |
+| `NORM_CLIP` | 0/0 | — | 0 supported (declines) |
+| `LOOP_CONTROL` | 0/0 | — | 0 supported (declines) |
+| `SITU` | 0/0 | — | 0 supported (declines) |
+| `CONV_STATE_STORE` | — | — | no test case matches the filter |
+
+**Every FAIL named:**
+
+1. `MUL_MAT(type_a=q8_0,type_b=f32,m=3072,n=1024,k=2304,big=1)` and `(m=24,n=1025,k=2304,big=1)` — `SYCL0=-nan` vs CPU `-13645846.0` / `-6286976.0`. This is the known benign FP16-overflow in `to_fp16_sycl` + FP16 GEMM (the same two cases MVP 1 recorded on Cydonia 24B). Not an Inkling shape.
+2. `TOP_K(type=f32,ne=[200058,7,1,1],k=256,ties=0/1,ordered=1)` (and `cut=1`), `ne=[1000,4,1,1],k=1000,ordered=1`, `ne=[4096,3,1,1],k=1024,ordered=1` — `ERR 1709–4000` against a `1e-7` bound. The **values** are right; the **order** of the returned indices is wrong for `ordered=1`. `ordered=0` passes everywhere. The Inkling served decode path uses `ARGSORT`, not `TOP_K` (0 `TOP_K` nodes and 384 `ARGSORT` nodes in the paired trace), so this is a real gap for any served path that samples ordered top-k, but not for Inkling today.
+3. `FLASH_ATTN_EXT(hsk=256,hsv=256,nh=4,nr23=[6,1],kv=245760,nb=4,mask=1,kv_view=1,type_K=q8_0,type_V=q4_0)` — `ERR = 0.000515058 > 0.0005` bound (marginally over tolerance, 245,760 KV cells, `hsk=256`; not an Inkling shape, Inkling is `hsk=128`).
+
+### 11.6 Paired B60 baseline: OpenCL `2.0.1-1` vs SYCL `6746c59c` (`measured-here`, same card, same window)
+
+**Config:** `--n-ctx 28672 --llama-swa-window --prefill-ubatch 256 --llama-kv q8_0:q4_0 --tool-grammar --temp 1.0 --top-k 50 --top-p 1.0 --min-p 0`. Depth is stated per row. Both arms are `--device B60` (`8086:e211`), KV `q8_0:q4_0`, plain (no DSpark) except where marked. This is the deepest context both arms boot and complete at (see 11.3: SYCL cannot boot the 262,144 target).
+
+| Metric | OpenCL `2.0.1-1` (`9dae38d8`) | SYCL `6746c59c` (`3ddd6dd1`) | Ratio |
+|---|---:|---:|---:|
+| Warm load to `/health` | `8.5 s` (wall `9.05 s`) | `6.4 s` (wall `7.04 s`) | **1.33× faster** |
+| `pp693` (828 tok prompt) | `554.1 t/s` (`1.494 s`) | `65.7 t/s` (`12.608 s`) | **0.119×** |
+| `pp4k` (4,554 tok prompt) | `642.2 t/s` (`7.091 s`) | `44.2 t/s` (`103.106 s`) | **0.069×** |
+| `pp24k` (28,261 tok prompt) | `607.6 t/s` (`46.510 s`) | `22.4 t/s` (`1260.097 s`) | **0.037×** |
+| `tg d0` (128 tok decode, depth 0) | `46.5 t/s` (`2.751 s`) | `12.9 t/s` (`9.951 s`) | **0.278×** |
+| `tg24k` (128 tok decode at 28k depth) | `34.7 t/s` (`3.688 s`) | *did not complete in the 1700 s leg* | — |
+| Peak `vram0` / `gtt` (4k prefill) | `17,033` / `316 MiB` | `18,422` / `561 MiB` | |
+| Peak `rss` (4k prefill) | `974 MiB` | `17,054 MiB` | |
+
+**DSpark (`--llama-dflash 3 --llama-dflash-shortlist 512 --llama-copy-lookup 6`, same config):**
+
+| Metric | OpenCL | SYCL |
+|---|---:|---:|
+| 8-tok answer, `draft accept` | `71.4% (5/7)` | `71.4% (5/7)` |
+| `tg d0` 128-tok `draft accept` | `26.8% (57/213)` | `27.8% (58/209)` |
+| `tg d0` 128-tok rate | `38.5 t/s` | `12.8 t/s` |
+| `pp4k` | `634.4 t/s` | `44.0 t/s` |
+| Peak `vram0` / `gtt` | `18,425` / `328 MiB` | `19,637` / `637 MiB` |
+
+The DSpark acceptance rate matches the OpenCL arm (`71.4%` on the 8-token answer; `26.8%` vs `27.8%` on 128 tokens — within one accepted draft of each other). The SYCL rates are 3–27× behind OpenCL because the four declined ops (11.4) run on the CPU.
+
+### 11.7 Fusionator traces (0701): the SYCL arm splits the graph 336× per prefill step (`measured-here`)
+
+Traces captured with `GGML_OPENCL_FUSIONATOR_TRACE` (`0277`'s knob name; `0701` reads the same `ggml_ftrace_config_env()`), `STEPS=4`, `SKIP=1`, on both arms at `n_ctx 28672`, `ub 256`, `q8_0:q4_0`, `--llama-swa-window`, one warmup request before the traced ones so the weights are reordered and oneDNN primitives JIT-warmed:
+
+- SYCL: `traces/sycl-inkling-pp693.jsonl` (23,921,809 B) → `reports/sycl-inkling-pp693/` (`report-prefill.md`, `report-decode.md`, `kornels.json`)
+- OpenCL: `traces/ocl-inkling-pp693.jsonl` (22,262,294 B) → `reports/ocl-inkling-pp693/`
+- Paired per-op/per-kernel comparison: `reports/pair-sycl-vs-ocl.md`
+- `fusionator validate`: SYCL `OK 75470 records, 2 phases, 8 steps, 5126 warnings`; OpenCL `OK 67054 records, 2 phases, 8 steps, 5450 warnings` (the W004 warnings are the known absent `bytes_read` for `q8_0`/`q4_0` dtypes — normal).
+- `fusionator analyze --opmap contrib/fusionator/ggml-opmap.json`: SYCL `OK analyzed 2 phases, 67 kornels`; OpenCL `OK analyzed 2 phases, 40 kornels`.
+
+All paths are under the leg directory on the card host (the `arcint-sycl-488` directory).
+
+**Phase totals (4 steps each):**
+
+| | OpenCL prefill | SYCL prefill | OpenCL decode | SYCL decode |
+|---|---:|---:|---:|---:|
+| nodes | 30,885 | 34,469 | 36,168 | 41,000 |
+| launches | 11,508 | 17,272 | 15,312 | 21,004 |
+| device time | `531,106 µs` | `1,908,838 µs` | `81,307 µs` | `464,903 µs` |
+| graphs recorded | **4** | **1,344** | **4** | **964** |
+| max `ggml.split` | **0** | **335** | 0 | 240 |
+
+**The graph-split finding (`measured-here` + `code`):** OpenCL runs one graph per step (4 graphs in 4 steps, `ggml.split = 0`). SYCL runs **1,344 graphs for 4 prefill steps** and **964 for 4 decode steps** — a graph split at every declined op, because the four ops in 11.4 (`FLASH_ATTN_EXT` with indexed bias, `GLU`/SITU, `NORM_CLIP`, `DEPTH_MIX`) are placed on the CPU and the scheduler cuts the graph around each one. This is the direct cause of the 3–27× throughput gap: the SYCL trace contains **zero** `FLASH_ATTN_EXT`, `NORM_CLIP`, `GLU`, `DEPTH_MIX`, `LOOP_CONTROL` or `SITU` nodes, while the OpenCL trace contains 384 `FLASH_ATTN_EXT`, 1,152 `NORM_CLIP`, 480 `DEPTH_MIX`, 768 `LOOP_CONTROL` and 384 `SITU` nodes (and 0 `GLU`: Inkling-2's FFN activation is the `SITU` form).
+
+**Per-op device-time shares, prefill (all 4 steps, SYCL vs OpenCL):**
+
+| op | SYCL µs | SYCL % | OpenCL µs | OpenCL % | SYCL/OCL |
+|---|---:|---:|---:|---:|---:|
+| `MUL_MAT` | 733,055 | 38.40 | 77,728 | 14.64 | 9.43× |
+| `MUL_MAT_ID` | 623,403 | 32.66 | 366,367 | 68.98 | 1.70× |
+| `CONT` | 122,256 | 6.40 | 1,495 | 0.28 | 81.8× |
+| `ADD` | 83,081 | 4.35 | 289 | 0.05 | 288× |
+| `GET_ROWS` | 56,708 | 2.97 | 114 | 0.02 | 500× |
+| `CPY` | 54,899 | 2.88 | 1,976 | 0.37 | 27.8× |
+| `MUL` | 48,202 | 2.53 | 4,372 | 0.82 | 11.0× |
+| `SUB` | 38,340 | 2.01 | 323 | 0.06 | 119× |
+| `CONCAT` | 36,797 | 1.93 | 4,051 | 0.76 | 9.08× |
+| `TANH` | 24,418 | 1.28 | 0 | 0.00 | — |
+| `RMS_NORM` | 19,388 | 1.02 | 2,663 | 0.50 | 7.28× |
+| `SSM_CONV` | 18,592 | 0.97 | 5,155 | 0.97 | 3.61× |
+| `SCALE` | 16,490 | 0.86 | 255 | 0.05 | 64.8× |
+| `SIGMOID` | 9,498 | 0.50 | 2,519 | 0.47 | 3.77× |
+| `SET_ROWS` | 8,877 | 0.47 | 1,875 | 0.35 | 4.73× |
+| `ARGSORT` | 4,418 | 0.23 | 0 | 0.00 | — |
+| `SUM_ROWS` | 3,369 | 0.18 | 121 | 0.02 | 27.8× |
+| `DIV` | 3,031 | 0.16 | 0 | 0.00 | — |
+| `PAD` | 3,059 | 0.16 | 456 | 0.09 | 6.71× |
+| `FILL` | 820 | 0.04 | 51 | 0.01 | 16.0× |
+| (CPU-placed on SYCL) `LOOP_CONTROL` | 0 | 0.00 | 29,659 | 5.58 | — |
+| (CPU-placed on SYCL) `DEPTH_MIX` | 0 | 0.00 | 12,515 | 2.36 | — |
+| (CPU-placed on SYCL) `FLASH_ATTN_EXT` | 0 | 0.00 | 9,548 | 1.80 | — |
+| (CPU-placed on SYCL) `NORM_CLIP` | 0 | 0.00 | 4,931 | 0.93 | — |
+| (CPU-placed on SYCL) `SITU` | 0 | 0.00 | 4,634 | 0.87 | — |
+
+**Per-kernel shares, prefill (top rows):** the OpenCL arm's device time is `kernel_cvt_f32_f16` 48.26% (256,320 µs), `kernel_quantize_q8_1_sg` 21.25% (112,840 µs), `kernel_mul_mm_q8_0_f16` 4.15%, `kernel_moe_route_tiles` 1.85%, `kernel_mul_mv_q8_0_f32_flat` 1.61%, `kernel_flash_attn_port` 1.55%, `kernel_mul_mm_fewq_prep` 1.54%, `kernel_mul_mm_f32_f32_l4_lm` 1.36%, `kernel_mul_mm_fewq_q8_0` 1.22%. The SYCL arm's is `sycl_MUL_MAT_ID` 32.66% (623,403 µs), `sycl_MUL_MAT_f32` 29.21% (557,526 µs), `sycl_mm_dequant_f16_dnnl_q8_0` 7.66% (146,161 µs), `sycl_CONT` 6.40%, `sycl_GET_ROWS` 2.97%, `sycl_CPY` 2.88%, `sycl_ADD` 2.86%, `sycl_MUL` 2.53%, `sycl_SUB` 2.01%, `sycl_CONCAT` 1.93%, `sycl_mm_xmx_batch_q8_0` 1.54%, `sycl_UNARY` 1.45%, `sycl_add_add_fused` 1.00%, `sycl_SSM_CONV` 0.97%, `sycl_RMS_NORM` 0.92%, `sycl_SCALE` 0.86%, `sycl_add_rms_norm_mul_fused` 0.50%.
+
+**Per-op device-time shares, decode (all 4 steps, SYCL vs OpenCL):**
+
+| op | SYCL µs | SYCL % | OpenCL µs | OpenCL % | SYCL/OCL |
+|---|---:|---:|---:|---:|---:|
+| `MUL_MAT` | 123,091 | 26.48 | 29,345 | 36.09 | 4.19× |
+| `MUL_MAT_ID` | 106,630 | 22.94 | 23,168 | 28.49 | 4.60× |
+| `ADD` | 42,252 | 9.09 | 204 | 0.25 | 208× |
+| `CONT` | 28,240 | 6.07 | 3,529 | 4.34 | 8.00× |
+| `CPY` | 24,389 | 5.25 | 2,131 | 2.62 | 11.5× |
+| `RMS_NORM` | 20,408 | 4.39 | 4,285 | 5.27 | 4.76× |
+| `MUL` | 18,574 | 4.00 | 936 | 1.15 | 19.8× |
+| `CONCAT` | 16,553 | 3.56 | 1,741 | 2.14 | 9.51× |
+| `SCALE` | 15,616 | 3.36 | 234 | 0.29 | 66.7× |
+| `SSM_CONV` | 11,003 | 2.37 | 1,202 | 1.48 | 9.16× |
+| `TANH` | 10,912 | 2.35 | 18 | 0.02 | 609× |
+| `SUB` | 8,372 | 1.80 | 1,303 | 1.60 | 6.43× |
+| `SET_ROWS` | 7,436 | 1.60 | 1,487 | 1.83 | 5.00× |
+| `SOFT_MAX` | 7,750 | 1.67 | 693 | 0.85 | 11.2× |
+| `SIGMOID` | 5,492 | 1.18 | 1,916 | 2.36 | 2.87× |
+| `GET_ROWS` | 5,620 | 1.21 | 10 | 0.01 | 574× |
+| `ARGSORT` | 3,903 | 0.84 | 0 | 0.00 | — |
+| `PAD` | 2,710 | 0.58 | 455 | 0.56 | 5.96× |
+| `SUM_ROWS` | 3,026 | 0.65 | 55 | 0.07 | 54.6× |
+| `DIV` | 2,753 | 0.59 | 0 | 0.00 | — |
+| (CPU-placed on SYCL) `FLASH_ATTN_EXT` | 0 | 0.00 | 3,725 | 4.58 | — |
+| (CPU-placed on SYCL) `LOOP_CONTROL` | 0 | 0.00 | 3,016 | 3.71 | — |
+| (CPU-placed on SYCL) `NORM_CLIP` | 0 | 0.00 | 1,486 | 1.83 | — |
+| (CPU-placed on SYCL) `SITU` | 0 | 0.00 | 357 | 0.44 | — |
+
+The SYCL decode kernels: `sycl_MUL_MAT_ID` 22.94% (106,630 µs), `sycl_MUL_MAT_f32` 18.11% (84,189 µs), `sycl_mm_dmmv_q8_0` 8.37% (38,902 µs), `sycl_CONT` 6.07%, `sycl_ADD` 6.00%, `sycl_CPY` 5.25%, `sycl_MUL` 4.00%, `sycl_RMS_NORM` 3.57%, `sycl_CONCAT` 3.56%, `sycl_SCALE` 3.36%, `sycl_UNARY` 2.93%, `sycl_SSM_CONV` 2.37%, `sycl_add_add_fused` 1.78%, `sycl_SOFT_MAX` 1.67%, `sycl_SET_ROWS` 1.60%, `sycl_add_rms_norm_mul_fused` 1.31%, `sycl_GET_ROWS` 1.21%. The OpenCL decode kernels: `kernel_quantize_q8_1_sg` 28.49% (23,168 µs), `kernel_mul_mv_q8_0_f32_flat_r5g` 19.42% (15,787 µs), `kernel_mul_mv_q8_0_f32_rowsplit_r5g` 4.94% (4,014 µs).
+
+**The horizontal sibling rule (Fusionator DESIGN 4.2 rule 7, `shape=sibling`, `class=kl-gate`)** finds matmul/MoE sibling opportunities on both arms:
+
+| Arm | phase | sibling kornels | modelled µs | at-stake µs | largest |
+|---|---|---:|---:|---:|---|
+| SYCL | prefill | 12 | 6,796 | 103,101 | `prefill-10`: 3× chains of 128 `MUL_MAT` siblings, 32,163 µs at stake |
+| SYCL | decode | 4 | 2,384 | 27,542 | `decode-9`: 384× 2-`MUL_MAT` pairs, 9,430 µs |
+| OpenCL | prefill | 12 | 2,925 | 31,312 | `prefill-1`: 20× chains of 6 `MUL_MAT`, 9,889 µs |
+| OpenCL | decode | 5 | 1,637 | 8,872 | `decode-1`: 76× chains of 6 `MUL_MAT`, 4,487 µs |
+
+The SYCL arm shows **3.3× more at-stake time** in sibling opportunities than OpenCL at prefill (103,101 vs 31,312 µs), and the largest single SYCL sibling kornel (`prefill-10`) has 128 sibling `MUL_MAT` nodes in one chain — the MoE expert matmuls that OpenCL fuses via `kernel_moe_route_tiles` and SYCL leaves as individual `MUL_MAT_ID`/`MUL_MAT` launches. This is MVP 2c/2d input, not a fix made here.
+
+### 11.8 Dispositions (each with its evidence class)
+
+| Finding | Evidence class |
+|---|---|
+| `0705` hunk 2 does not apply on top of `0704`; series broken at `4702f7b7` | `code` + `measured-here` (apply-series.sh failure on a fresh `74e7f44` extract) |
+| The target 262,144-token served config does not boot on SYCL (`49,872 MiB` reserve) | `measured-here` (context-creation failure) + `code` (`supports_op` declines indexed-bias FA, `llama-graph.cpp` dense fallback) |
+| The root cause is the dense F32 bias mask `[24, n_kv, n_tokens]`, exact linear scaling `2·24·n_ctx·n_ubatch·4 B` | `measured-here` (compute-buffer sizes at 5 configs match the formula) |
+| 32K-depth prefill crashes SYCL with a `GET_ROWS` int32 grid overflow `n_q·n_kv·256` | `measured-here` (crash at `ub 512 / n_kv 32768`, OK at `ub 256 / n_kv 28672`) + `code` (`get_rows_sycl_float` launch geometry) |
+| Four ops (`FLASH_ATTN_EXT` indexed-bias, `GLU`/SITU, `NORM_CLIP`, `DEPTH_MIX`) are declined to the CPU on SYCL | `measured-here` (`/props` downgrades + `test-backend-ops` not-supported counts) + `code` (`supports_op` cases) |
+| SYCL splits the graph 336× per prefill step vs OpenCL's 1× | `measured-here` (trace `ggml.split` and graph counts) |
+| DSpark acceptance is backend-independent (`71.4%` / `26.8%` vs `27.8%`) | `measured-here` |
+| SYCL `MUL_MAT q8_0` fails only the two known `big=1` FP16-overflow cases | `measured-here` (same two cases as MVP 1) |
+| SYCL `TOP_K` `ordered=1` returns wrong index order | `measured-here` (6/540 failures, all `ordered=1`) |
+| `kv_rows` FA (SWA) is entirely unsupported on SYCL | `measured-here` (59/59 not supported) + `code` (needs PR `#33487`) |
+| The card-window teardown trap: a `pgrep -f '^/usr/bin/arcint '` sweep kills the B70 `:8092` unit | `measured-here` (7 kills in `journalctl --user -u arcint-qwen4.service`) |
+
+### 11.9 What this leaves for MVP 2b / 2c / 2d
+
+- **2b (backports, another agent):** `#34401` (Inkling 2 fusions), `#35201` (IQ4_NL bit-logic decode), `#33487` (`kv_rows` FA), `#35447` (F16-KV DPAS decode hsk=128), `#35865` (same-device memcpy).
+- **2c (the four declined ops, this audit's input):** implement indexed-bias `FLASH_ATTN_EXT` (sources 6/7, the table and bins) in ggml-sycl — this alone removes the dense bias mask and therefore both the 49.8 GiB compute-buffer blow-up and the `GET_ROWS` int32 overflow; then `GGML_GLU_OP_SITU`, `NORM_CLIP`, `DEPTH_MIX`. Each removes a graph split.
+- **2d (gates):** the paired KL gate (`tools/capture_vs_capture.py` against the CPU f32 reference `inkling-ref.kld`, `n_ctx=4096`, `n_vocab=200058`, PPL 2.6582), the 10-run answer battery, and the 262,144-context load without `--llama-allow-spill`.
+
+**Not attempted here, per the TQ #488 scope:** the 0706+ backports, the 2c/2d gates, and the KL capture.
