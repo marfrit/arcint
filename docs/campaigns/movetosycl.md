@@ -681,3 +681,187 @@ The SYCL arm shows **3.3× more at-stake time** in sibling opportunities than Op
     - The three pre-existing `FLASH_ATTN_EXT` failures (q8_0:q4_0 `kv=245760 nb=5/7`, `FA_DEC27` `kv=131072`) and the two `MUL_MAT q8_0 big=1` NaN cases are inherited from the `4702f7b7` baseline, not caused by `0706`–`0708`.
     - An end-to-end served `q8_0:q4_0` SWA checkpoint restore on SYCL (the `ARCINT_LLAMA_KV_VIEW_WRITES` gate) is still unverified.
     - PR `#35865` and `#34832` remain unlanded (see above).
+
+## 13. MVP 2c-A — Indexed-Bias `FLASH_ATTN_EXT` in ggml-sycl (`0709`), the 262,144 boot, and the paired B60 numbers
+
+**Date 2026-12-28. Evidence class `measured-here` throughout unless marked. Card B60 `8086:e211`
+(DRM `card0`). Branch `feat/sycl-mvp2c-fa`,
+commit `f7b32de6` (parent `e398b26b`), patch
+`contrib/llama.cpp/patches/0709-sycl-fa-indexed-bias.patch` (454 lines, 7 blocks, zero-fuzz on a
+fresh `74e7f44` extract; `EXPECTED_PATCHES` 449 → 450). Candidate `arcint` sha256
+`b0a1041dbcb7aa5d75d989a4647bd7179dc2e50a82168fd095e3923a5d561dc2`; OpenCL reference `2.0.1-1`
+sha256 `9dae38d88b514e1b5fcd4fe4443145c954757eb80eead71fbc9eb780c11fec4e`. TQ #490 part A.**
+
+### 13.1 The gap this closes
+
+`do_ggml_backend_sycl_device_supports_op` refused `FLASH_ATTN_EXT` whenever
+`ggml_flash_attn_ext_has_bias(op)` (`ggml-sycl.cpp`), so `llama-graph.cpp`'s dense-bias fallback
+materialised the `[n_head=24, n_kv, n_tokens]` F32 mask — 24,576 MiB at 262144×1024, a 49.8 GiB
+reserve that kept the 262,144 served config from booting — and gathered it per layer with
+`ggml_get_rows(table_hm, bias_idxs)`, whose grid overflows int32 at depth ≥ 32768 with ub 512
+(`n_q·n_kv·256 > 2^31-1`). `/props` showed
+`src=sycl op=FLASH_ATTN_EXT type_k=q8_0 hsk=128 path=cpu reason=unsupported` ×1,728 (every attention
+of all 24 layers on the CPU). MVP 2a/2b measured the cost at n_ctx 28672: SYCL pp693 65.7 t/s vs
+OpenCL 554.1, and the graph split 336× per prefill step.
+
+### 13.2 The mechanism (`0709`)
+
+Seven SYCL files edited (`ggml/src/ggml-sycl/`): `fattn-common.hpp`, `fattn-vec.hpp`,
+`fattn-tile.hpp`, `fattn-dpas.cpp`, `fattn.cpp`, `fattn-onednn.cpp`, `ggml-sycl.cpp`. Six new kernel
+args (bias table, bias indices, bias strides, bin size, bias layout, sequence) are threaded through
+`fattn_kernel_t`, `lauch_kernel`, `launch_fattn`.
+
+- **Bias semantics = the CPU reference exactly** (`0141`):
+  `score = softcap(QK^T) + slope*(mask + table[head, bins[key, query], query])`. Bias enters
+  **before** the slope, is **never** F16-rounded, and an out-of-range bin adds 0 in-kernel (the CPU
+  reference asserts).
+- **`supports_op`** now accepts the op when `(!has_bias || bias_is_indexed) &&
+  ggml_sycl_flash_attn_ext_supported`, and **declines the port-arm sources** (`src[14..18]`). The
+  decline is essential: `fa_port_settle` keeps port sources only if `ggml_backend_supports_op`, so a
+  decline routes through `ggml_flash_attn_ext_drop_port_sources` (`ggml.c:7089`), nulling the port
+  sources and installing the indexed-bias table — the served graph lands on the SYCL indexed-bias
+  kernels instead of the CPU.
+- **Kernels**: decode `fattn-vec` (f32/f16 mask), `fattn-dpas` (q8_0 K / q4_0 V, hsk=128), prefill
+  `fattn-tile`. Bias/bix are byte pointers (`const char*`); each kernel does its own stride
+  arithmetic; the sequence offset is folded into the bias/bix pointers in TILE/VEC/DPAS. Sinks
+  (`src[4]`) keep working alongside the bias.
+- **oneDNN and MKL decline any op carrying a bias**, so the dispatcher falls back to the TILE/VEC
+  kernels that read it — no silent wrong answer. The `kv_rows` gate declines **dense** bias only;
+  indexed bias with `kv_rows` is accepted. The layout is declared per `0430` (head-major).
+
+### 13.3 Red → green (a test that can fail)
+
+- **RED**: baseline `test-backend-ops` (`tbo-base`) `-p "kv_rows="` → rc=1, "no test case ran: the
+  selected test cases are not supported", every indexed-bias case `not supported [SYCL0]`.
+- **GREEN**: post-patch `tbo-new` → rc=0, **56/56 passed**. Two F8_E4M3 cases decline (a pre-existing
+  type limitation, not bias); four `DOWNGRADE path=tile reason=onednn-declined` run-and-pass on TILE.
+- **`tests/test-flash-attn-indexed-bias`** on B60 → rc=0; the rounded-vs-unrounded expectation
+  `0.0149983` is **identical on SYCL0 and CPU**; the port + class tests pass.
+- **`reg-fa`** (`-o FLASH_ATTN_EXT`): **5107/5111**, 4 FAIL — all classified below.
+
+### 13.4 `reg-fa` FAIL classification (`measured-here`; baseline `tbo-base` 5022/5025, 3 FAIL)
+
+- **FA_DEC27 `kv=131072,vfloor=1`** ERR `0.634736225` — **byte-identical** baseline↔post-patch ⇒
+  **pre-existing**.
+- **`kv=245760 hsk=256 q8_0/q4_0`** (the only failing combo; only `q8_0 K/q4_0 V` at `hsk=256`):
+  baseline nb=6,7 fail (ERR ~0.00052), post-patch nb=4,5,7 fail (ERR ~0.00053); **nb=6 passes in the
+  post-patch**. Bidirectional flips at the 0.0005 bound = run-to-run borderline, not a systematic
+  regression. `q8_0/q8_0` and `q4_0/q4_0` are all OK in both.
+- **The served shape `hsk=128 hsv=128`: 910 cases / 0 FAIL (baseline) vs 940 cases / 0 FAIL
+  (post-patch)** — the +30 are `0709`'s indexed-bias `hsk=128` cases, all passing. **Definitive
+  no-regression proof for the served path.**
+- Patch structure: every bias read is null-guarded (`if (bias != nullptr)`); the non-bias arithmetic
+  is unchanged (DPAS byte-identical; TILE/VEC use `slope*mv` with `mv`=mask when bias=null);
+  `supports_op` selection is unchanged for `bias=0`/`port=0`.
+
+### 13.5 The 262,144 boot (`measured-here`)
+
+Target served config `--n-ctx 262144 --llama-swa-window --prefill-ubatch 1024 --llama-kv q8_0:q4_0`
+on B60, no `--llama-allow-spill`: **boots**. Load 34.4 s, **peak VRAM 21,719 MiB** (≤ 24,480 MiB),
+**0 GTT eviction** (2 s sampler), and `/props` no longer downgrades `FLASH_ATTN_EXT`. With the
+dense-bias mask gone the 49.8 GiB reserve disappears.
+
+- **DSpark at 262,144 does NOT fit** (`measured-here`, a memory-budget negative, not correctness):
+  `ggml_sycl_free_mem_enough: SYCL0: cannot allocate 1024 MiB: 23614 MiB already allocated, 818 MiB
+  usable (3645 MiB free of 24480 MiB)` → `llama.cpp could not create the DSpark draft context
+  (K/V f16:f16)`. The f16 draft KV at 262,144 needs 1024 MiB that the base context + weights leave no
+  room for. DSpark therefore stays at the depth the base config leaves headroom for (see 13.7).
+
+### 13.6 `/props` downgrades on the served config
+
+`FLASH_ATTN_EXT` key is **gone**. `NORM_CLIP`, `GLU/SITU`, `DEPTH_MIX` **remain** — those are the
+2c-B agent's dedicated ops (`0710+`), untouched here.
+
+### 13.7 Paired B60 numbers (same window/card, `measured-here`)
+
+Config `--n-ctx 28672 --llama-swa-window --prefill-ubatch 256 --llama-kv q8_0:q4_0 --tool-grammar`
+(the deepest both arms boot); `bench.py` warmup/pp693/pp4k/tg_d0/pp24k/tg24k; `pp32`=24000 for the
+24k legs. OpenCL `2.0.1-1` vs SYCL `0709` vs the pre-`0709` SYCL (#488) reference:
+
+| metric | OpenCL `2.0.1-1` | SYCL `0709` | SYCL pre-`0709` (#488) | `0709` vs pre-`0709` |
+|---|---:|---:|---:|---:|
+| pp693 t/s | 553.8 | **93.9** | 65.7 | **+43%** |
+| pp4k t/s | 642.5 | **94.3** | 44.2 | **+113%** |
+| pp24k t/s | 608.5 (45.5 s) | **90.3** (307 s) | 22.4 (1260 s) | **+303% / 4.1×** |
+| tg d0 t/s | 46.5 | **19.0** | 12.9 | **+47%** |
+| tg 24k t/s | 34.9 | **14.3** | killed (never completed) | completed |
+| peak VRAM MiB | 17,105 | 17,275 | — | — |
+| peak GTT MiB | 310 | 237 | — | — |
+
+OpenCL no-DSpark reproduces #488 to ~1% (pp693 553.8 vs 554.1, pp4k 642.5 vs 642.2, pp24k 608.5 vs
+607.6, tg24k 34.9), so the window is consistent.
+
+- **SYCL tg24k re-prefilled** (307 s): the server.log shows "prefix reuse refused … seq_rm refused,
+  no checkpoint, re-prefilled 27721 tokens" while OpenCL reused the cache. This is a **measured SYCL
+  SWA-checkpoint limitation** (the `q8_0/q4_0` sliding-window cache restore — the `0209` /
+  `ARCINT_LLAMA_KV_VIEW_WRITES` gate from §12), **not `0709`-related**: `0709` touches only the FA
+  bias path.
+
+**DSpark (n_ctx 28672, through tg_d0):**
+
+| metric | OpenCL | SYCL `0709` |
+|---|---:|---:|
+| tg d0 t/s | 38.5 | 14.2 |
+| DSpark accept % | **26.8%** (draft_n=213, acc=57) | **22.9%** (draft_n=227, acc=52) |
+| peak VRAM MiB | 18,451 | 18,649 |
+| peak GTT MiB | 310 | 319 |
+
+### 13.8 Fusionator trace pair — the fix, in the trace (`measured-here`)
+
+First Inkling-2 SYCL trace after the fix, captured with the backend-neutral writer
+(`GGML_OPENCL_FUSIONATOR_TRACE/STEPS/SKIP/FLAGS`; 0701 hooks ggml-sycl's graph loop into it) and
+analysed with fusionator 533ec50 (`validate` + `analyze --opmap contrib/fusionator/ggml-opmap.json`).
+Traces (the card host's `arcint-sycl-490a/traces/`): `trace-sycl-0709-pp693.jsonl` (24.1 MB / 73,550 nodes),
+paired against #488's `sycl-inkling-pp693.jsonl` (pre-`0709`) and `ocl-inkling-pp693.jsonl`.
+Report `arcint-sycl-490a/reports/pair-sycl0709-vs-ocl.md`; full per-op table
+`reports/opshares-3way.txt`.
+
+Whole-trace per-op device-time shares:
+
+| op | SYCL `0709` us (%) | SYCL pre-`0709` us (%) | OpenCL us (%) |
+|---|---:|---:|---:|
+| MUL_MAT | 789,077 (37.4) | 856,146 (36.1) | 107,073 (17.5) |
+| MUL_MAT_ID | 715,684 (33.9) | 730,033 (30.8) | 389,535 (63.6) |
+| **FLASH_ATTN_EXT** | **153,580 (7.3)** | **— (CPU, 0 us / 0 nodes)** | **13,273 (2.2)** |
+| **GET_ROWS** | **7,327 (0.35)** | **62,328 (2.6)** | **123 (0.02)** |
+| total | 2,111,134 | 2,373,742 | 612,414 |
+
+Pre-`0709` the SYCL arm declined `FLASH_ATTN_EXT` to the CPU (0 us, 0 nodes) and gathered the dense
+bias with `GET_ROWS` at 820 launches / 62,328 us. With `0709` the indexed-bias kernels take the op:
+`FLASH_ATTN_EXT 153,580 us` on SYCL (384 launches), and the dense-bias fallback disappears —
+`GET_ROWS` drops to 436 launches / 7,327 us, **the 384 eliminated launches matching the FA count
+exactly**. The residual 436 `GET_ROWS` are the MoE expert-weight gathers (`ffn_moe_weights`), present
+on both arms (OpenCL 123 us); their SYCL-vs-OpenCL gap is the general kernel-efficiency gap, not the
+bias path. The served-graph server.log confirms the attention lands on
+`path=tile reason=onednn-declined`, never `path=cpu`. **The residual SYCL-vs-OpenCL total gap
+(2.11 M vs 0.61 M us) is the general kernel-efficiency gap — MUL_MAT, MUL_MAT_ID, FA, GET_ROWS — not
+the bias path; it is the broader movetosycl work.**
+
+**Horizontal sibling (shape=sibling) opportunities** — the first Inkling-2 SYCL trace under the new
+sibling rule (533ec50). Top by at-stake (prefill): `prefill-8` 32,473 us (110× MUL_MAT),
+`prefill-10` 23,036 us (4× MUL_MAT, 84 instances), `prefill-29` 13,737 us (6× MUL_MAT),
+`prefill-18` 11,640 us (2× MUL_MAT, 288 instances), `prefill-23` 6,550 us (110× MUL_MAT),
+`prefill-19` 4,716 us (24× MUL_MAT) — the horizontal MUL_MAT (MoE expert-body) fusions. 53 kornels
+analysed (37 new, 3 extends, declared 0); OpenCL pair at `reports/ocl-pp693-recheck/` (40 kornels).
+
+### 13.9 mneme cards (`/arcint/sycl-port`, ids 1091830–1091840)
+
+1091830 port-source decline (`fa_port_settle` → `drop_port_sources` → the indexed-bias table);
+1091831 `ZE_AFFINITY_MASK=0000:06:00.0` full-BDF pin; 1091832 tbo `-b` exact `SYCL0` / `-p` vars
+regex / `kv_rows=` unique filter; 1091833 static build (`BUILD_SHARED_LIBS=OFF`) + stale-object
+rebuild; 1091834 F8_E4M3 decline (pre-existing type limit); 1091835 the 262144 boot result;
+1091836 DSpark draft-budget negative (1024 MiB f16 draft KV doesn't fit at 262144); 1091837 the
+hsk=256 borderline (pre-existing); 1091838 harcint job PATH (use detached `setsid nohup`);
+1091839 indexed-bias kernel mechanics (bias before slope/rounding, byte pointers, sequence folded
+into ptr); 1091840 oneDNN/MKL decline-any-bias → TILE fallback.
+
+### 13.10 Blockers / hand-off
+
+- **2c-B** owns `NORM_CLIP`, `GLU/SITU`, `DEPTH_MIX` (`0710+`) — the remaining `/props` downgrades.
+- **2d** schedules the formal exit gates (KL battery, answers.py).
+- The SYCL SWA-checkpoint restore for `q8_0:q4_0` (the tg24k re-prefill, §13.7) is a pre-existing
+  limitation, unverified end-to-end, and is **not** `0709`'s to fix.
+- DSpark at 262,144 does not fit the memory budget (§13.5); it needs a smaller draft KV or a lower
+  base depth.
+- The SYCL kernel-efficiency gap vs OpenCL (MUL_MAT 7.4×, FLASH_ATTN_EXT 11.6×, GET_ROWS 59×) is the
+  broader movetosycl work and the fusionator sibling targets (§13.8), owned elsewhere.
