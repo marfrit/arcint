@@ -1045,10 +1045,14 @@ every leg: `arcint-inkling` (B60 :8079) `loaded:true`, `arcint-qwen4` (B70 :8092
 ## 15. TQ #495 — MVP 3: `arcint-agent` (Qwen3.8-27B GDN + SSM + MTP 5) on SYCL — `0740` the replay port, `0741` the rows decline, the 262,144 boot and the MTP capacity verdict
 
 **Date 2026-12-28. Evidence class `measured-here` throughout unless marked. Card B60 `8086:e211`
-(DRM `card0`, 24480 MiB). Branch `feat/sycl-mvp3`, commits `d3bfdcf4` (`0740`) and `79ee0dfc`
+(DRM `card0`, 24480 MiB). Branch `feat/sycl-mvp3`, commits `811d7bc5` (`0740`) and `5b8c34d8`
 (`0741`), patches `contrib/llama.cpp/patches/0740-sycl-gdn-replay.patch` and
 `0741-sycl-gdn-rows-decline.patch`; series zero-fuzz on a fresh `74e7f44` extract, 453/453 applied,
-`EXPECTED_PATCHES` 452 → 453, the four lints pass. Candidate `arcint` sha256
+`EXPECTED_PATCHES` 451 → 453. Lints: `test_patch_series_order`, `test_patch_attribution_lint`,
+`test_downgrade_check` pass; `test_patches_parse` is clean on the 453-patch series (0 failures) and
+its red-case self-test passes, but its repo-wide variant trips on 5 pre-existing corrupt
+`contrib/llama.cpp/drafts/` notes — hand-written `//`-header drafts with no `diff --git` lines,
+never parseable, identical at the base `b3ed1dcc`, untouched by this branch. Candidate `arcint` sha256
 `2baec1f39719f301df41ceedc35cefd958f4f6d8e6e682ed6c0bbc012ed70a8c`, `test-backend-ops` sha256
 `84310fd47e9e06db1b7bab5d08e56010e2ef110c8db69c3dbba95a31d7cbe38d` (build host, IntelLLVM
 2026.1.1, bmg-g21 AOT, `BUILD_SHARED_LIBS=OFF`, both builds rc=0). TQ #495.**
@@ -1100,10 +1104,25 @@ hunks — the defect predates the port; the family had simply never been run on 
 declines `GGML_GDN_MODE_ROWS` at the base GDN case: the 0705 wrapper logs
 `DOWNGRADE src=sycl op=GATED_DELTA_NET type=f32 path=cpu reason=unsupported` once per key and the
 graph builder runs the node on the CPU. Measured on the `0741` binary (leg `gdn-family-0741`):
-**135/135 tests passed, 0 FAIL, 0 crashes**, 20 named declines — 11 rows cases (the new decline;
-the rows cases are registered twice in the test list) and 9 pre-existing (rectangular
-`key_size != head_size` GDP forms and pending-token cases at K != 1, all declined by the base
-condition before this wave). The served config never emits the rows form: with `LLAMA_GDN_REPLAY=1`
+**135/135 tests passed, 0 FAIL, 0 crashes**, 20 named declines (`measured-here`: the leg's
+run.log) — 10 rows cases and 10 rectangular (`key_size != head_size`, S_k != S_v) cases, with two
+distinct decline paths (`code`):
+
+- The 9 square rows cases (`test-backend-ops.cpp:22454-22458`, `:22580-22583`) are declined by
+  `0741`'s check in the SYCL device `supports_op`; the 0705 wrapper logs the DOWNGRADE key above
+  once (deduped per key, `ggml-sycl.cpp:119`). The tenth rows case (rows + rectangular, `:22477`)
+  is intercepted earlier by the `0614` gate below and logs no DOWNGRADE.
+- The 10 rectangular cases (`:22475-22485`: five main-struct, four replay-struct at K == 1 with
+  `src[6]` set, one cache-fusion) are declined by patch `0614`'s generic gate in
+  `ggml_backend_dev_supports_op` (`ggml-backend.cpp:1043-1051`): rectangular GDN is limited to the
+  backends updated for S_k != S_v (CPU, OpenCL, CUDA, MTL) and SYCL is not on that allowlist, so
+  the op is declined before it reaches the SYCL device `supports_op` — the gate sits above the 0705
+  wrapper, hence no DOWNGRADE line. Pre-existing (patch `0614`, base series), a gap-list item, not
+  a regression: the base SYCL condition (`src[6] == nullptr || K == 1`) would accept all ten — the
+  four replay-struct cases are K == 1 — but the generic gate never lets them through. Supporting
+  them needs the `0614` allowlist extended and a SYCL kernel for the rectangular state.
+
+The served config never emits the rows form: with `LLAMA_GDN_REPLAY=1`
 the graph builder takes the rs_replay path and asserts `!rows` (`src/models/delta-net-base.cpp`), so
 the decline is safety, not a served-path change.
 
@@ -1112,7 +1131,8 @@ the decline is safety, not a served-path change.
 Leg `agent-plain-0741` (port 18995, `LLAMA_GDN_REPLAY=1 GGML_OPENCL_FA_DEC27=1`,
 `--n-ctx 262144 --llama-kv q8_0:q4_0 --loop-guard ladder --think-eog-mask --tool-grammar`,
 temp 1.0/top-p 0.95/top-k 20, candidate `arcint` sha256 `2baec1f3…`, banner `arcint 2.0.1
-(79ee0dfc)`): **loaded in 59.5 s** on B60 SYCL (`level_zero:0`, 15.92 GiB model, 1 lane × 262144
+(79ee0dfc)` — the build-time sha, the pre-fixup-rebase identity of the `0741` commit `5b8c34d8`):
+**loaded in 59.5 s** on B60 SYCL (`level_zero:0`, 15.92 GiB model, 1 lane × 262144
 ctx), `/health` `loaded:true`. **`/props` `"downgrades": []`** and **0 `DOWNGRADE` lines** in the
 server log — the replay path ran on the card with no decline. Completions: the first
 (`max_tokens 16`) spent the budget on `reasoning_content` (valid, `finish_reason=length`); the
@@ -1160,8 +1180,17 @@ OpenCL load log shows the same guard live on that arm: 24248 MiB = 99.1 %, "star
   variant (the guard's own suggestion: 193792 fits) or an operator-approved spill.
 - The rows-form kernel port (OpenCL's `GGML_GDN_MODE_ROWS` leg) if a non-replay GDN config ever
   needs it — declined by name until then (`0741`).
-- The 9 pre-existing declines (§15.3): rectangular GDP forms (`key_size != head_size`) and
-  pending-token cases at K != 1 — gap list, not regressions.
+- The 10 rectangular declines (§15.3): `key_size != head_size` (S_k != S_v) GDN forms, declined by
+  patch `0614`'s generic gate in `ggml_backend_dev_supports_op` (`ggml-backend.cpp:1046`) — SYCL is
+  not on the S_k != S_v allowlist (CPU, OpenCL, CUDA, MTL). Gap list, not regressions; supporting
+  them needs the allowlist extended plus a SYCL kernel for the rectangular state.
+- Follow-up (hardening, no patch this wave): the `0740` replay kernels read `n_rec`/`bank` from the
+  I32 ctrl without the bounds the CPU reference asserts (`ggml-cpu/ops.cpp:12720`,
+  `n_rec ∈ [0, K-1]`, `bank ∈ {0,1}`; the SYCL loops `gated_delta_net.cpp:147-150`, `:683-686`).
+  The callers are safe today — `rpl_take` clamps `n_rec` to the record capacity
+  (`src/llama-memory-recurrent.cpp:1706`) and the graph checks the ctrl/rows buffer capacity
+  (`src/llama-graph.cpp:610-616`, `rs_can_reuse_rpl`) — but a defensive bound in the SYCL kernels
+  is worth a card when one is free.
 - The teardown trap held: every sweep this session was anchored on the leg's own
   `--port <LEG_PORT>` with the full binary path (mneme 1091819); both served units verified
   `loaded:true` at the end (:8079 inkling, :8092 qwen4).
