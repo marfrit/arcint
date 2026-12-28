@@ -1,0 +1,702 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Mon, 28 Dec 2026 10:57:08 +0100
+Subject: [PATCH] sycl: 0740 - GATED_DELTA_NET_REPLAY in ggml-sycl
+
+Ports the GDN family's replay op to SYCL. The served arcint-agent
+config (Qwen3.8-27B, LLAMA_GDN_REPLAY=1) keeps the recurrent state as
+a base state plus the update records of the tokens after it, and a
+rollback re-applies the records instead of reading a per-token
+snapshot plane. ggml-sycl declined every GGML_OP_GATED_DELTA_NET_REPLAY
+node — the 0705 wrapper logged "DOWNGRADE src=sycl op=GATED_DELTA_NET_REPLAY
+type=F32 path=cpu reason=unsupported" once per key and counted every decline
+in /props (ARCINT_LLAMA_SYCL_DOWNGRADES) — so the replay path could not run
+on the card at all.
+
+The op contract is the CPU reference's (ggml.c,
+ggml_gated_delta_net_replay; ggml-cpu/ops.cpp,
+ggml_compute_forward_gated_delta_net_replay_f32): src[0..5] are the
+snapshot op's q/k/v/g/beta/state, src[6] the record bank rec F32
+[R*(K-1), 2, n_seqs] (two banks per seq, a pass reads one and the
+caller stores the new records in the other), src[7] the control ctrl
+I32 [2*n_seqs] = {n_rec, bank}, R = H*(2*S_v+1), op_params[0] = K,
+op_params[1] = GGML_GDN_MODE_REPLAY. The output packs
+[attn | base | records]: the base is the state after token
+t_base = n_tokens-1-min(n_tokens-1, K-1), record j the update of
+token n_tokens-m+j (delta per value row, k per key, the exp'd gate
+per head); n_tokens == 0 replays only and writes the replayed state
+into the base region.
+
+Two kernels in gated_delta_net.cpp, both the family's snapshot kernel
+with the record prologue and epilogue of kernel_gated_delta_net_rpl
+(OpenCL, gated_delta_net_intel.cl, patch 0127) added:
+
+ - launch_gated_delta_net_rpl_esimd mirrors launch_gated_delta_net_esimd
+   operation for operation - same block loads, same reduce, same
+   expression forms - so an ESIMD replay chain is bit-identical to an
+   ESIMD snapshot chain.
+ - gated_delta_net_rpl_sycl mirrors the non-KDA path of
+   gated_delta_net_sycl, including the kq reformulation of the
+   attention output, the prefetch pattern and the C/warp switch of
+   launch_gated_delta_net, so a template replay chain is bit-identical
+   to a template snapshot chain. That is what test_gdn_replay_chain's
+   exact arm measures: the snapshot results minus the replay results
+   of the same chain must be exactly 0 on the device.
+
+The dispatch keeps the two families in step: the replay op takes the
+ESIMD path under the snapshot op's own conditions (S_v 128,
+GGML_SYCL_ENABLE_ESIMD, the packed base region 16-byte aligned), so a
+chain never mixes families and the exact arm compares like with like.
+
+The record accesses are the one place where the kernels cannot copy
+the snapshot kernel's alignment contract: the record stride
+R*(K-1)*4 bytes is only guaranteed 4-byte aligned (R = H*(2*S_v+1) is
+odd for odd H), while ESIMD block_load/block_store default to an OWORD
+(16 byte) alignment assumption (memory.hpp: "assume the pointer is
+OWORD-aligned"; a smaller declared alignment generates a less
+efficient scatter/gather). The prologue's k load and the epilogue's k
+store therefore carry element_aligned_tag{} - the pattern dmmv.cpp
+already uses - and the base region keeps the default OWORD codegen
+under the dispatch check above. The template kernel's record accesses
+are scalar and need no condition.
+
+supports_op (ggml-sycl.cpp) mirrors the OpenCL arm's conditions
+(ggml-opencl.cpp, GGML_OP_GATED_DELTA_NET_REPLAY): F32 q and dst, the
+mode word GGML_GDN_MODE_REPLAY, src[6]/src[7] present, a scalar gate
+(src[3]->ne[0] == 1), F32 state and rec, I32 ctrl, S_v == 128. The
+SYCL kernels are always compiled in, so there is no kernel-availability
+leg; a shape outside these conditions is a named decline - the 0705
+wrapper prints the DOWNGRADE line - never a silent fallback. The
+forward dispatch is direct, like GATED_DELTA_NET (8 sources).
+
+Evidence class: code - the op contract, the CPU reference and the
+OpenCL kernel are the mirrored sources (file and line above). The
+device-side proof (test_gdn_replay_chain on SYCL0, the served boot and
+the paired B60 numbers) belongs to the campaign record; no
+number is claimed here that was not measured on the card.
+
+Co-Authored-By: pi qwen4-35b-a3b <noreply@example.invalid>
+---
+diff --git a/ggml/src/ggml-sycl/gated_delta_net.cpp b/ggml/src/ggml-sycl/gated_delta_net.cpp
+index 620e762..0a436f1 100644
+--- a/ggml/src/ggml-sycl/gated_delta_net.cpp
++++ b/ggml/src/ggml-sycl/gated_delta_net.cpp
+@@ -76,6 +76,123 @@ static void launch_gated_delta_net_esimd(const float *   q,
+ }
+ #endif
+ 
++#ifdef GGML_SYCL_DMMV_HAS_ESIMD
++// 0740: GATED_DELTA_NET_REPLAY (rollback by replay, the record bank of
++// LLAMA_GDN_REPLAY) — the ESIMD kernel above with the record prologue and
++// epilogue of kernel_gated_delta_net_rpl (OpenCL, gated_delta_net_intel.cl,
++// patch 0127): the per-token step is the same operation for operation, with
++// the same expression forms, so a replay chain is bit-identical to the
++// snapshot chain (test_gdn_replay_chain's exact arm). The base state is
++// written at t == t_base and one record per later token: delta per value
++// row, k per key, the exp'd gate per head. n_tokens == 0 replays only.
++static void launch_gated_delta_net_rpl_esimd(const float *   q,
++                                             const float *   k,
++                                             const float *   v,
++                                             const float *   g,
++                                             const float *   beta,
++                                             const float *   curr_state,
++                                             const float *   rec,
++                                             const int32_t * ctrl,
++                                             float *         dst,
++                                             int64_t         H,
++                                             int64_t         n_tokens,
++                                             int64_t         n_seqs,
++                                             int64_t         sq1,
++                                             int64_t         sq2,
++                                             int64_t         sq3,
++                                             int64_t         sk1,
++                                             int64_t         sk2,
++                                             int64_t         sk3,
++                                             int64_t         sv1,
++                                             int64_t         sv2,
++                                             int64_t         sv3,
++                                             int64_t         sb1,
++                                             int64_t         sb2,
++                                             int64_t         sb3,
++                                             int64_t         neqk1,
++                                             int64_t         rq3,
++                                             int64_t         rec_bank_stride,
++                                             int64_t         rec_seq_stride,
++                                             float           scale,
++                                             int             K,
++                                             dpct::queue_ptr stream) {
++    constexpr int S_v = 128;
++    stream->parallel_for(
++        sycl::nd_range<3>(sycl::range<3>((size_t) n_seqs, (size_t) H, S_v), sycl::range<3>(1, 1, 16)),
++        [=](sycl::nd_item<3> it) [[intel::sycl_explicit_simd]] {
++            using namespace sycl::ext::intel::esimd;
++            const int col      = it.get_global_id(2);
++            const int h_idx    = it.get_group(1);
++            const int sequence = it.get_group(0);
++            const int iq1      = h_idx % (int) neqk1;
++            const int iq3      = sequence / (int) rq3;
++
++            const int64_t head      = sequence * H + h_idx;
++            simd<float, S_v> s      = block_load<float, S_v>(curr_state + head * S_v * S_v + col * S_v);
++
++            // the output regions packed after the attention scores: the base state,
++            // then the records (one per token after t_base, K - 1 slots per seq)
++            const int64_t R      = H * (2 * S_v + 1);
++            const int64_t RK     = R * (K - 1);
++            const int64_t attn_n = (int64_t) S_v * H * n_tokens * n_seqs;
++            float * base_out     = dst + attn_n + head * S_v * S_v;
++            float * rec_out      = dst + attn_n + (int64_t) S_v * S_v * H * n_seqs + (int64_t) sequence * RK;
++
++            // replay prologue: re-apply the stored records of the tokens kept
++            // since the base state, with this step's own update expression.
++            // The record accesses use element_aligned_tag: the record stride
++            // R*(K-1)*4 bytes is only guaranteed 4-byte aligned (R = H*(2*S_v+1)
++            // is odd for odd H), while the default block ops assume OWORD (16 B)
++            // alignment — the same pattern as dmmv.cpp's element-aligned loads.
++            const int32_t n_rec = ctrl[2 * sequence + 0];
++            const int32_t bank  = ctrl[2 * sequence + 1];
++            const float * rb    = rec + sequence * rec_seq_stride + bank * rec_bank_stride;
++            for (int32_t j = 0; j < n_rec; ++j) {
++                const float * r              = rb + (int64_t) j * R;
++                const float   gv             = r[2 * H * S_v + h_idx];
++                const float   dp             = r[h_idx * S_v + col];
++                const simd<float, S_v> k_rec = block_load<float, S_v>(r + H * S_v + h_idx * S_v, element_aligned_tag{});
++                s                            = gv * s + k_rec * dp;
++            }
++
++            float * attn = dst + (sequence * n_tokens * H + h_idx) * S_v + col;
++
++            const int64_t m      = n_tokens - 1 < (int64_t) K - 1 ? n_tokens - 1 : (int64_t) K - 1;
++            const int64_t t_base = n_tokens - 1 - m;
++            if (n_tokens == 0) {
++                // replay only: the base region holds the replayed state
++                block_store<float, S_v>(base_out + col * S_v, s);
++                return;
++            }
++
++            for (int t = 0; t < n_tokens; ++t) {
++                const simd<float, S_v> q_t      = block_load<float, S_v>(q + iq3 * sq3 + t * sq2 + iq1 * sq1);
++                const simd<float, S_v> k_t      = block_load<float, S_v>(k + iq3 * sk3 + t * sk2 + iq1 * sk1);
++                const float            v_val    = v[sequence * sv3 + t * sv2 + h_idx * sv1 + col];
++                const int64_t          gb       = sequence * sb3 + t * sb2 + h_idx * sb1;
++                const float            g_val    = exp(g[gb]);
++                const float            beta_val = beta[gb];
++
++                // kv = S^T k, delta = (v - g kv) beta, S = g S + k delta, attn = S^T q
++                const float kv              = reduce<float>(s * k_t, std::plus<>());
++                const float delta           = (v_val - g_val * kv) * beta_val;
++                s                           = g_val * s + k_t * delta;
++                attn[(int64_t) t * S_v * H] = reduce<float>(s * q_t, std::plus<>()) * scale;
++
++                if (t == t_base) {
++                    block_store<float, S_v>(base_out + col * S_v, s);
++                } else if (t > t_base) {
++                    float * rt = rec_out + (int64_t)(t - t_base - 1) * R;
++                    rt[h_idx * S_v + col]      = delta;
++                    // element-aligned store: the record stride is only 4-byte aligned
++                    block_store<float, S_v>(rt + H * S_v + h_idx * S_v, k_t, element_aligned_tag{});
++                    rt[2 * H * S_v + h_idx]    = g_val;
++                }
++            }
++        });
++}
++#endif
++
+ // Warps per work-group. 2 is 13% faster than 4 at 4 columns per warp on Arc Pro B70.
+ static constexpr int gdn_warps = 2;
+ // State columns per warp when there are enough heads, see launch_gated_delta_net.
+@@ -484,6 +601,310 @@ static void launch_gated_delta_net(const float *   q_d,
+     }
+ }
+ 
++// 0740: GATED_DELTA_NET_REPLAY (rollback by replay), template path: the column-blocked
++// kernel above (non-KDA, snapshot slots) with the record prologue and epilogue of
++// kernel_gated_delta_net_rpl (OpenCL, gated_delta_net_intel.cl, patch 0127). The
++// per-token step is the same operation for operation — including the kq reformulation
++// of the attention output — so a replay chain is bit-identical to the snapshot chain
++// when both run this kernel. The base state is written at t == t_base and one record
++// per later token: delta per value row, k per key, the exp'd gate per head.
++// n_tokens == 0 replays only.
++template <int S_v, int C>
++void gated_delta_net_rpl_sycl(const float *     q,
++                              const float *     k,
++                              const float *     v,
++                              const float *     g,
++                              const float *     beta,
++                              const float *     curr_state,
++                              const float *     rec,
++                              const int32_t *   ctrl,
++                              float *           dst,
++                              int64_t           H,
++                              int64_t           n_tokens,
++                              int64_t           n_seqs,
++                              int64_t           sq1,
++                              int64_t           sq2,
++                              int64_t           sq3,
++                              int64_t           sk1,
++                              int64_t           sk2,
++                              int64_t           sk3,
++                              int64_t           sv1,
++                              int64_t           sv2,
++                              int64_t           sv3,
++                              int64_t           sb1,
++                              int64_t           sb2,
++                              int64_t           sb3,
++                              const sycl::uint3 neqk1_magic,
++                              const sycl::uint3 rq3_magic,
++                              int64_t           rec_bank_stride,
++                              int64_t           rec_seq_stride,
++                              float             scale,
++                              int               K) {
++    auto           item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
++    const uint32_t h_idx    = item_ct1.get_group(2);
++    const uint32_t sequence = item_ct1.get_group(1);
++    // each warp owns C columns, using warp-level primitives to reduce across rows
++    const int      lane     = item_ct1.get_local_id(2);
++    const int      warp     = item_ct1.get_group(0) * item_ct1.get_local_range(1) + item_ct1.get_local_id(1);
++    const int      col0     = warp * C;
++
++    const uint32_t iq1 = fastmodulo(h_idx, neqk1_magic);
++    const uint32_t iq3 = fastdiv(sequence, rq3_magic);
++
++    const int64_t R      = H * (2 * S_v + 1);
++    const int64_t RK     = R * (K - 1);
++    const int64_t attn_n = (int64_t) S_v * H * n_tokens * n_seqs;
++
++    float * attn_data = dst + (sequence * n_tokens * H + h_idx) * S_v;
++    float * base_out  = dst + attn_n + (sequence * H + h_idx) * S_v * S_v;
++    float * rec_out   = dst + attn_n + (int64_t) S_v * S_v * H * n_seqs + (int64_t) sequence * RK;
++
++    // input state holds s0 only [S_v, S_v, H, n_seqs] — seq stride is D = H * S_v * S_v.
++    curr_state += sequence * H * S_v * S_v + h_idx * S_v * S_v;
++
++    constexpr int warp_size = ggml_sycl_get_physical_warp_size() < S_v ? ggml_sycl_get_physical_warp_size() : S_v;
++    static_assert(S_v % warp_size == 0, "S_v must be a multiple of warp size");
++    static_assert(S_v % (C * gdn_warps) == 0, "S_v must be a multiple of the columns per work-group");
++    static_assert(C <= warp_size, "the attn store puts column c in lane c");
++    constexpr int rows_per_lane = (S_v + warp_size - 1) / warp_size;
++    float         s_shard[C][rows_per_lane];
++#pragma unroll
++    for (int c = 0; c < C; c++) {
++#pragma unroll
++        for (int r = 0; r < rows_per_lane; r++) {
++            const int i   = r * warp_size + lane;
++            s_shard[c][r] = curr_state[(col0 + c) * S_v + i];
++        }
++    }
++
++    // replay prologue: the same state update as the main loop below, without the
++    // attention output, re-applying the stored records of the tokens kept since
++    // the base state
++    const int32_t n_rec = ctrl[2 * sequence + 0];
++    const int32_t bank  = ctrl[2 * sequence + 1];
++    const float * rb    = rec + sequence * rec_seq_stride + bank * rec_bank_stride;
++    for (int32_t j = 0; j < n_rec; j++) {
++        const float * r = rb + (int64_t) j * R;
++        const float   gv = r[2 * H * S_v + h_idx];
++        float k_reg[rows_per_lane];
++#pragma unroll
++        for (int rr = 0; rr < rows_per_lane; rr++) {
++            k_reg[rr] = r[H * S_v + h_idx * S_v + rr * warp_size + lane];
++        }
++#pragma unroll
++        for (int c = 0; c < C; c++) {
++            const float dp = r[h_idx * S_v + col0 + c];
++#pragma unroll
++            for (int rr = 0; rr < rows_per_lane; rr++) {
++                s_shard[c][rr] = gv * s_shard[c][rr] + k_reg[rr] * dp;
++            }
++        }
++    }
++
++    const int64_t m      = n_tokens - 1 < (int64_t) K - 1 ? n_tokens - 1 : (int64_t) K - 1;
++    const int64_t t_base = n_tokens - 1 - m;
++
++    if (n_tokens == 0) {
++        // replay only: the base region holds the replayed state
++#pragma unroll
++        for (int c = 0; c < C; c++) {
++#pragma unroll
++            for (int r = 0; r < rows_per_lane; r++) {
++                base_out[(col0 + c) * S_v + r * warp_size + lane] = s_shard[c][r];
++            }
++        }
++        return;
++    }
++
++    const float * qp = q + iq3 * sq3 + iq1 * sq1 + lane;
++    const float * kp = k + iq3 * sk3 + iq1 * sk1 + lane;
++    const float * vp = v + sequence * sv3 + h_idx * sv1 + col0;
++    const float * bp = beta + sequence * sb3 + h_idx * sb1;
++    const float * gp = g + (sequence * sb3 + h_idx * sb1);
++
++    // q/k of the next token are loaded one iteration ahead to hide the load latency.
++    float q_next[rows_per_lane];
++    float k_next[rows_per_lane];
++#pragma unroll
++    for (int r = 0; r < rows_per_lane; r++) {
++        q_next[r] = qp[r * warp_size];
++        k_next[r] = kp[r * warp_size];
++    }
++
++    for (int t = 0; t < n_tokens; t++) {
++        const float   beta_val = *bp;
++        const float * g_t      = gp;
++        bp += sb2;
++        gp += sb2;
++
++        float q_reg[rows_per_lane];
++        float k_reg[rows_per_lane];
++#pragma unroll
++        for (int r = 0; r < rows_per_lane; r++) {
++            q_reg[r] = q_next[r];
++            k_reg[r] = k_next[r];
++        }
++        if (t + 1 < n_tokens) {
++            qp += sq2;
++            kp += sk2;
++        }
++        // Load outside the branch: the last token reads its own row again.
++        // A guarded load is 20% slower at 32 heads on Arc Pro B70.
++#pragma unroll
++        for (int r = 0; r < rows_per_lane; r++) {
++            q_next[r] = qp[r * warp_size];
++            k_next[r] = kp[r * warp_size];
++        }
++
++        float v_reg[C];
++#pragma unroll
++        for (int c = 0; c < C; c++) {
++            v_reg[c] = vp[c];
++        }
++        vp += sv2;
++
++        // attn[col] = g * (S^T q)[col] + delta[col] * (k . q), so no reduction waits for delta
++        float kq_shard = 0.0f;
++#pragma unroll
++        for (int r = 0; r < rows_per_lane; r++) {
++            kq_shard += k_reg[r] * q_reg[r];
++        }
++        const float kq = warp_reduce_sum<warp_size>(kq_shard);
++
++        float out_lane = 0.0f;
++        const float g_val = sycl::native::exp(*g_t);
++
++        float dl[C];
++#pragma unroll
++        for (int c = 0; c < C; c++) {
++            // x: kv[col] = (S^T k)[col], y: (S^T q)[col]
++            sycl::float2 acc(0.0f, 0.0f);
++#pragma unroll
++            for (int r = 0; r < rows_per_lane; r++) {
++                acc.x() += s_shard[c][r] * k_reg[r];
++                acc.y() += s_shard[c][r] * q_reg[r];
++            }
++            acc = warp_reduce_sum<warp_size>(acc);
++
++            // delta[col] = (v[col] - g * kv[col]) * beta
++            const float delta_col = (v_reg[c] - g_val * acc.x()) * beta_val;
++            dl[c]                 = delta_col;
++
++            // S[i][col] = g * S[i][col] + k[i] * delta[col]
++#pragma unroll
++            for (int r = 0; r < rows_per_lane; r++) {
++                s_shard[c][r] = g_val * s_shard[c][r] + k_reg[r] * delta_col;
++            }
++
++            // the reductions broadcast, so lane c already holds column c's result
++            out_lane = (lane == c) ? (g_val * acc.y() + delta_col * kq) * scale : out_lane;
++        }
++
++        if (lane < C) {
++            attn_data[col0 + lane] = out_lane;
++        }
++
++        attn_data += S_v * H;
++
++        // the record epilogue replaces the snapshot-slot write of the kernel above:
++        // the base state after token t_base, one record per later token
++        if (t == t_base) {
++#pragma unroll
++            for (int c = 0; c < C; c++) {
++#pragma unroll
++                for (int r = 0; r < rows_per_lane; r++) {
++                    base_out[(col0 + c) * S_v + r * warp_size + lane] = s_shard[c][r];
++                }
++            }
++        } else if (t > t_base) {
++            float * rt = rec_out + (t - t_base - 1) * R;
++            if (lane < C) {
++                rt[h_idx * S_v + col0 + lane] = dl[lane];
++            }
++#pragma unroll
++            for (int r = 0; r < rows_per_lane; r++) {
++                rt[H * S_v + h_idx * S_v + r * warp_size + lane] = k_reg[r];
++            }
++            if (lane == 0) {
++                rt[2 * H * S_v + h_idx] = g_val;
++            }
++        }
++    }
++}
++
++static void launch_gated_delta_net_rpl(const float *   q_d,
++                                       const float *   k_d,
++                                       const float *   v_d,
++                                       const float *   g_d,
++                                       const float *   b_d,
++                                       const float *   s_d,
++                                       const float *   rec_d,
++                                       const int32_t * ctrl_d,
++                                       float *         dst_d,
++                                       int64_t         S_v,
++                                       int64_t         H,
++                                       int64_t         n_tokens,
++                                       int64_t         n_seqs,
++                                       int64_t         sq1,
++                                       int64_t         sq2,
++                                       int64_t         sq3,
++                                       int64_t         sk1,
++                                       int64_t         sk2,
++                                       int64_t         sk3,
++                                       int64_t         sv1,
++                                       int64_t         sv2,
++                                       int64_t         sv3,
++                                       int64_t         sb1,
++                                       int64_t         sb2,
++                                       int64_t         sb3,
++                                       int64_t         neqk1,
++                                       int64_t         rq3,
++                                       int64_t         rec_bank_stride,
++                                       int64_t         rec_seq_stride,
++                                       float           scale,
++                                       int             K,
++                                       dpct::queue_ptr stream) {
++    const int warp_size = ggml_sycl_info().devices[ggml_sycl_get_device()].warp_size;
++
++    const sycl::uint3 neqk1_magic = init_fastdiv_values(neqk1);
++    const sycl::uint3 rq3_magic   = init_fastdiv_values(rq3);
++
++    auto launch = [&](auto sv_c, auto c_c) {
++        constexpr int sv = decltype(sv_c)::value;
++        constexpr int C  = decltype(c_c)::value;
++        dpct::dim3 grid_dims(H, n_seqs, sv / (C * gdn_warps));
++        dpct::dim3 block_dims(warp_size <= sv ? warp_size : sv, gdn_warps, 1);
++        stream->parallel_for(sycl::nd_range<3>(grid_dims * block_dims, block_dims),
++                             [=](sycl::nd_item<3> /*item_ct1*/) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
++                                 gated_delta_net_rpl_sycl<sv, C>(
++                                     q_d, k_d, v_d, g_d, b_d, s_d, rec_d, ctrl_d, dst_d, H, n_tokens,
++                                     n_seqs, sq1, sq2, sq3, sk1, sk2, sk3, sv1, sv2, sv3, sb1, sb2, sb3,
++                                     neqk1_magic, rq3_magic, rec_bank_stride, rec_seq_stride, scale, K);
++                             });
++    };
++    // the C choice mirrors launch_gated_delta_net: the 1024-warp switch point is measured on Arc Pro B70.
++    auto launch_sv = [&](auto sv_c) {
++        if (H * n_seqs * S_v / gdn_cols_wide >= 1024) {
++            launch(sv_c, std::integral_constant<int, gdn_cols_wide>{});
++        } else {
++            launch(sv_c, std::integral_constant<int, 1>{});
++        }
++    };
++
++    switch (S_v) {
++        case 16:  launch_sv(std::integral_constant<int, 16>{});  break;
++        case 32:  launch_sv(std::integral_constant<int, 32>{});  break;
++        case 64:  launch_sv(std::integral_constant<int, 64>{});  break;
++        case 128: launch_sv(std::integral_constant<int, 128>{}); break;
++        default:
++            // no break: GGML_ABORT is noreturn, and a dead break here is a
++            // -Wunreachable-code-break warning in this non-template function
++            // (the snapshot kernel's identical switch lives in a template,
++            // where clang does not surface it)
++            GGML_ABORT("fatal error");
++    }
++}
++
+ static void ggml_sycl_op_gated_delta_net_impl(ggml_backend_sycl_context & ctx, ggml_tensor * dst,
+                                               const ggml_sycl_gated_delta_net_fused_cache * cache) {
+     ggml_tensor * src_q     = dst->src[0];
+@@ -644,3 +1065,126 @@ void ggml_sycl_op_gated_delta_net_fused_cache(ggml_backend_sycl_context & ctx, g
+     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/dst->src[6] != nullptr ? 10 : 6);
+     ggml_sycl_op_gated_delta_net_impl(ctx, dst, &cache);
+ }
++
++// 0740: GGML_OP_GATED_DELTA_NET_REPLAY — rollback by replay (the record bank of
++// LLAMA_GDN_REPLAY). src[0..5] are the snapshot op's q/k/v/g/beta/state; src[6]
++// is the record bank rec F32 [R*(K-1), 2, n_seqs] and src[7] the control
++// ctrl I32 [2*n_seqs] = {n_rec, bank} per seq (the contract in ggml.c, above
++// ggml_gated_delta_net_replay). The output packs [attn | base | records].
++static void ggml_sycl_op_gated_delta_net_replay_impl(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
++    ggml_tensor * src_q     = dst->src[0];
++    ggml_tensor * src_k     = dst->src[1];
++    ggml_tensor * src_v     = dst->src[2];
++    ggml_tensor * src_g     = dst->src[3];
++    ggml_tensor * src_beta  = dst->src[4];
++    ggml_tensor * src_state = dst->src[5];
++    ggml_tensor * src_rec   = dst->src[6];
++    ggml_tensor * src_ctrl  = dst->src[7];
++
++    // the family's mode word (ggml.h, op_params[1]): src[6]/src[7] are this op's
++    // records and control, so a node of another GDN form can never reach here
++    GGML_ASSERT(ggml_get_op_params_i32(dst, 1) == GGML_GDN_MODE_REPLAY);
++    GGML_ASSERT(src_rec != nullptr && src_ctrl != nullptr);
++
++    GGML_TENSOR_LOCALS(int64_t, neq, src_q, ne);
++    GGML_TENSOR_LOCALS(size_t , nbq, src_q, nb);
++    GGML_TENSOR_LOCALS(int64_t, nek, src_k, ne);
++    GGML_TENSOR_LOCALS(size_t , nbk, src_k, nb);
++    GGML_TENSOR_LOCALS(int64_t, nev, src_v, ne);
++    GGML_TENSOR_LOCALS(size_t,  nbv, src_v, nb);
++    GGML_TENSOR_LOCALS(size_t,  nbg, src_g, nb);
++    GGML_TENSOR_LOCALS(size_t,  nbb, src_beta, nb);
++
++    const int64_t S_v      = nev0;
++    const int64_t H        = nev1;
++    const int64_t n_tokens = nev2;
++    const int64_t n_seqs   = nev3;
++
++    GGML_ASSERT(neq1 == nek1);
++    const int64_t neqk1 = neq1;
++
++    const int64_t rq3 = nev3 / neq3;
++
++    const float * q_d = (const float *) src_q->data;
++    const float * k_d = (const float *) src_k->data;
++    const float * v_d = (const float *) src_v->data;
++    const float * g_d = (const float *) src_g->data;
++    const float * b_d = (const float *) src_beta->data;
++
++    const float * s_d   = (const float *) src_state->data;
++    float *       dst_d = (float *) dst->data;
++
++    GGML_ASSERT(ggml_is_contiguous_rows(src_q));
++    GGML_ASSERT(ggml_is_contiguous_rows(src_k));
++    GGML_ASSERT(ggml_is_contiguous_rows(src_v));
++    GGML_ASSERT(src_g->ne[0] == 1); // the scalar gate; a KDA state is not this op's
++    GGML_ASSERT(ggml_is_contiguous(src_g));
++    GGML_ASSERT(ggml_is_contiguous(src_beta));
++    GGML_ASSERT(ggml_is_contiguous(src_state));
++
++    const int K = ggml_get_op_params_i32(dst, 0);
++    GGML_ASSERT(K >= 2);
++
++    // the record bank's contract (ggml.c): nb[0] and nb[1] are the element and
++    // bank strides; nb[2] is the per-seq stride of the caller's cache view
++    const int64_t R = H * (2 * S_v + 1);
++    GGML_ASSERT(src_rec->type == GGML_TYPE_F32);
++    GGML_ASSERT(src_rec->nb[0] == sizeof(float));
++    GGML_ASSERT(src_rec->nb[1] == (size_t) src_rec->ne[0] * sizeof(float));
++    GGML_ASSERT(src_rec->ne[0] == R * (K - 1) && src_rec->ne[1] == 2 && src_rec->ne[2] == n_seqs);
++    GGML_ASSERT(src_ctrl->type == GGML_TYPE_I32);
++    GGML_ASSERT(ggml_is_contiguous(src_ctrl) && ggml_nelements(src_ctrl) == 2 * n_seqs);
++
++    const float *  rec_d           = (const float *) src_rec->data;
++    const int32_t * ctrl_d         = (const int32_t *) src_ctrl->data;
++    const int64_t rec_bank_stride = src_rec->nb[1] / sizeof(float);
++    const int64_t rec_seq_stride  = src_rec->nb[2] / sizeof(float);
++
++    // strides in floats (beta strides used for both g and beta offset computation)
++    const int64_t sq1 = nbq1 / sizeof(float);
++    const int64_t sq2 = nbq2 / sizeof(float);
++    const int64_t sq3 = nbq3 / sizeof(float);
++    // k can have its own layout (a permuted or padded view), only its rows must be contiguous
++    const int64_t sk1 = nbk1 / sizeof(float);
++    const int64_t sk2 = nbk2 / sizeof(float);
++    const int64_t sk3 = nbk3 / sizeof(float);
++    const int64_t sv1 = nbv1 / sizeof(float);
++    const int64_t sv2 = nbv2 / sizeof(float);
++    const int64_t sv3 = nbv3 / sizeof(float);
++    const int64_t sb1 = nbb1 / sizeof(float);
++    const int64_t sb2 = nbb2 / sizeof(float);
++    const int64_t sb3 = nbb3 / sizeof(float);
++
++    const float scale = 1.0f / sqrtf((float) S_v);
++
++    dpct::queue_ptr stream = ctx.stream();
++
++    // the ESIMD path takes the same shapes as the snapshot op's (S_v 128, scalar
++    // gate, ESIMD on), so a replay chain and a snapshot chain run the same kernel
++    // family and the exact arm of test_gdn_replay_chain compares like with like
++#ifdef GGML_SYCL_DMMV_HAS_ESIMD
++    const int64_t attn_n = S_v * H * n_tokens * n_seqs;
++    if (S_v == 128 && g_ggml_sycl_enable_esimd && (uintptr_t)(dst_d + attn_n) % 16 == 0) {
++        launch_gated_delta_net_rpl_esimd(q_d, k_d, v_d, g_d, b_d, s_d, rec_d, ctrl_d, dst_d, H, n_tokens, n_seqs,
++                                         sq1, sq2, sq3, sk1, sk2, sk3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3,
++                                         rec_bank_stride, rec_seq_stride, scale, K, stream);
++        return;
++    }
++#endif
++
++    switch (S_v) {
++        case 16: case 32: case 64: case 128:
++            launch_gated_delta_net_rpl(q_d, k_d, v_d, g_d, b_d, s_d, rec_d, ctrl_d, dst_d, S_v, H, n_tokens,
++                                       n_seqs, sq1, sq2, sq3, sk1, sk2, sk3, sv1, sv2, sv3, sb1, sb2, sb3,
++                                       neqk1, rq3, rec_bank_stride, rec_seq_stride, scale, K, stream);
++            break;
++        default:
++            // no break: GGML_ABORT is noreturn (see the launch wrapper above)
++            GGML_ABORT("fatal error");
++    }
++}
++
++void ggml_sycl_gated_delta_net_replay(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
++    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/8);
++    ggml_sycl_op_gated_delta_net_replay_impl(ctx, dst);
++}
+diff --git a/ggml/src/ggml-sycl/gated_delta_net.hpp b/ggml/src/ggml-sycl/gated_delta_net.hpp
+index ac33ff5..7d1bac8 100644
+--- a/ggml/src/ggml-sycl/gated_delta_net.hpp
++++ b/ggml/src/ggml-sycl/gated_delta_net.hpp
+@@ -19,6 +19,11 @@ struct ggml_sycl_gated_delta_net_fused_cache {
+ void ggml_sycl_op_gated_delta_net(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
+ void ggml_sycl_gated_delta_net(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
+ 
++// 0740: GGML_OP_GATED_DELTA_NET_REPLAY — rollback by replay (the record bank of
++// LLAMA_GDN_REPLAY): src[0..5] are the snapshot op's q/k/v/g/beta/state, src[6]
++// the record bank, src[7] the I32 control; the output packs [attn | base | records]
++void ggml_sycl_gated_delta_net_replay(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
++
+ // same op, but writes the snapshot(s) into the cache instead of dst (see ggml_sycl_try_gdn_cache_fusion)
+ void ggml_sycl_op_gated_delta_net_fused_cache(ggml_backend_sycl_context & ctx, ggml_tensor * dst,
+                                               ggml_sycl_gated_delta_net_fused_cache cache);
+diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
+index a288f60..ab6f965 100644
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -6709,6 +6709,10 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
+         case GGML_OP_GATED_DELTA_NET:
+             ggml_sycl_gated_delta_net(ctx, dst);
+             break;
++        case GGML_OP_GATED_DELTA_NET_REPLAY:
++            // 0740: rollback by replay — 8 sources, dispatched directly like GATED_DELTA_NET
++            ggml_sycl_gated_delta_net_replay(ctx, dst);
++            break;
+         case GGML_OP_OPT_STEP_ADAMW:
+             ggml_sycl_opt_step_adamw(ctx, dst);
+             break;
+@@ -8651,6 +8655,26 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+         case GGML_OP_GATED_DELTA_NET:
+             // replay of pending tokens (src[6..9]) always has a single state slot
+             return op->src[6] == nullptr || ggml_get_op_params_i32(op, 0) == 1;
++        case GGML_OP_GATED_DELTA_NET_REPLAY:
++            // 0740: rollback by replay (the record bank of LLAMA_GDN_REPLAY). The
++            // conditions mirror the OpenCL arm's (ggml-opencl.cpp,
++            // do_ggml_backend_opencl_device_supports_op): the Intel generation
++            // kernel with the replay prologue — S_v 128, a scalar gate, F32
++            // q/state/rec, the I32 control. The SYCL arm's kernels
++            // (gated_delta_net.cpp: launch_gated_delta_net_rpl and the ESIMD rpl
++            // kernel) are always compiled in, so there is no kernel-availability
++            // leg; a shape outside these conditions is a named decline (the
++            // wrapper below logs the DOWNGRADE line), never a silent fallback.
++            if (op->src[0]->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
++                return false;
++            }
++            if (ggml_get_op_params_i32(op, 1) != GGML_GDN_MODE_REPLAY ||
++                op->src[6] == nullptr || op->src[7] == nullptr ||
++                op->src[3]->ne[0] != 1 || op->src[5]->type != GGML_TYPE_F32 ||
++                op->src[6]->type != GGML_TYPE_F32 || op->src[7]->type != GGML_TYPE_I32) {
++                return false;
++            }
++            return op->src[0]->ne[0] == 128 && op->src[2]->ne[0] == 128;
+         case GGML_OP_SSM_CONV:
+             return op->type == GGML_TYPE_F32 &&
+                    op->src[0]->type == GGML_TYPE_F32 &&
