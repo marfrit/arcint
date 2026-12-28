@@ -1041,3 +1041,127 @@ every leg: `arcint-inkling` (B60 :8079) `loaded:true`, `arcint-qwen4` (B70 :8092
 - A traced run pays per-node submission cost (graph capture bypassed while tracing): `device_us` is
   real device time, but the run is slower than a served run. That is the price of the measurement and
   the knob's WARN says so.
+
+## 15. TQ #495 — MVP 3: `arcint-agent` (Qwen3.8-27B GDN + SSM + MTP 5) on SYCL — `0740` the replay port, `0741` the rows decline, the 262,144 boot and the MTP capacity verdict
+
+**Date 2026-12-28. Evidence class `measured-here` throughout unless marked. Card B60 `8086:e211`
+(DRM `card0`, 24480 MiB). Branch `feat/sycl-mvp3`, commits `d3bfdcf4` (`0740`) and `79ee0dfc`
+(`0741`), patches `contrib/llama.cpp/patches/0740-sycl-gdn-replay.patch` and
+`0741-sycl-gdn-rows-decline.patch`; series zero-fuzz on a fresh `74e7f44` extract, 453/453 applied,
+`EXPECTED_PATCHES` 452 → 453, the four lints pass. Candidate `arcint` sha256
+`2baec1f39719f301df41ceedc35cefd958f4f6d8e6e682ed6c0bbc012ed70a8c`, `test-backend-ops` sha256
+`84310fd47e9e06db1b7bab5d08e56010e2ef110c8db69c3dbba95a31d7cbe38d` (build host, IntelLLVM
+2026.1.1, bmg-g21 AOT, `BUILD_SHARED_LIBS=OFF`, both builds rc=0). TQ #495.**
+
+### 15.1 The gap list (`code`)
+
+The served graph of `arcint-agent` (Qwen3.8-27B Q4_K_M, `LLAMA_GDN_REPLAY=1`, 262144 ctx,
+`q8_0:q4_0` KV, `--llama-mtp 5`) needs the GDN family's replay op and its snapshot op. ggml-sycl
+before this wave: `GGML_OP_GATED_DELTA_NET` supported (gathered form, pending tokens at K == 1);
+`GGML_OP_GATED_DELTA_NET_REPLAY` **declined** — no case in `do_ggml_backend_sycl_device_supports_op`,
+so every replay node fell to the `default: return false` and the 0705 wrapper logged
+`DOWNGRADE src=sycl op=GATED_DELTA_NET_REPLAY type=F32 path=cpu reason=unsupported` per key: the
+served config's rollback path could not run on the card at all. The OpenCL arm's replay is patch
+`0127` (`kernel_gated_delta_net_rpl` in `gated_delta_net_intel.cl`). Separately, the **rows form**
+of the snapshot op (patch `0081`: state read from a 2D cache at I32 row ids, `src[6]` the row ids,
+`op_params[1] == GGML_GDN_MODE_ROWS`) was accepted by the base SYCL `supports_op` (the pending-token
+condition `src[6] != nullptr || K == 1` matches it) but **aborted** in the impl: the pending branch
+reads `src[6]` as the pending-k and asserts `src[7..9]` with it (`gated_delta_net.cpp:993`,
+`GGML_ASSERT(src_pv != nullptr && src_pgb != nullptr && src_nr != nullptr)`). The OpenCL arm
+supports the rows form (`ggml-opencl.cpp`, the `GGML_GDN_MODE_ROWS` leg).
+
+### 15.2 `0740` — the replay port (`measured-here`: 10/10 on the card)
+
+Two kernels in `gated_delta_net.cpp`, each the family's snapshot kernel with the record prologue and
+epilogue of `0127` added: `launch_gated_delta_net_rpl_esimd` mirrors `launch_gated_delta_net_esimd`
+operation for operation (bit-identical ESIMD replay chain), `gated_delta_net_rpl_sycl` mirrors the
+template snapshot path including the kq reformulation and the C/warp switch (bit-identical template
+chain). The record region's k-loads/store use `element_aligned_tag{}` (the `dmmv.cpp` pattern): the
+record stride `R*(K-1)*4` is only 4-byte aligned (R odd for odd H) while ESIMD assumes OWORD; the
+base region keeps OWORD codegen under a 16-byte-alignment dispatch check. `supports_op` mirrors the
+OpenCL arm: F32 q/dst, `GGML_GDN_MODE_REPLAY`, `src[6]`/`src[7]` present, scalar gate
+(`src[3]->ne[0] == 1`), F32 state+rec, I32 ctrl, `S_v == 128` on q and v; a shape outside is a named
+decline via the 0705 wrapper, never a silent fallback. Measured: `test-backend-ops -b SYCL0 -o
+GATED_DELTA_NET_REPLAY` — **10/10 OK** on the `0740` binary (leg `gdn-replay`, rc=0) and 10/10 again
+on the `0741` binary (leg `gdn-family-0741`); the chain cases cover K=5 rollback chains with
+partial acceptance (`steps=[20-0 5-2 5-0 3-1 5-4 2-0 1-0]` and siblings), head_count 1–16,
+v_repeat 1–3.
+
+### 15.3 `0741` — the rows decline (measured-here: crash → named decline)
+
+The first GDN-family run of this wave (`-o 'GATED_DELTA_NET.*'`, `0740` binary, leg `gdn-family`)
+**aborted** at the first rows case: rc=134, the `gated_delta_net.cpp:993` assert above, backtrace
+through `ggml_backend_compare_graph_backend`. The mechanism is base code, not the port: the rows
+builder (`ggml.c`, `ggml_gated_delta_net_rows`) sets `src[6]` = the row ids and
+`op_params[1] = GGML_GDN_MODE_ROWS`; the SYCL impl's pending branch treats any non-null `src[6]` as
+the pending-k; the base `supports_op` accepted the op because the pending-token condition matches it.
+The `0740` diff carries the base condition as unchanged context and the assert sits outside its
+hunks — the defect predates the port; the family had simply never been run on SYCL0 before. `0741`
+declines `GGML_GDN_MODE_ROWS` at the base GDN case: the 0705 wrapper logs
+`DOWNGRADE src=sycl op=GATED_DELTA_NET type=f32 path=cpu reason=unsupported` once per key and the
+graph builder runs the node on the CPU. Measured on the `0741` binary (leg `gdn-family-0741`):
+**135/135 tests passed, 0 FAIL, 0 crashes**, 20 named declines — 11 rows cases (the new decline;
+the rows cases are registered twice in the test list) and 9 pre-existing (rectangular
+`key_size != head_size` GDP forms and pending-token cases at K != 1, all declined by the base
+condition before this wave). The served config never emits the rows form: with `LLAMA_GDN_REPLAY=1`
+the graph builder takes the rs_replay path and asserts `!rows` (`src/models/delta-net-base.cpp`), so
+the decline is safety, not a served-path change.
+
+### 15.4 The served boot, plain (no MTP): PASS (measured-here)
+
+Leg `agent-plain-0741` (port 18995, `LLAMA_GDN_REPLAY=1 GGML_OPENCL_FA_DEC27=1`,
+`--n-ctx 262144 --llama-kv q8_0:q4_0 --loop-guard ladder --think-eog-mask --tool-grammar`,
+temp 1.0/top-p 0.95/top-k 20, candidate `arcint` sha256 `2baec1f3…`, banner `arcint 2.0.1
+(79ee0dfc)`): **loaded in 59.5 s** on B60 SYCL (`level_zero:0`, 15.92 GiB model, 1 lane × 262144
+ctx), `/health` `loaded:true`. **`/props` `"downgrades": []`** and **0 `DOWNGRADE` lines** in the
+server log — the replay path ran on the card with no decline. Completions: the first
+(`max_tokens 16`) spent the budget on `reasoning_content` (valid, `finish_reason=length`); the
+second — "What is 17*23?" — returned **content `"391"` (correct), 55 completion tokens in 2.76 s
+wall** (temp 0). Sampler peaks (2 s): **VRAM 24,363,900 KB (23.24 GiB), GTT 454,160 KB (0.43 GiB)**
+— no eviction-scale GTT; host RSS peak 16.16 GiB is the mmap'd GGUF page cache. The load breakdown
+(arcint's own accounting): weights 15346 MiB + context 6806 MiB + compute 1392 MiB = **23543 MiB of
+the card's 24480 MiB (96.2 %)** + 978 MiB host by design.
+
+### 15.5 MTP 5 + 262144 ctx: the capacity verdict (measured-here)
+
+Three legs, all on the `0741` binary, inkling stopped, B60 otherwise idle:
+
+- `agent-mtp-0741` (`GGML_SYCL_BMG_VRAM_CHECK` at its default 1): the load refused at the MTP draft
+  context — `ggml_sycl_free_mem_enough: cannot allocate 1372 MiB: 24256 MiB already allocated, 175
+  MiB usable (1494 MiB free of 24480 MiB)`; the BMG check (compute-runtime #1047 workaround,
+  `common.cpp`) declined before the driver call.
+- `agent-mtp-nocheck` (`GGML_SYCL_BMG_VRAM_CHECK=0`): the SYCL check stood down and **arcint's own
+  spill guard refused the start** — weights 15622 + context 6826 + compute 1392 + draft/head 1952 +
+  other clients 40 + growth margin 422 = **26254 MiB = 107.2 % of the 24480 MiB card**; the guard
+  printed `--n-ctx 193792 would fit (down from 262144)` and asked for `--llama-allow-spill`. This is
+  the clean capacity number: the MTP draft head (1952 MiB) plus the 262144-ctx main context do not
+  fit B60's VRAM at the current breakdown — 1774 MiB over.
+- `agent-mtp-spill` (`--llama-allow-spill 3`): refused, and **contaminated** — `arcint-inkling.service`
+  restarted on B60 at 12:05 UTC (systemd user start, not this session; its load completed at 21.4 GiB
+  resident), so the guard saw `other clients 16376 MiB` (174 %). Discarded as a measurement; the
+  nocheck leg above is the verdict.
+
+The verdict: **plain (no MTP) fits and serves (96.2 %, §15.4); MTP 5 at 262144 ctx is 107.2 % of the
+card on SYCL and cannot start without a spill.** Whether the OpenCL reference `2.0.1-1` fits the same
+served config — lighter compute/draft accounting, or a spill the operator accepted — is unmeasured
+this session; it is the first question of the paired baseline (§15.6). For reference, inkling's own
+OpenCL load log shows the same guard live on that arm: 24248 MiB = 99.1 %, "start fits" (its config).
+
+### 15.6 What is left for the rest of MVP 3
+
+- The op battery beyond the GDN family (SSM_CONV, SOLVE_TRI, SOFT_MAX, TOP_K, ARGSORT, GET_ROWS,
+  CPY/SET_ROWS, MUL_MAT q8_0/q4_K/f16, FLASH_ATTN_EXT hsk=128 `q8_0:q4_0`) — needs a free B60
+  window; inkling holds 99.1 % of the card again.
+- The paired B60 baseline (OpenCL `2.0.1-1` vs this candidate): warm load, pp4k, pp32k, tg d0,
+  tg32k, MTP accept %, peak VRAM/GTT, with and without MTP; the Fusionator trace pair (`0730` vs
+  `GGML_OPENCL_FUSIONATOR_TRACE`).
+- The MTP capacity question of §15.5: how the OpenCL unit fits MTP + 262144 on the same 24480 MiB
+  card (accounting difference vs spill), and whether MVP 3 accepts a reduced `--n-ctx` for the MTP
+  variant (the guard's own suggestion: 193792 fits) or an operator-approved spill.
+- The rows-form kernel port (OpenCL's `GGML_GDN_MODE_ROWS` leg) if a non-replay GDN config ever
+  needs it — declined by name until then (`0741`).
+- The 9 pre-existing declines (§15.3): rectangular GDP forms (`key_size != head_size`) and
+  pending-token cases at K != 1 — gap list, not regressions.
+- The teardown trap held: every sweep this session was anchored on the leg's own
+  `--port <LEG_PORT>` with the full binary path (mneme 1091819); both served units verified
+  `loaded:true` at the end (:8079 inkling, :8092 qwen4).
