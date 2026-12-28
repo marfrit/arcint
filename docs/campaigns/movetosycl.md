@@ -865,3 +865,179 @@ into ptr); 1091840 oneDNN/MKL decline-any-bias → TILE fallback.
   base depth.
 - The SYCL kernel-efficiency gap vs OpenCL (MUL_MAT 7.4×, FLASH_ATTN_EXT 11.6×, GET_ROWS 59×) is the
   broader movetosycl work and the fusionator sibling targets (§13.8), owned elsewhere.
+## 14. TQ #493 — the SYCL Fusionator trace exporter (`0730`): device-time stamps, a probed header and the fusion catalogue
+
+**Date 2026-12-28. Evidence class `measured-here` throughout unless marked. Card B60 `8086:e211`
+(DRM `card0`). Branch `feat/tq493-sycl-ftrace`, commit `49ff37ca` (parent `47379849`), patch
+`contrib/llama.cpp/patches/0730-sycl-ftrace-exporter.patch` (1265 lines, zero-fuzz on a fresh
+`74e7f44` extract, 451/451; `EXPECTED_PATCHES` 450 → 451). Candidate `arcint` sha256
+`0e25385d2a0fae8efb73b6c0971b5a72f2946495f07e02d51e8eab17e0a4d5a4` (build host, IntelLLVM 2026.1.1,
+bmg-g21 AOT, DNN on); `test-backend-ops` sha256
+`4516199e956ce9c85d5f28a059d6bc779fd3de1687eb40a7c841ce99c5a6ccb6`. Trace
+`trace-sycl-493-pp693.jsonl` sha256 `05ba65d642def937989977d72e4f230569081c43ceee8c1c1066044aad05c6fc`
+(24,216,977 bytes, 73,549 nodes). TQ #493.**
+
+### 14.1 What `0701` left on the table (`code`)
+
+`0701` bracketed `ggml_backend_sycl_graph_compute_impl` with `ggml_ftrace_graph_begin/end` and tagged
+kernels, but it was a minimal v1.0 hook: `device_us` was host `steady_clock` around
+`graph_compute_one` with an `st->wait()` **before and after every node** — a queue drain per node.
+The drain is the defect: each node's "device time" was host wall including the idle of waiting the
+whole queue out, and the header carried **nominal** figures (453.0 GB/s / 2.0 µs, `nominal-b60` /
+`nominal-l0`), no `kernels_json`, no `unattributed_json`, no fusion catalogue, and it read the
+OpenCL knob names through the neutral writer.
+
+### 14.2 The exporter (`code` + `measured-here`)
+
+- **Knobs**: `GGML_SYCL_FUSIONATOR_TRACE` / `_STEPS` / `_SKIP` / `_FLAGS`. The neutral writer
+  (`ggml/src/ggml-ftrace.cpp`, 0277) reads the SYCL names when the matching `GGML_OPENCL_FUSIONATOR_*`
+  is unset; the OpenCL name wins knob by knob when both are set, so a process runs one backend's trace.
+  `docs/switches.md` carries the row; no lever is registered (a trace knob is not a perf lever —
+  `src/util/lever_report.cpp` has no FUSIONATOR entries, verified).
+- **Queue profiling**: `sycl::property::queue::enable_profiling()` added in
+  `dpct/helper.hpp` `create_queue_impl` (both overloads), gated on `ggml_ftrace_config_env()->enabled`
+  — off = today's property list, zero overhead (`code`).
+- **Stamps without a launch wrapper**: ggml-sycl submits through ~500 direct `parallel_for`/BLAS sites
+  with no central wrapper, so per-node `device_us` comes from **empty command-group markers**: one at
+  graph begin, one after each node's burst, one at graph end. A node's `device_us` is the device time
+  between the previous marker's end and this marker's start; the markers' own runs are accounted
+  separately and the residual lands in `ggml.unattributed_device_us` (measured 1.2–4.1 µs per graph
+  prefill, 1.2–3.0 µs decode on inkling-2-mini pp693, `measured-here`). One `st->wait()` at the graph's
+  end harvests the events; `0701`'s per-node drain is gone.
+- **Documented limitation** (`code`, stated in the switches row): `launches` stays 1 per measured node
+  and `kernels_json` is never filled — per-launch observability needs a launch wrapper, which is a
+  ggml-sycl-wide change, not a trace change.
+- **Graph capture is bypassed while tracing** (`code` + `measured-here`): a captured command graph
+  (`GGML_SYCL_GRAPH=ON`, the 493 build's default) replays **without** the node loop, so the bracket
+  would record only the capture pass. The gate became
+  `g_ggml_sycl_enable_graph && !ggml_ftrace_config_env()->enabled`. A traced run pays per-node
+  submission cost — its `device_us` is real device time but the run is slower than a served run; the
+  knob's WARN says the numbers are device time, not speed.
+- **Fallback**: if a queue's profiling is unavailable the exporter falls back to the host clock and
+  logs it once, never silently (`code`; B60's Level Zero exposes profiling — the fallback did not
+  trigger there, so that path is code-verified only).
+
+### 14.3 The probed device header (`measured-here`, B60 `8086:e211`)
+
+`ggml_sycl_ftrace_probe`: a read kernel over a 1024 MiB buffer of random bytes with a read-back check
+= **446.694467 GB/s** (median of 9); a 10000 minimal-launch loop end to end = **6.5134276 µs**
+(median of 9). Cross-validation: the OpenCL arm's 0278 probe on the same card measured 443.542 GB/s —
+two independent probes agree within 0.7%. The nominal figures `0701` quoted were wrong in both
+directions: 453 GB/s was +1.4% optimistic, and 2.0 µs launch cost was **3.25× optimistic** —
+SYCL/Level Zero dispatch is ~3× OpenCL's measured 2.19 µs. Launch-cost-sensitive kernels (many small
+nodes) pay this on SYCL; the trace's `launches` field and the probe method text name it.
+
+### 14.4 The drain defect, quantified (`measured-here`)
+
+Same graph, same prompt (pp693), same config (n-ctx 28672, swa-window, ubatch 256, kv `q8_0:q4_0`),
+same steps/skip (4/1). `0701` host-wall sums (`trace-sycl-0709-pp693.jsonl`, 490a's tree) vs `0730`
+marker-stamped device time:
+
+| arm | prefill device_us sum | decode device_us sum |
+|---|---|---|
+| 0701 host wall (drain) | 1787.82 ms | 323.32 ms |
+| 0730 device time (markers) | 1519.89 ms | 196.94 ms |
+| inflation removed | **+15.0%** | **+39.1%** |
+
+Decode inflates more: small nodes, the per-node wait dominates. Both traces validate OK with identical
+shape (73,550 records, 2 phases, 8 steps). SYCL device time is still **2.9× / 2.4×** the OpenCL arm's
+`cl_event` device time (531.11 / 81.31 ms) — the known kernel-efficiency gap (§13.8), now measurable
+on equal footing.
+
+### 14.5 The fusion catalogue (`measured-here` + `code`)
+
+18 entries declared with `ggml_ftrace_add_fusion` before the first recorded graph, all `on` in the
+captured header (XMX AOT build, DNN on, single device): `sycl_fuse` (the matchers' one name —
+`topk-moe.cpp:548`, `fusion.cpp:98` — carrying **20 chains**: the 9 topk-MoE variants, l2 clip ×4,
+situ, depth mix ×4 incl REPEAT, loop control, short conv core), `gdn_cache_fused`,
+`add_rms_norm_mul`, `rms_norm_mul_add`, `rms_norm_mul`, `rms_norm_scale`, `add_add`, `unary_mul`,
+`add_unary_mul`, `l2_norm_batch`, `ssm_conv_add_silu`, `ssm_conv_silu`, `mul_mat_glu` (the 13
+node-loop fused names in compute_one order), `ssm_conv_window`, and the 4 dense GEMM arms
+`dense_i8_dpas`, `dense_esimd`, `gemm_dnnl`, `gemm_mkl`. State rule per 0286: own switch first (off),
+then build/device lacks (DOWNGRADED, key grammar), else on; the field name is `switch` (0291
+convention), e.g. `gemm_dnnl` → `GGML_SYCL_ENABLE_DNN (default on; 0 turns it off)`, the node-loop
+fusions → `GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)`.
+
+Two contract facts that shaped the chains (`code`): the writer emits `ggml_op_desc(node)` into chains
+and **UNARY nodes print as their function name** (SILU/SIGMOID/SOFTPLUS), not `UNARY` —
+`ggml-opmap.json` has no UNARY entry and `fusion.cpp:87` accepts only those three — so `unary_mul`
+names `[[SILU,MUL]],[[SIGMOID,MUL]],[[SOFTPLUS,MUL]]` and the ADD-prefixed variants. And the
+analyzer consumes declared entries: the kornels report shows `contains declared add_add (on)`
+(prefill-5, prefill-9) and `extends add_add` (prefill-13).
+
+### 14.6 The trace and its analysis (`measured-here`)
+
+`fusionator validate`: **OK — 73,550 records, 2 phases, 8 steps**, 5,510 warnings, all informational:
+W004 (`bytes_read`/`bytes_written` absent for quantized dtypes — the writer emits no byte counts for
+`q4_0`/`q8_0`/`iq4_nl` nodes) and W006 (steps were sampled — `SKIP=1` drops the first step, expected).
+
+`fusionator analyze --opmap contrib/fusionator/ggml-opmap.json`:
+
+| phase | nodes | launches | device time | declared fusion time | kornels |
+|---|---|---|---|---|---|
+| prefill | 33,509 | 15,704 | 1,519,893.085 µs | 21,578.109 µs | 40 (38 new, 2 extends) |
+| decode | 40,040 | 12,396 | 196,940.957 µs | 35,905.646 µs | 13 (12 new, 1 extends) |
+
+The kornels reports are sane: the top prefill kornels are kl-gate epilogues (MUL_MAT/TANH/MUL/SUB,
+SSM_CONV/ADD/SCALE chains), the sibling class carries the horizontal MUL_MAT groups (prefill-6,
+prefill-10, prefill-14 — the sibling rule output), and the extends entries tie back to the declared
+`add_add`. Header: version 1.1, producer `ggml-ftrace 1 (sycl)`, device `Intel(R) Arc(TM) Pro B60
+Graphics`, driver `1.15.39122+11`, run facts `inkling2_loop ?B IQ4_NL - 4.5 bpw`, n_ctx 28672,
+n_ubatch 256, kv `q8_0:q4_0`, `arm=pp693`, warm, steps 4, skip 1, depth_tokens 27.
+
+### 14.7 Tests (`measured-here`)
+
+- `arcint-sycl-fusions` and `test-sycl-fusions`: **195 checks, 0 failed** — after the red case below.
+- `test-opencl-fusions`: **433 checks, 0 failed** (the OpenCL path is untouched).
+- `arcint-ggml-ftrace` / `test-ggml-ftrace`: **133 checks, 0 failed**.
+- Python battery on a fresh 451-patch tree: **124 tests OK** (3 skipped — pre-existing
+  binary-dependent skips, `no --arcint binary given`).
+- Writer-run (`tests/python/test_ftrace_writer_run.py`): **18 tests OK** after fixing two bugs in the
+  new SYCL arms — `run.get(...)` on the pair-list the header parser returns (needs
+  `dict(parse(lines[0]))["run"]`), and a sequence expectation copied from the skip=0 arm (skip=1 drops
+  the first step: `enabled=1 returns 0 1 1 1 0 0 1`).
+- **The red case**: v3 of the patch failed the rules test 2/195 — `has_chains()` in
+  `tests/test-sycl-fusions.cpp` is a **substring** match, and the `unary_mul`/`add_unary_mul`
+  signatures written with a trailing `]]` only matched when their chain was the text's end. Fixed to
+  prefix signatures (`[["SILU","MUL"]`, `[["ADD","SILU","MUL"]`), patch regenerated byte-exact from
+  the work tree, fresh series applies 451/451.
+
+### 14.8 `test-backend-ops` smoke, and a pre-existing mixed-type ADD gap (`measured-here`)
+
+The ADD,MUL,CPY smoke on B60 passed **754 tests**, then aborted at `binbcast.cpp:319` —
+`ggml_sycl_op_bin_bcast: unsupported types: dst: f32, src0: f16, src1: f32` — the standalone
+mixed-type ADD case at `test-backend-ops.cpp:18699`. **This is not a `0730` regression**: the case is
+in the 450 base (`0730` touches neither `test-backend-ops.cpp` nor the binbcast dispatch), and a
+control run of the 490b agent's binary (450 + 0710+, **no 0730**) on the same card with the same
+filter and the same SOP guards produced an identical 754 OK and the identical abort at the identical
+test. The backend's `supports_op` accepts the case while the kernel dispatch does not — a dispatch
+gap owned elsewhere. The MUL,CPY filter (the ADD family excluded) then ran clean: **594 OK,
+2/2 backends passed, rc=0, leftover=0** — the backend runs end-to-end on B60 with `0730` in. After
+every leg: `arcint-inkling` (B60 :8079) `loaded:true`, `arcint-qwen4` (B70 :8092) `loaded:true`.
+
+### 14.9 Build and host gotchas (`measured-here`)
+
+- `BUILD_SHARED_LIBS=ON` breaks the ops build's link — `icpx: error: '-fsycl-targets' must be used in
+  conjunction with '-fsycl'` at `libggml.so` link time. Every prior ops build (488/489/490a/490b)
+  configured it OFF; reconfigured in place (full 270-object recompile), then linked.
+- The build script piped `cmake --build … | tail -5`, which **masked the failure** (rc 0 and a
+  "done" banner printed despite the FAILED link). Never pipe a build's rc through `tail`; check the
+  rc explicitly.
+- The leg script's busy-check `pgrep -f "arcint-sycl-493"` matched the script's **own path** when the
+  script lived in that directory — an infinite lock wait. Anchor the busy-check on the other agents'
+  binary paths, not a directory substring the script's own command line contains.
+- The writer-run tests' minimal env has an empty `$HOME` and no `LD_LIBRARY_PATH`: the run wrapper
+  must source the oneAPI setvars and exec an **absolute** path.
+
+### 14.10 Limitations and what is left
+
+- `launches` stays 1 per node and `kernels_json` is never filled — per-launch observability needs a
+  central launch wrapper in ggml-sycl (out of scope for #493; the switches row says so).
+- The mixed-type ADD gap (`binbcast.cpp:319`) is pre-existing (450 base) and blocks a full
+  ADD,MUL,CPY smoke; it is a dispatch gap, not a trace defect, and is owned elsewhere.
+- The host-clock fallback path (profiling unavailable) is code-verified only — B60's Level Zero
+  exposes profiling; the fallback did not trigger.
+- B70 (`8086:e223`) is untested — only B60 was authorized this session.
+- A traced run pays per-node submission cost (graph capture bypassed while tracing): `device_us` is
+  real device time, but the run is slower than a served run. That is the price of the measurement and
+  the knob's WARN says so.
