@@ -314,13 +314,25 @@ const char* pooling_name(llama_pooling_t t) {
 
 // contrib/llama.cpp 0209 (the OpenCL q8_0 / q4_0 write through a view) in the llama
 // tree this binary was built against, found at configure; core/swa_window.h keeps
-// the q8_0 / q4_0 sliding-window checkpoints off without it.
-// ARCINT_ASSUME_KV_VIEW_WRITES is a red-case build's (a tree without 0209 that
-// restores anyway, to show what the refusal prevents), never a served one
+// the q8_0 / q4_0 sliding-window checkpoints off without it. The SYCL backend has
+// no such defect (its set_tensor is a plain byte copy at tensor->data + offset and
+// ggml_new_tensor_impl folds the view's offset into tensor->data) and its configure
+// check asserts both halves of that, so a SYCL build against a verified tree sets
+// the same define and restores the q8_0 / q4_0 sliding-window checkpoints too.
+// ARCINT_ASSUME_KV_VIEW_WRITES is a red-case build's (a tree without the view
+// write that restores anyway, to show what the refusal prevents), never a served one
 #if defined(ARCINT_LLAMA_KV_VIEW_WRITES) || defined(ARCINT_ASSUME_KV_VIEW_WRITES)
 constexpr bool kKvViewWrites = true;
 #else
 constexpr bool kKvViewWrites = false;
+#endif
+
+// The backend this binary was built against, for the log lines and /props that name
+// the view-write path (the same label the placement line uses).
+#ifdef ARCINT_LLAMA_SYCL
+constexpr const char* kBackendLabel = "SYCL";
+#else
+constexpr const char* kBackendLabel = "OpenCL";
 #endif
 
 using clock_type = std::chrono::steady_clock;
@@ -1709,9 +1721,11 @@ public:
         ckpt_on_   = ckpt_max_ > 0 && can_snapshot;
         // a q8_0 / q4_0 K/V restore of sliding-window cells writes no bytes on OpenCL
         // without contrib/llama.cpp 0209 (core/swa_window.h); a binary built against a
-        // llama.cpp tree without it keeps 1.8.1's refusal: no checkpoints, and the
-        // prompt is re-read where it would have resumed. The llama engine runs on the
-        // OpenCL device it picked (devs_, the build's one GPU backend)
+        // llama.cpp tree without the view-write path keeps 1.8.1's refusal: no
+        // checkpoints, and the prompt is re-read where it would have resumed. The llama
+        // engine runs on the device it picked (devs_, the build's one GPU backend); the
+        // SYCL backend carries the byte copy at tensor->data + offset and the folded view
+        // offset that make the restore correct, checked at configure
         {
             const auto q4q8 = [](ggml_type t) { return t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_0; };
             ckpt_stale_ = swa_ckpt_restore_refused(n_swa_, !devs_.empty() && devs_[0] != nullptr,
@@ -1719,16 +1733,16 @@ public:
             if (ckpt_stale_ && ckpt_on_) {
                 ckpt_on_ = false;
                 log::warn("load", "context checkpoints: off for this start. A sliding-window cache at %s K / %s V "
-                                  "cannot be restored on OpenCL by this build: its llama.cpp lacks contrib/llama.cpp "
-                                  "patch 0209 (the cells' bytes would not be written back); a follow-up that changes "
-                                  "earlier text re-reads the whole prompt. f16 K/V keeps checkpoints",
-                          ggml_type_name(cp.type_k), ggml_type_name(cp.type_v));
+                                  "cannot be restored on %s by this build: its llama.cpp lacks the q8_0 / q4_0 "
+                                  "view-write path (the cells' bytes would not be written back); a follow-up that "
+                                  "changes earlier text re-reads the whole prompt. f16 K/V keeps checkpoints",
+                          ggml_type_name(cp.type_k), ggml_type_name(cp.type_v), kBackendLabel);
             }
 #if defined(ARCINT_ASSUME_KV_VIEW_WRITES) && !defined(ARCINT_LLAMA_KV_VIEW_WRITES)
             if (ckpt_on_ && n_swa_ > 0 && (q4q8(cp.type_k) || q4q8(cp.type_v)))
                 log::warn("load", "RED-CASE BUILD (ARCINT_ASSUME_KV_VIEW_WRITES): q8_0 / q4_0 sliding-window "
-                                  "checkpoints are restored although this llama.cpp lacks patch 0209; a restore "
-                                  "brings back positions and not bytes. Not for serving");
+                                  "checkpoints are restored although this llama.cpp lacks the view-write patch; "
+                                  "a restore brings back positions and not bytes. Not for serving");
 #endif
         }
         if (ckpt_max_ > 0 && !can_snapshot)
@@ -4144,7 +4158,7 @@ private:
     // the oldest. One already at n_tokens is kept (the lane's tokens below it
     // are unchanged, so is its state). Caller holds mu_.
     void save_ckpt_locked(int seq, size_t n_tokens) {
-        if (ckpt_stale_) return;   // never restorable without 0209 (core/swa_window.h)
+        if (ckpt_stale_) return;   // never restorable without the view-write path (core/swa_window.h)
         auto& list = ckpts_[static_cast<size_t>(seq)];
         while (!list.empty() && list.back().n_tokens > n_tokens) list.pop_back();
         if (!list.empty() && list.back().n_tokens == n_tokens) {
@@ -4195,9 +4209,10 @@ private:
     // when there is none or loading failed (the state is then undefined and
     // the caller clears the sequence). Caller holds mu_.
     const Checkpoint* restore_ckpt_locked(int seq, size_t limit) {
-        if (ckpt_stale_) {   // core/swa_window.h: without 0209, refused before any cell is touched
+        if (ckpt_stale_) {   // core/swa_window.h: without the view-write path, refused before any cell is touched
             log::info("slot", "lane %d: nothing restored (a q8_0 / q4_0 sliding-window cache cannot be restored on "
-                              "OpenCL by this build, whose llama.cpp lacks patch 0209): full re-prefill", seq);
+                              "%s by this build, whose llama.cpp lacks the view-write patch): full re-prefill", seq,
+                      kBackendLabel);
             return nullptr;
         }
         const auto& list = ckpts_[static_cast<size_t>(seq)];
@@ -5019,7 +5034,7 @@ private:
     // lane's tokens still match, oldest first
     std::vector<std::vector<Checkpoint>>  ckpts_;
     bool                                  ckpt_on_   = false;   // a hybrid or recurrent model, or a window-sized SWA cache, N > 0
-    bool                                  ckpt_stale_ = false;   // q8_0/q4_0 SWA cells on OpenCL without 0209: no checkpoints (swa_window.h)
+    bool                                  ckpt_stale_ = false;   // q8_0/q4_0 SWA cells without the view-write path: no checkpoints (swa_window.h)
     bool                                  swa_window_ = false;   // --llama-swa-window: the SWA cache holds n_swa + ubatch
     int                                   n_swa_      = 0;       // llama_model_n_swa of the loaded model
     size_t                                ckpt_empty_bytes_ = 0;   // a checkpoint's partial state of an empty lane: no SWA cells

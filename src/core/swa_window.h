@@ -36,18 +36,26 @@ inline bool swa_window_trim_complete(int n_swa, long long pos_min, size_t common
 // without writing, so a restore would bring back the cells' positions and not
 // their bytes: the window would attend stale keys and values. 1.8.1 and 1.8.2
 // refused every such start. contrib/llama.cpp 0209 performs the write (1.8.3), so
-// the refusal now stands only where the binary's llama.cpp lacks it.
-// `on_opencl`: the model runs on an OpenCL device; `k_q4q8` / `v_q4q8`: the K / V
-// cache type is q8_0 or q4_0; `view_writes`: the llama.cpp tree the binary was
-// built against carries 0209 (found at configure, ARCINT_LLAMA_KV_VIEW_WRITES;
-// the recipe builds the whole series, so a release always does). A build against
-// a tree without it keeps 1.8.1's refusal instead of restoring wrong cells.
+// the refusal now stands only where the binary's llama.cpp lacks it. The SYCL
+// backend never had the defect (its set_tensor copies bytes at tensor->data +
+// offset and ggml_new_tensor_impl folds the view's offset into tensor->data), and
+// CMakeLists.txt verifies both halves of that at configure; a SYCL build against
+// a tree that changes either one keeps 1.8.1's refusal.
+// `on_opencl`: the model runs on a GPU backend that takes this path (the OpenCL
+// device the build picked; a SYCL start passes its device too and the
+// `view_writes` argument decides); `k_q4q8` / `v_q4q8`: the K / V cache type is
+// q8_0 or q4_0; `view_writes`: the llama.cpp tree the binary was built against
+// writes through a q8_0 / q4_0 view (found at configure,
+// ARCINT_LLAMA_KV_VIEW_WRITES: the OpenCL 0209 marker, or the SYCL byte-copy and
+// folded view_offs check; the recipe builds the whole series, so a release always
+// does). A build against a tree without it keeps 1.8.1's refusal instead of
+// restoring wrong cells.
 inline bool swa_ckpt_restore_refused(int n_swa, bool on_opencl, bool k_q4q8, bool v_q4q8, bool view_writes) {
     return n_swa > 0 && on_opencl && (k_q4q8 || v_q4q8) && !view_writes;
 }
 
 // /props `checkpoints`: "on", "off", or "off: <reason>" for the refusal above (a build
-// whose llama.cpp lacks 0209).
+// whose llama.cpp lacks the view-write path).
 // The reason is named only where the refusal took checkpoints away, a start that
 // would have kept them (`ckpt_max` > 0, --llama-checkpoints, and a memory that can
 // snapshot: hybrid, recurrent, or a window-sized SWA cache). A model with a sliding
@@ -56,8 +64,8 @@ inline bool swa_ckpt_restore_refused(int n_swa, bool on_opencl, bool k_q4q8, boo
 // swa_ckpt_restore_refused's answer for the start.
 inline const char* checkpoints_status(int ckpt_max, bool can_snapshot, bool refused) {
     if (ckpt_max <= 0 || !can_snapshot) return "off";
-    return refused ? "off: a q8_0 / q4_0 sliding-window cache cannot be restored on OpenCL by this build "
-                     "(its llama.cpp lacks patch 0209); a changed earlier turn re-reads the prompt"
+    return refused ? "off: a q8_0 / q4_0 sliding-window cache cannot be restored on this backend by this build "
+                     "(its llama.cpp lacks the view-write patch); a changed earlier turn re-reads the prompt"
                    : "on";
 }
 

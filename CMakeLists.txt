@@ -371,8 +371,35 @@ if(ARCINT_LLAMA)
       message(WARNING "ARCINT_LLAMA_DIR lacks contrib/llama.cpp patch 0209: a q8_0 / q4_0 sliding-window cache "
                       "keeps no context checkpoints on OpenCL")
     endif()
+  elseif(ARCINT_BACKEND STREQUAL "sycl")
+    # contrib/llama.cpp 0209 is the OpenCL fix for the q8_0 / q4_0 view write. The SYCL backend never had
+    # that defect: ggml_backend_sycl_buffer_set_tensor copies bytes at `tensor->data + offset` and
+    # ggml_new_tensor_impl folds the view's offset into `tensor->data` (ggml.c), so a restore through a
+    # view of a q8_0 / q4_0 cache writes the cells' bytes. The configure check asserts BOTH halves of
+    # that invariant in the llama.cpp tree the binary is built against: the plain byte copy in
+    # ggml-sycl.cpp and the folded view offset in ggml.c. A tree that changes either one (a set_tensor
+    # that branches on the type, a view that keeps its offset in view_offs alone) turns the define off
+    # and the q8_0 / q4_0 sliding-window checkpoints stay refused (core/swa_window.h, 1.8.1's rule).
+    file(STRINGS "${ARCINT_LLAMA_DIR}/ggml/src/ggml-sycl/ggml-sycl.cpp" ARCINT_LLAMA_0209_SYCL_WRITE
+         REGEX "char \\*[ \\t]+dst[ \\t]+=[ \\t]+\\(char \\*\\) tensor->data \\+ offset" LIMIT_COUNT 1)
+    file(STRINGS "${ARCINT_LLAMA_DIR}/ggml/src/ggml.c" ARCINT_LLAMA_0209_VIEW_OFFS
+         REGEX "data = \\(char \\*\\) data \\+ view_offs" LIMIT_COUNT 1)
+    # the scans are configure steps: a tree that changes under an existing build directory must re-run them
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+                 "${ARCINT_LLAMA_DIR}/ggml/src/ggml-sycl/ggml-sycl.cpp" "${ARCINT_LLAMA_DIR}/ggml/src/ggml.c")
+    if(ARCINT_LLAMA_0209_SYCL_WRITE AND ARCINT_LLAMA_0209_VIEW_OFFS)
+      target_compile_definitions(arcint_core PUBLIC ARCINT_LLAMA_KV_VIEW_WRITES=1)
+      message(STATUS "SYCL backend: q8_0 / q4_0 sliding-window checkpoints are restored (set_tensor writes "
+                     "through a view: a plain byte copy at tensor->data + offset, the view offset folded "
+                     "into tensor->data by ggml_new_tensor_impl; no OpenCL 0209 defect)")
+    else()
+      message(WARNING "ARCINT_LLAMA_DIR's SYCL backend does not carry the verified view-write path "
+                      "(set_tensor's plain byte copy at tensor->data + offset in ggml-sycl.cpp and "
+                      "ggml.c's folded view_offs): a q8_0 / q4_0 sliding-window cache keeps no context "
+                      "checkpoints on SYCL")
+    endif()
   else()
-    message(STATUS "arcint: SYCL backend — q8_0/q4_0 SWA checkpoint view-writes remain gated off until verified in MVP 2")
+    message(STATUS "arcint: no GPU backend configured — q8_0/q4_0 SWA checkpoint view-writes stay gated off")
   endif()
   # the series this source carries has 0209: the unit suite checks the tree agrees (a
   # renamed marker would otherwise turn the checkpoints off with every test green)
@@ -661,13 +688,14 @@ if(ARCINT_TESTS)
   # --allow-skip <case> (tests/harness.h's SKIP_UNLESS). Local, filtered runs
   # (`./build/arcint-test some_filter`) are unaffected; this only binds ctest's
   # own invocation.
-  # A stub build compiles swa_window_the_build_finds_0209_in_its_llama_tree and skips it (no libllama); the
-  # allow-list names that skip, so --max-skips 0 neither fails it nor lets the case disappear from the filter.
+  # A stub build compiles swa_window_the_build_finds_the_view_write_path_in_its_llama_tree and skips it (no
+  # libllama); the allow-list names that skip, so --max-skips 0 neither fails it nor lets the case disappear
+  # from the filter.
   if(ARCINT_LLAMA)
     add_test(NAME unit COMMAND arcint-test --max-skips 0)
   else()
     add_test(NAME unit COMMAND arcint-test --max-skips 0
-             --allow-skip swa_window_the_build_finds_0209_in_its_llama_tree
+             --allow-skip swa_window_the_build_finds_the_view_write_path_in_its_llama_tree
              --allow-skip outids_sampled_split_continues_with_the_sampled_ids)
   endif()
   set_tests_properties(unit PROPERTIES LABELS unit)

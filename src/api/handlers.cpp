@@ -830,7 +830,7 @@ json props(const Context& ctx) {
                json a = json::array();
 #ifdef ARCINT_ASSUME_KV_VIEW_WRITES
                a.push_back("ARCINT_ASSUME_KV_VIEW_WRITES: RED-CASE BUILD, q8_0 / q4_0 sliding-window checkpoints "
-                           "restored without patch 0209; not for serving");
+                           "restored without the view-write patch; not for serving");
 #endif
                return a;
            }()}}},
