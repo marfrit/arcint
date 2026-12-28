@@ -1617,6 +1617,14 @@ if(ARCINT_TESTS)
              COMMAND "${CMAKE_COMMAND}" -E env "LLAMA_SRC=${ARCINT_LLAMA_DIR}" "PYTHONDONTWRITEBYTECODE=1"
                      "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_ftrace_fusions_sites.py")
     set_tests_properties(ftrace-fusions-sites PROPERTIES LABELS unit)
+    # 0730 (TQ #493, red until the catalogue lands): the SYCL backend's fusion catalogue - the table of the
+    # node loop's fusions and the dense GEMM arms, and the state rule of each in a run, device-free
+    add_executable(arcint-sycl-fusions "${ARCINT_LLAMA_DIR}/tests/test-sycl-fusions.cpp")
+    target_link_libraries(arcint-sycl-fusions PRIVATE arcint_core)
+    target_include_directories(arcint-sycl-fusions PRIVATE "${ARCINT_LLAMA_DIR}/ggml/include"
+                               "${ARCINT_LLAMA_DIR}/ggml/src/ggml-sycl")
+    add_test(NAME ftrace-sycl-fusions-rules COMMAND arcint-sycl-fusions)
+    set_tests_properties(ftrace-sycl-fusions-rules PROPERTIES LABELS unit)
     add_test(NAME fusionator-opmap
              COMMAND "${CMAKE_COMMAND}" -E env "LLAMA_SRC=${ARCINT_LLAMA_DIR}" "PYTHONDONTWRITEBYTECODE=1"
                      "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_fusionator_opmap.py")

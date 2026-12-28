@@ -569,7 +569,9 @@ class Sites(unittest.TestCase):
     def test_knob_names_only_in_ftrace(self):
         problems = []
         want = ['"GGML_OPENCL_FUSIONATOR_TRACE"', '"GGML_OPENCL_FUSIONATOR_STEPS"',
-                '"GGML_OPENCL_FUSIONATOR_SKIP"', '"GGML_OPENCL_FUSIONATOR_FLAGS"']
+                '"GGML_OPENCL_FUSIONATOR_SKIP"', '"GGML_OPENCL_FUSIONATOR_FLAGS"',
+                '"GGML_SYCL_FUSIONATOR_TRACE"', '"GGML_SYCL_FUSIONATOR_STEPS"',
+                '"GGML_SYCL_FUSIONATOR_SKIP"', '"GGML_SYCL_FUSIONATOR_FLAGS"']
         for p in self._prod_files():
             rel = str(p.relative_to(self.root))
             text = "\n".join(strip_comments(p.read_text(encoding="utf-8", errors="replace")))

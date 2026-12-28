@@ -1,0 +1,1265 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Tue, 29 Dec 2026 12:00:00 +0100
+Subject: [PATCH] sycl: 0730 - the Fusionator trace's SYCL exporter (TQ #493)
+
+Makes the SYCL backend a first-class Fusionator trace producer
+(fusionator-trace 1.1), matching what 0278/0291 give the OpenCL
+backend. 0701's hook bracketed the node loop with the host clock and
+a queue drain per node: device_us was the wall time of a serialized
+submission and the drain distorted the trace it measured; the device
+row quoted nominal figures (453.0 GB/s / 2.0 us); and the trace had
+no kernels, no unattributed total and no fusion catalogue.
+
+ - ggml-ftrace.cpp reads the SYCL knob names too: each of the four
+   GGML_SYCL_FUSIONATOR_* knobs is read when its OpenCL name is unset,
+   the OpenCL name winning when both are set; the writer's WARN names
+   the knob the text came from. One reader, both backends.
+
+ - dpct/helper.hpp creates the queues with enable_profiling() when the
+   trace knob is on (off: today's property list, no overhead), so every
+   command carries command_start/command_end stamps.
+
+ - the node loop submits one empty command group after each node's
+   burst, plus one at the graph's begin and end, and waits once at the
+   graph's end: a node's device_us is the gap between the previous
+   marker's end and this marker's start - the node's own device time,
+   the markers' runs accounted separately. The per-node st->wait()
+   drain is gone. With queue profiling unavailable the trace falls
+   back to 0701's host clock and says so in the log, once.
+
+ - the device row is a probe of the card, now: 0278's method on this
+   backend's queues - a read kernel over a 1024 MiB buffer of xorshift
+   bytes with a read-back check for the bandwidth, and 10000 minimal
+   launches end to end for the launch cost, both median of 9 - with
+   the method texts naming ggml_sycl_ftrace_probe.
+
+ - ggml-sycl-fusions.h declares the catalogue (18 entries: the node
+   loop's fusions in compute_one's order, then the four dense GEMM
+   arms) with the state rule of 0286: the fusion's own switch first
+   (off), then a build or a device this process lacks (downgraded,
+   the DOWNGRADE key grammar); else on. GGML_SYCL_ENABLE_FUSION is
+   the master switch of the matchers. tests/test-sycl-fusions.cpp is
+   the device-free rule test.
+
+ - with the knob on the graph runs directly: a captured SYCL command
+   graph would run the node loop once at recording and never again.
+
+What the exporter cannot do and says so in its block: ggml-sycl
+submits through ~500 direct queue calls with no central launch
+wrapper, so a node's individual launches are not observable:
+launches is 1 per measured node, kernels_json is never filled, and a
+two-kernel dispatch (q8_1 quantize plus GEMM) is timed as one window
+named by its dominant kernel. The graph's io copies are enqueued by
+the scheduler around the compute call, outside the bracket;
+unattributed_device_us is the queue's time between the graph's
+markers that belongs to neither node nor marker.
+
+Co-Authored-By: pi qwen4-35b-a3b <noreply@example.invalid>
+---
+diff --git a/ggml/src/ggml-ftrace.cpp b/ggml/src/ggml-ftrace.cpp
+index 9f73033..3c98e7d 100644
+--- a/ggml/src/ggml-ftrace.cpp
++++ b/ggml/src/ggml-ftrace.cpp
+@@ -32,6 +32,12 @@
+ #define GGML_FTRACE_KNOB_STEPS "GGML_OPENCL_FUSIONATOR_STEPS"
+ #define GGML_FTRACE_KNOB_SKIP  "GGML_OPENCL_FUSIONATOR_SKIP"
+ #define GGML_FTRACE_KNOB_FLAGS "GGML_OPENCL_FUSIONATOR_FLAGS"
++// 0730: the SYCL backend reads the same four knobs under its own names. The OpenCL name wins when
++// both are set; each knob falls back on its own, so a run can set one and not the others.
++#define GGML_FTRACE_KNOB_TRACE_SYCL "GGML_SYCL_FUSIONATOR_TRACE"
++#define GGML_FTRACE_KNOB_STEPS_SYCL "GGML_SYCL_FUSIONATOR_STEPS"
++#define GGML_FTRACE_KNOB_SKIP_SYCL  "GGML_SYCL_FUSIONATOR_SKIP"
++#define GGML_FTRACE_KNOB_FLAGS_SYCL "GGML_SYCL_FUSIONATOR_FLAGS"
+ 
+ #define GGML_FTRACE_ADAPTER "ggml-ftrace 1"
+ 
+@@ -107,10 +113,13 @@ struct ggml_ftrace_config ggml_ftrace_config_parse(const char * trace, const cha
+     return cfg;
+ }
+ 
+-// the knob's lines, once: inside the static's initialisation, so a second call to config_env cannot repeat them
+-static void ft_config_log(const struct ggml_ftrace_config * cfg) {
++// the knob's lines, once: inside the static's initialisation, so a second call to config_env cannot repeat them.
++// 0730: the names are the ones the texts came from, so a SYCL run's WARN names GGML_SYCL_FUSIONATOR_*.
++static void ft_config_log(const struct ggml_ftrace_config * cfg, const char * trace_knob,
++                          const char * steps_knob, const char * steps_text,
++                          const char * skip_knob, const char * skip_text) {
+     if (cfg->empty_trace) {
+-        GGML_LOG_WARN("ggml_ftrace: %s is empty: no trace is written\n", GGML_FTRACE_KNOB_TRACE);
++        GGML_LOG_WARN("ggml_ftrace: %s is empty: no trace is written\n", trace_knob);
+         return;
+     }
+ 
+@@ -120,12 +129,12 @@ static void ft_config_log(const struct ggml_ftrace_config * cfg) {
+ 
+     if (cfg->bad_steps) {
+         GGML_LOG_WARN("ggml_ftrace: %s=%s is not a count 1..1000000: 2 is used\n",
+-                      GGML_FTRACE_KNOB_STEPS, getenv(GGML_FTRACE_KNOB_STEPS));
++                      steps_knob, steps_text);
+     }
+ 
+     if (cfg->bad_skip) {
+         GGML_LOG_WARN("ggml_ftrace: %s=%s is not a count 0..1000000: 0 is used\n",
+-                      GGML_FTRACE_KNOB_SKIP, getenv(GGML_FTRACE_KNOB_SKIP));
++                      skip_knob, skip_text);
+     }
+ 
+     GGML_LOG_INFO("ggml_ftrace: tracing to %s: %d graphs a phase after %d skipped; timings under this knob are not speed figures\n",
+@@ -137,11 +146,36 @@ const struct ggml_ftrace_config * ggml_ftrace_config_env(void) {
+         struct ggml_ftrace_config cfg;
+ 
+         ft_env() {
+-            cfg = ggml_ftrace_config_parse(getenv(GGML_FTRACE_KNOB_TRACE),
+-                                           getenv(GGML_FTRACE_KNOB_STEPS),
+-                                           getenv(GGML_FTRACE_KNOB_SKIP),
+-                                           getenv(GGML_FTRACE_KNOB_FLAGS));
+-            ft_config_log(&cfg);
++            // 0730: one reader for both backends' names. The OpenCL name is read first and wins;
++            // a knob whose OpenCL text is unset falls back to the SYCL text, knob by knob.
++            const char * trace = getenv(GGML_FTRACE_KNOB_TRACE);
++            const char * trace_knob = GGML_FTRACE_KNOB_TRACE;
++            if (trace == NULL) {
++                trace = getenv(GGML_FTRACE_KNOB_TRACE_SYCL);
++                trace_knob = GGML_FTRACE_KNOB_TRACE_SYCL;
++            }
++
++            const char * steps = getenv(GGML_FTRACE_KNOB_STEPS);
++            const char * steps_knob = GGML_FTRACE_KNOB_STEPS;
++            if (steps == NULL) {
++                steps = getenv(GGML_FTRACE_KNOB_STEPS_SYCL);
++                steps_knob = GGML_FTRACE_KNOB_STEPS_SYCL;
++            }
++
++            const char * skip = getenv(GGML_FTRACE_KNOB_SKIP);
++            const char * skip_knob = GGML_FTRACE_KNOB_SKIP;
++            if (skip == NULL) {
++                skip = getenv(GGML_FTRACE_KNOB_SKIP_SYCL);
++                skip_knob = GGML_FTRACE_KNOB_SKIP_SYCL;
++            }
++
++            const char * flags = getenv(GGML_FTRACE_KNOB_FLAGS);
++            if (flags == NULL) {
++                flags = getenv(GGML_FTRACE_KNOB_FLAGS_SYCL);
++            }
++
++            cfg = ggml_ftrace_config_parse(trace, steps, skip, flags);
++            ft_config_log(&cfg, trace_knob, steps_knob, steps, skip_knob, skip);
+         }
+     };
+ 
+diff --git a/ggml/src/ggml-sycl/dpct/helper.hpp b/ggml/src/ggml-sycl/dpct/helper.hpp
+index fd3b965..eea3570 100644
+--- a/ggml/src/ggml-sycl/dpct/helper.hpp
++++ b/ggml/src/ggml-sycl/dpct/helper.hpp
+@@ -20,6 +20,9 @@
+ #include <sycl/sycl.hpp>
+ #include <sycl/half_type.hpp>
+ #include <oneapi/mkl.hpp>
++// 0730: the trace knob decides whether these queues carry enable_profiling(); the knob is
++// parsed in libggml, and this header is included only from ggml-sycl translation units.
++#include "ggml-ftrace.h"
+ 
+ #if defined(__linux__)
+ #include <sys/mman.h>
+@@ -806,6 +809,17 @@ namespace dpct
+         if (enable_exception_handler) {
+           eh = exception_handler;
+         }
++        // 0730: the Fusionator trace reads command_start/command_end stamps off the queue's
++        // events, so with the trace knob on the queue is created with enable_profiling().
++        // With the knob off the property list below is what it always was: no property added.
++        if (ggml_ftrace_config_env()->enabled) {
++          _queues.push_back(sycl::queue(
++              *this, eh,
++              sycl::property_list(sycl::property::queue::enable_profiling(),
++                                  properties...)));
++
++          return _queues.back();
++        }
+         _queues.push_back(sycl::queue(
+             *this, eh,
+             sycl::property_list(
+@@ -825,6 +839,15 @@ namespace dpct
+         if (enable_exception_handler) {
+           eh = exception_handler;
+         }
++        // 0730: as above, for the device's queue overload.
++        if (ggml_ftrace_config_env()->enabled) {
++          _queues.push_back(sycl::queue(
++              device, eh,
++              sycl::property_list(sycl::property::queue::enable_profiling(),
++                                  properties...)));
++
++          return _queues.back();
++        }
+         _queues.push_back(sycl::queue(
+             device, eh,
+                         sycl::property_list(
+diff --git a/ggml/src/ggml-sycl/ggml-sycl-fusions.h b/ggml/src/ggml-sycl/ggml-sycl-fusions.h
+new file mode 100644
+index 0000000..5164317
+--- /dev/null
++++ b/ggml/src/ggml-sycl/ggml-sycl-fusions.h
+@@ -0,0 +1,161 @@
++#pragma once
++// 0730: the SYCL backend's declared fusions (the trace's fusion_catalogue) and the state of each in a
++// run, pure (CPU-testable). The table is the node loop's fusions in compute_one's order plus the GEMM
++// dispatch arms the trace names; the state reads the facts the gates read, filled by ggml-sycl.cpp.
++//
++// The state rule follows 0286's: the fusion's own switch first (off), then a build or a device this
++// process lacks (downgraded, the reason in the DOWNGRADE key grammar); else on. GGML_SYCL_ENABLE_FUSION
++// is the master switch of the matcher fusions - ggml_sycl_can_fuse, ggml_sycl_fuse, the gdn cache
++// matcher and the conv window all read it - so it is read before each of their own switches.
++//
++// What is NOT in the table: the single-node kernel arms without a fused group (sycl_mm_dmmv, mmvq,
++// mmq, xmx_batch, bf16_dnnl, fused_dequant, the FA kernels) - a catalogue entry is a fusion whose
++// groups carry its name, and those nodes carry none. The four GEMM arms that ARE here (dense_i8_dpas,
++// dense_esimd, gemm_dnnl, gemm_mkl) are declared because the task's op map names them as the dense
++// GEMM paths; their groups never appear in a trace, so the fusionator reads them as declared-unused.
++//
++// ssm_conv_window is declared though its nodes appear individually in the trace (the window's copies
++// and its concat cost nothing; the conv node carries the window kernel's name and the window's device
++// time): the window is one fused launch of the conv kernel over the state window, and a reader of the
++// catalogue should find it named.
++#include "ggml-ftrace.h"
++
++#define GGML_SYCL_FUSION_COUNT 18
++
++struct ggml_sycl_fusion_desc {
++    const char * name;
++    const char * chains;   // JSON text
++    const char * sw;       // the switch text; NULL: the fusion has no switch of its own
++};
++
++struct ggml_sycl_fusion_facts {
++    int  device_count;             // ggml_sycl_info().device_count: l2_norm_batch is a single-device path
++    bool enable_fusion;            // GGML_SYCL_ENABLE_FUSION (default on; 0 turns every matcher off)
++    bool fuse_conv_window;         // GGML_SYCL_FUSE_CONV_WINDOW (default on; 0 turns the window off)
++    bool enable_esimd;             // GGML_SYCL_ENABLE_ESIMD (default on; 0 turns the ESIMD arms off)
++    int  mmid_esimd;               // GGML_SYCL_MMID_ESIMD (default 1; 0 turns the grouped/dense ESIMD off)
++    bool dense_i8_dpas;            // GGML_SYCL_DENSE_I8_DPAS (default on; 0 turns the i8 DPAS arm off)
++    bool dense_esimd_max_cols_off; // GGML_SYCL_DENSE_ESIMD_MAX_COLS set to 0: the dense ESIMD arm off
++    bool enable_dnn;               // GGML_SYCL_ENABLE_DNN (default on; 0 turns the oneDNN arms off)
++    bool xmx_build;                // GGML_SYCL_SUPPORT_XMX: the ESIMD grouped/dense GEMM kernels compiled
++    bool i8_build;                 // the Xe2 i8 DPAS file compiled: xmx_build and its AOT sg 16
++    bool dnnl_build;               // GGML_SYCL_DNNL: the oneDNN GEMM arms compiled
++};
++
++struct ggml_sycl_fusion_verdict {
++    int          state;    // a GGML_FTRACE_FUSION_* value; -1 for an id outside 0..GGML_SYCL_FUSION_COUNT-1
++    const char * reason;   // NULL for ON and for -1
++};
++
++// the node loop's fusions in compute_one's order, then the GEMM arms: the name its groups carry,
++// its chains, its switch. One entry a line.
++static const ggml_sycl_fusion_desc ggml_sycl_fusion_descs[GGML_SYCL_FUSION_COUNT] = {
++    // sycl_fuse: ggml_sycl_fuse's matchers - the topk-MoE routing (softmax or sigmoid gating, the
++    // norm and scale tails optional, and the gpt-oss delayed-softmax shape) and the 0706 Inkling-2
++    // matchers (l2 clip, situ, depth mix, loop control, short conv). The chains are the matchers'
++    // op sequences; the short conv's is the core of its subgraph, which is longer (dynamic taps,
++    // the cache copies).
++    { "sycl_fuse", "[[\"SOFT_MAX\",\"RESHAPE\",\"ARGSORT\",\"VIEW\",\"GET_ROWS\"],[\"SOFT_MAX\",\"RESHAPE\",\"ARGSORT\",\"VIEW\",\"GET_ROWS\",\"RESHAPE\",\"SUM_ROWS\",\"CLAMP\",\"DIV\",\"RESHAPE\"],[\"SOFT_MAX\",\"RESHAPE\",\"ARGSORT\",\"VIEW\",\"GET_ROWS\",\"SCALE\"],[\"SOFT_MAX\",\"RESHAPE\",\"ARGSORT\",\"VIEW\",\"GET_ROWS\",\"RESHAPE\",\"SUM_ROWS\",\"CLAMP\",\"DIV\",\"RESHAPE\",\"SCALE\"],[\"SIGMOID\",\"RESHAPE\",\"ARGSORT\",\"VIEW\",\"GET_ROWS\"],[\"SIGMOID\",\"RESHAPE\",\"ARGSORT\",\"VIEW\",\"GET_ROWS\",\"RESHAPE\",\"SUM_ROWS\",\"CLAMP\",\"DIV\",\"RESHAPE\"],[\"SIGMOID\",\"RESHAPE\",\"ARGSORT\",\"VIEW\",\"GET_ROWS\",\"SCALE\"],[\"SIGMOID\",\"RESHAPE\",\"ARGSORT\",\"VIEW\",\"GET_ROWS\",\"RESHAPE\",\"SUM_ROWS\",\"CLAMP\",\"DIV\",\"RESHAPE\",\"SCALE\"],[\"ARGSORT\",\"VIEW\",\"GET_ROWS\",\"RESHAPE\",\"SOFT_MAX\",\"RESHAPE\"],[\"MUL\",\"L2_NORM\",\"SCALE\",\"MUL\"],[\"L2_NORM\",\"SCALE\",\"MUL\"],[\"MUL\",\"L2_NORM\",\"SCALE\"],[\"L2_NORM\",\"SCALE\"],[\"SCALE\",\"TANH\",\"SCALE\",\"SIGMOID\",\"MUL\",\"VIEW\",\"SCALE\",\"TANH\",\"SCALE\",\"MUL\"],[\"RMS_NORM\",\"CONCAT\",\"MUL_MAT\",\"SOFT_MAX\",\"TRANSPOSE\",\"CONT\",\"MUL_MAT\"],[\"RMS_NORM\",\"CONCAT\",\"REPEAT\",\"MUL_MAT\",\"SOFT_MAX\",\"TRANSPOSE\",\"CONT\",\"MUL_MAT\"],[\"CONCAT\",\"MUL_MAT\",\"SOFT_MAX\",\"TRANSPOSE\",\"CONT\",\"MUL_MAT\"],[\"CONCAT\",\"REPEAT\",\"MUL_MAT\",\"SOFT_MAX\",\"TRANSPOSE\",\"CONT\",\"MUL_MAT\"],[\"CONCAT\",\"RMS_NORM\",\"RESHAPE\",\"MUL_MAT\",\"MUL_MAT\",\"TANH\",\"MUL\",\"SUB\",\"MUL_MAT\",\"TANH\",\"MUL\",\"ADD\"],[\"CONCAT\",\"SSM_CONV\",\"RESHAPE\"]]", "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)" },
++    { "gdn_cache_fused", "[[\"GATED_DELTA_NET\",\"CPY\"]]", "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)" },
++    { "add_rms_norm_mul", "[[\"ADD\",\"RMS_NORM\",\"MUL\"]]", "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)" },
++    { "rms_norm_mul_add", "[[\"RMS_NORM\",\"MUL\",\"ADD\"]]", "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)" },
++    { "rms_norm_mul", "[[\"RMS_NORM\",\"MUL\"]]", "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)" },
++    { "rms_norm_scale", "[[\"RMS_NORM\",\"SCALE\"]]", "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)" },
++    { "add_add", "[[\"ADD\",\"ADD\"]]", "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)" },
++    // unary_mul / add_unary_mul: the UNARY node's trace op is its function (the writer prints
++    // ggml_op_desc), and the fused kernel exists for SILU, SIGMOID and SOFTPLUS only
++    // (ggml_sycl_fused_unary_has_kernel)
++    { "unary_mul", "[[\"SILU\",\"MUL\"],[\"SIGMOID\",\"MUL\"],[\"SOFTPLUS\",\"MUL\"]]", "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)" },
++    { "add_unary_mul", "[[\"ADD\",\"SILU\",\"MUL\"],[\"ADD\",\"SIGMOID\",\"MUL\"],[\"ADD\",\"SOFTPLUS\",\"MUL\"]]", "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)" },
++    // l2_norm_batch has no switch of its own: it runs whenever the run is a single device, the
++    // norms are F32 and the rows are under 1024 (ggml_sycl_l2_norm_batch_fused's gate).
++    { "l2_norm_batch", "[[{\"op\":\"L2_NORM\",\"repeat\":true}]]", NULL },
++    { "ssm_conv_add_silu", "[[\"SSM_CONV\",\"ADD\",\"SILU\"]]", "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)" },
++    { "ssm_conv_silu", "[[\"SSM_CONV\",\"SILU\"]]", "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)" },
++    // mul_mat_glu: the fused epilogue implements SwiGLU and GEGLU; the ESIMD DMMV and XMX arms
++    // are enhancements - the base reorder and plain-layout paths are always compiled.
++    { "mul_mat_glu", "[[\"MUL_MAT\",\"MUL_MAT\",\"SWIGLU\"],[\"MUL_MAT\",\"MUL_MAT\",\"GEGLU\"]]", "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)" },
++    // ssm_conv_window: the conv kernel over the state window; GGML_SYCL_FUSE_CONV_WINDOW and the
++    // master switch both gate the match (ggml_sycl_match_conv_window reads the two).
++    { "ssm_conv_window", "[[\"CONCAT\",{\"op\":\"CPY\",\"repeat\":true},\"SSM_CONV\"]]", "GGML_SYCL_FUSE_CONV_WINDOW (default on; 0 turns it off) and GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)" },
++    // the dense GEMM arms: one MUL_MAT each, dispatched by shape and switch inside the MUL_MAT op.
++    { "dense_i8_dpas", "[[\"MUL_MAT\"]]", "GGML_SYCL_DENSE_I8_DPAS (default on; 0 turns it off) with GGML_SYCL_ENABLE_ESIMD and GGML_SYCL_MMID_ESIMD" },
++    { "dense_esimd", "[[\"MUL_MAT\"]]", "GGML_SYCL_DENSE_ESIMD_MAX_COLS (0 turns it off) with GGML_SYCL_ENABLE_ESIMD and GGML_SYCL_MMID_ESIMD" },
++    { "gemm_dnnl", "[[\"MUL_MAT\"]]", "GGML_SYCL_ENABLE_DNN (default on; 0 turns it off)" },
++    { "gemm_mkl", "[[\"MUL_MAT\"]]", NULL },   // the fallback GEMM arm: no switch, oneMKL is always there
++};
++
++static inline const ggml_sycl_fusion_desc * ggml_sycl_fusion_table(void) {
++    return ggml_sycl_fusion_descs;
++}
++
++static inline ggml_sycl_fusion_verdict ggml_sycl_fusion_state(int id, const ggml_sycl_fusion_facts * f) {
++    if (id < 0 || id >= GGML_SYCL_FUSION_COUNT || f == nullptr) {
++        return { -1, nullptr };
++    }
++
++    // the master switch first, as ggml_sycl_can_fuse, ggml_sycl_fuse, the gdn cache matcher and
++    // the conv window all read it before their own
++    const bool fusion_off = !f->enable_fusion;
++
++    const char * off  = nullptr;   // the fusion's own switch says no
++    const char * down = nullptr;   // asked for, and this process cannot make it
++
++    switch (id) {
++        case 0:   // sycl_fuse: the matchers, the master switch only
++            off = fusion_off ? "switched off by GGML_SYCL_ENABLE_FUSION" : nullptr;
++            break;
++        case 1:   // gdn_cache_fused
++        case 2:   // add_rms_norm_mul
++        case 3:   // rms_norm_mul_add
++        case 4:   // rms_norm_mul
++        case 5:   // rms_norm_scale
++        case 6:   // add_add
++        case 7:   // unary_mul
++        case 8:   // add_unary_mul
++        case 10:  // ssm_conv_add_silu
++        case 11:  // ssm_conv_silu
++        case 12:  // mul_mat_glu: the base paths are always compiled; the ESIMD and XMX arms only widen it
++            off = fusion_off ? "switched off by GGML_SYCL_ENABLE_FUSION" : nullptr;
++            break;
++        case 9:   // l2_norm_batch: no switch; a multi-device run leaves it to the single-device paths
++            down = f->device_count != 1 ? "path=fallback reason=device what=l2_norm_batch" : nullptr;
++            break;
++        case 13:  // ssm_conv_window: the window's own switch, then the master
++            if (!f->fuse_conv_window) {
++                off = "switched off by GGML_SYCL_FUSE_CONV_WINDOW";
++            } else if (fusion_off) {
++                off = "switched off by GGML_SYCL_ENABLE_FUSION";
++            }
++            break;
++        case 14:  // dense_i8_dpas: the arm's switch, the ESIMD master, the grouped-ESIMD mode, the build
++            off  = !f->dense_i8_dpas ? "switched off by GGML_SYCL_DENSE_I8_DPAS" :
++                   !f->enable_esimd  ? "switched off by GGML_SYCL_ENABLE_ESIMD" :
++                   f->mmid_esimd == 0 ? "switched off by GGML_SYCL_MMID_ESIMD=0" : nullptr;
++            down = f->i8_build ? nullptr : "path=fallback reason=not-built what=dense_i8_dpas";
++            break;
++        case 15:  // dense_esimd: the max-cols switch (0 off), the ESIMD master, the mode, the build
++            off  = f->dense_esimd_max_cols_off ? "switched off by GGML_SYCL_DENSE_ESIMD_MAX_COLS=0" :
++                   !f->enable_esimd            ? "switched off by GGML_SYCL_ENABLE_ESIMD" :
++                   f->mmid_esimd == 0          ? "switched off by GGML_SYCL_MMID_ESIMD=0" : nullptr;
++            down = f->xmx_build ? nullptr : "path=fallback reason=not-built what=dense_esimd";
++            break;
++        case 16:  // gemm_dnnl: the DNN switch, then the build
++            off  = f->enable_dnn ? nullptr : "switched off by GGML_SYCL_ENABLE_DNN";
++            down = f->dnnl_build ? nullptr : "path=fallback reason=not-built what=gemm_dnnl";
++            break;
++        case 17:  // gemm_mkl: the fallback arm, on in every build
++            break;
++        default:
++            break;
++    }
++
++    if (off != nullptr) {
++        return { GGML_FTRACE_FUSION_OFF, off };
++    }
++    if (down != nullptr) {
++        return { GGML_FTRACE_FUSION_DOWNGRADED, down };
++    }
++
++    return { GGML_FTRACE_FUSION_ON, nullptr };
++}
+\ No newline at end of file
+diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
+index a4e7105..a288f60 100644
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -13,6 +13,9 @@
+ #include <algorithm>
+ #include <chrono>
+ #include "ggml-ftrace.h"
++#include <time.h>
++// 0730: the trace's fusion catalogue (the declared fusions and the state of each in a run)
++#include "ggml-sycl-fusions.h"
+ 
+ thread_local const char * g_sycl_ftrace_kernel = nullptr;
+ #include <array>
+@@ -7210,27 +7213,351 @@ static void ggml_backend_sycl_graph_compute_one(ggml_backend_sycl_context * sycl
+         GGML_ASSERT(ok);
+ }
+ 
++// ---------------------------------------------------------------------------------------------
++// 0730: the Fusionator trace's SYCL exporter (fusionator-trace 1.1).
++//
++// 0701 bracketed the node loop with the host clock and a queue drain a node: device_us was the
++// wall time of a serialized submission, and the drain itself distorted the trace it measured.
++// This block replaces that with the device's own times and the rest of the 1.1 contract:
++//
++//  - the queues are created with enable_profiling() when the knob is on (dpct/helper.hpp), so
++//    every command carries command_start/command_end stamps;
++//  - the node loop submits one empty command group after each node's burst, plus one at the
++//    graph's begin and one at its end, and waits once at the graph's end: a node's device_us is
++//    the gap between the previous marker's end and this marker's start, which is the node's own
++//    device time with the marker's own run accounted separately;
++//  - the device row is a probe of this card, now (0278's method: a read kernel over a 1024 MiB
++//    buffer with a read-back check, and 10000 minimal launches end to end, both median of 9),
++//    not the nominal 453 GB/s / 2.0 us 0701 quoted;
++//  - the fusion catalogue (ggml-sycl-fusions.h) is declared before the first recorded graph, so
++//    the header says 1.1.
++//
++// What this exporter cannot do, and says so here so the record does not have to guess: ggml-sycl
++// submits its kernels through ~500 direct queue calls with no central launch wrapper (the OpenCL
++// backend has one), so a node's individual launches are not observable: launches is 1 per
++// measured node, kernels_json is never filled, and a node whose dispatch is two kernels (the q8_1
++// quantize plus the GEMM) is timed as one window and named by its dominant kernel. The graph's
++// input and output copies are enqueued by the scheduler around the compute call, outside the
++// bracket; unattributed_device_us is the device time between the graph's markers that is neither
++// a node's window nor a marker's run.
++//
++// With queue profiling unavailable the trace falls back to 0701's host clock and per-node drain,
++// and says so in the log once (not silently).
++
++struct ggml_sycl_ftrace_profile {
++    bool   ok;
++    double gbs;        // the read kernel's bandwidth, GB/s (10^9 bytes/s)
++    double us;         // one minimal launch, end to end, microseconds
++    char   reason[96]; // set when ok is false: what failed
++};
++
++static bool g_sycl_ftrace_profiling = false;   // the queue's stamps are readable: set once at the init
++
++static const char * ggml_sycl_ftrace_method_bw() {
++    static std::string text;
++    if (text.empty()) {
++        char date[16];
++        std::time_t now = std::time(nullptr);
++        std::tm tm{};
++        localtime_r(&now, &tm);
++        std::strftime(date, sizeof(date), "%Y-%m-%d", &tm);
++        text = std::string("ggml_sycl_ftrace_probe: read kernel over a 1024 MiB buffer of random bytes ") +
++               "with a read-back check, median of 9, " + date;
++    }
++    return text.c_str();
++}
++
++static const char * ggml_sycl_ftrace_method_lc() {
++    static std::string text;
++    if (text.empty()) {
++        char date[16];
++        std::time_t now = std::time(nullptr);
++        std::tm tm{};
++        localtime_r(&now, &tm);
++        std::strftime(date, sizeof(date), "%Y-%m-%d", &tm);
++        text = std::string("ggml_sycl_ftrace_probe: 10000 minimal launches end to end, divided by 10000, ") +
++               "median of 9, " + date;
++    }
++    return text.c_str();
++}
++
++static double ggml_sycl_ftrace_median(std::vector<double> v) {
++    if (v.empty()) {
++        return 0.0;
++    }
++    std::sort(v.begin(), v.end());
++    return v[v.size() / 2];
++}
++
++// the probe (0278's method, on this backend's queues): a read kernel over a 1024 MiB buffer of
++// xorshift bytes with a read-back check for the bandwidth, and 10000 minimal launches end to end
++// for the launch cost. One gigabyte of host and device memory, once, at the first traced graph.
++static void ggml_sycl_ftrace_probe(queue_ptr stream, struct ggml_sycl_ftrace_profile * out) {
++    out->ok       = false;
++    out->gbs      = 0.0;
++    out->us       = 0.0;
++    out->reason[0] = '\0';
++
++    const size_t bytes  = 1073741824;                        // 1024 MiB, the read kernel's stream
++    const size_t nwords = bytes / sizeof(uint64_t);          // 134217728 xorshift words
++    const size_t nres   = 262144;                            // the read kernel's global size
++    const size_t n4     = bytes / (4 * sizeof(uint32_t));    // the same bytes as 16-byte vectors
++    const size_t nlane  = nwords * 2;                        // the same bytes as 32-bit halves
++
++    uint64_t * host = (uint64_t *) std::malloc(bytes);
++    uint32_t * back = (uint32_t *) std::malloc(nres * sizeof(uint32_t));
++    if (host == nullptr || back == nullptr) {
++        std::snprintf(out->reason, sizeof(out->reason), "out of host memory");
++        std::free(host);
++        std::free(back);
++        return;
++    }
++
++    // 1. the bytes and the XOR the kernel has to return: every vector is read by exactly one
++    // work item, so the XOR of the kernel's per-item results is the XOR of the halves
++    uint32_t want = 0;
++    {
++        uint64_t x = 0x9E3779B97F4A7C15ull;
++        for (size_t i = 0; i < nwords; i++) {
++            x ^= x >> 12;
++            x ^= x << 25;
++            x ^= x >> 27;
++            host[i] = x * 0x2545F4914F6CDD1Dull;
++        }
++        const uint32_t * halves = (const uint32_t *) (const void *) host;
++        for (size_t i = 0; i < nlane; i++) {
++            want ^= halves[i];
++        }
++    }
++
++    void * src = sycl::malloc_device(bytes, *stream);
++    void * res = sycl::malloc_device(nres * sizeof(uint32_t), *stream);
++    void * nop = sycl::malloc_device(sizeof(uint32_t), *stream);
++    if (src == nullptr || res == nullptr || nop == nullptr) {
++        std::snprintf(out->reason, sizeof(out->reason), "out of device memory");
++        if (src != nullptr) { sycl::free(src, *stream); }
++        if (res != nullptr) { sycl::free(res, *stream); }
++        if (nop != nullptr) { sycl::free(nop, *stream); }
++        std::free(host);
++        std::free(back);
++        return;
++    }
++
++    try {
++        // 2. one blocking upload of the whole buffer, then the host copy is not needed again
++        stream->memcpy(src, host, bytes).wait();
++        std::free(host);
++        host = nullptr;
++
++        // 3. the bandwidth: the read kernel's own command stamps (or the host clock when the
++        // queue does not stamp), one warm-up run for the JIT, then nine timed runs, median
++        const sycl::nd_range<1> rng(sycl::range<1>(nres), sycl::range<1>(256));
++        const auto * src4 = (const sycl::vec<unsigned, 4> *) src;
++        auto *       res4 = (uint32_t *) res;
++        auto kread = [src4, res4, n4](sycl::nd_item<1> it) {
++            const size_t gid = it.get_global_id(0);
++            const size_t gsz = it.get_global_range(0);
++            sycl::vec<unsigned, 4> acc{0u, 0u, 0u, 0u};
++            for (size_t i = gid; i < n4; i += gsz) {
++                acc ^= src4[i];
++            }
++            res4[gid] = acc[0] ^ acc[1] ^ acc[2] ^ acc[3];
++        };
++
++        std::vector<double> bw_samples;
++        for (int run = 0; run < 10; run++) {
++            const auto t0 = std::chrono::steady_clock::now();
++            sycl::event ev = stream->submit([kread, rng](sycl::handler & h) {
++                h.parallel_for(rng, kread);
++            });
++            ev.wait();
++            double us;
++            if (g_sycl_ftrace_profiling) {
++                const uint64_t a = ev.get_profiling_info<sycl::info::event_profiling::command_start>();
++                const uint64_t b = ev.get_profiling_info<sycl::info::event_profiling::command_end>();
++                us = (double) (b - a) / 1000.0;
++            } else {
++                us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
++            }
++            if (run > 0 && us > 0.0) {
++                bw_samples.push_back(bytes / us / 1000.0);   // bytes per microsecond / 1000 is GB/s
++            }
++        }
++        out->gbs = ggml_sycl_ftrace_median(bw_samples);
++
++        // the read-back check: the XOR of the results is the XOR of the buffer's halves
++        stream->memcpy(back, res, nres * sizeof(uint32_t)).wait();
++        uint32_t got = 0;
++        for (size_t i = 0; i < nres; i++) {
++            got ^= back[i];
++        }
++        if (got != want || !(out->gbs > 0.0)) {
++            std::snprintf(out->reason, sizeof(out->reason), "read-back check failed or nothing measured");
++        } else {
++            // 4. the launch cost: 10000 minimal launches end to end, divided by 10000 (0278's
++            // method); one warm-up round for the JIT, then nine rounds, median
++            auto knop = [nop](sycl::handler & h) {
++                h.parallel_for(sycl::range<1>(1), [nop](sycl::id<1> i) {
++                    if (i[0] == 0xffffffffu) {
++                        *(uint32_t *) nop = 0u;
++                    }
++                });
++            };
++            std::vector<double> lc_samples;
++            for (int run = 0; run < 10; run++) {
++                const auto t0 = std::chrono::steady_clock::now();
++                for (int j = 0; j < 10000; j++) {
++                    stream->submit(knop);
++                }
++                stream->wait();
++                const double us = std::chrono::duration<double, std::micro>(
++                                      std::chrono::steady_clock::now() - t0).count() / 10000.0;
++                if (run > 0) {
++                    lc_samples.push_back(us);
++                }
++            }
++            out->us = ggml_sycl_ftrace_median(lc_samples);
++
++            if (!(out->us > 0.0)) {
++                std::snprintf(out->reason, sizeof(out->reason), "the launch loop measured nothing");
++            } else {
++                out->ok = true;
++            }
++        }
++    } catch (const sycl::exception & e) {
++        std::snprintf(out->reason, sizeof(out->reason), "sycl exception");
++        GGML_LOG_WARN("ggml_sycl: fusionator probe: %s\n", e.what());
++    }
++
++    sycl::free(src, *stream);
++    sycl::free(res, *stream);
++    sycl::free(nop, *stream);
++    std::free(host);
++    std::free(back);
++}
++
++static ggml_sycl_fusion_facts ggml_sycl_fusion_facts_of(void) {
++    ggml_sycl_fusion_facts f{};
++    f.device_count             = ggml_sycl_info().device_count;
++    f.enable_fusion            = g_ggml_sycl_enable_fusion != 0;
++    f.fuse_conv_window         = g_ggml_sycl_fuse_conv_window != 0;
++    f.enable_esimd             = g_ggml_sycl_enable_esimd != 0;
++    f.mmid_esimd               = g_ggml_sycl_mmid_esimd;
++    f.dense_i8_dpas            = g_ggml_sycl_dense_i8_dpas != 0;
++    f.dense_esimd_max_cols_off = g_ggml_sycl_dense_esimd_max_cols == 0;
++    f.enable_dnn               = g_ggml_sycl_enable_dnn != 0;
++#if defined(GGML_SYCL_SUPPORT_XMX)
++    f.xmx_build = true;
++#else
++    f.xmx_build = false;
++#endif
++#if defined(GGML_SYCL_SUPPORT_XMX) && (!defined(GGML_SYCL_XMX_AOT_SG) || GGML_SYCL_XMX_AOT_SG == 16)
++    f.i8_build = true;
++#else
++    f.i8_build = false;
++#endif
++#if GGML_SYCL_DNNL
++    f.dnnl_build = true;
++#else
++    f.dnnl_build = false;
++#endif
++    return f;
++}
++
++// 0730: the trace's fusion catalogue, declared once a process before the first recorded graph:
++// every fusion of the node loop and the GEMM arms with its state in this run. The writer puts
++// them into the header of the first recorded graph (fusionator-trace 1.1).
++static void ggml_sycl_ftrace_declare_fusions(void) {
++    const ggml_sycl_fusion_facts  facts = ggml_sycl_fusion_facts_of();
++    const ggml_sycl_fusion_desc * table = ggml_sycl_fusion_table();
++
++    for (int id = 0; id < GGML_SYCL_FUSION_COUNT; id++) {
++        const ggml_sycl_fusion_verdict v = ggml_sycl_fusion_state(id, &facts);
++        const struct ggml_ftrace_fusion fusion = {
++            table[id].name, table[id].chains, (enum ggml_ftrace_fusion_state) v.state, v.reason, table[id].sw,
++        };
++        ggml_ftrace_add_fusion(&fusion);
++    }
++}
++
++static std::mutex g_sycl_ftrace_init_mtx;
++static bool       g_sycl_ftrace_init_done   = false;
++static bool       g_sycl_ftrace_init_warned = false;
++static int        g_sycl_ftrace_init_device = -1;
++
++// 0730: once a process, at the first graph's bracket: the queue's stamps, the catalogue, the
++// probe and the device row. One traced device per process, as 0278's rule: a second SYCL context
++// says so once and is not traced.
++static void ggml_sycl_ftrace_init(ggml_backend_sycl_context * sycl_ctx) {
++    std::lock_guard<std::mutex> lock(g_sycl_ftrace_init_mtx);
++    if (g_sycl_ftrace_init_done) {
++        if (!g_sycl_ftrace_init_warned && g_sycl_ftrace_init_device != sycl_ctx->device) {
++            g_sycl_ftrace_init_warned = true;
++            GGML_LOG_WARN("ggml_sycl: fusionator trace: one device is traced: device %d is not traced (device %d is)\n",
++                          sycl_ctx->device, g_sycl_ftrace_init_device);
++        }
++        return;
++    }
++    g_sycl_ftrace_init_done   = true;
++    g_sycl_ftrace_init_device = sycl_ctx->device;
++
++    // the queue's stamps are the trace's device times. The queues were created with
++    // enable_profiling() when the knob is on (dpct/helper.hpp); a driver that does not stamp them
++    // anyway is told here, once, and the trace falls back to the host clock (0701's drain).
++    {
++        queue_ptr st = sycl_ctx->stream();
++        try {
++            sycl::event ev = st->submit([](sycl::handler &) {});
++            ev.wait();
++            (void) ev.get_profiling_info<sycl::info::event_profiling::command_start>();
++            g_sycl_ftrace_profiling = true;
++        } catch (const sycl::exception &) {
++            g_sycl_ftrace_profiling = false;
++            GGML_LOG_WARN("ggml_sycl: fusionator: queue profiling is unavailable: node timings fall "
++                          "back to the host clock (a wait per node), not the device's stamps\n");
++        }
++    }
++
++    // the catalogue, before the first header is written
++    ggml_sycl_ftrace_declare_fusions();
++
++    // the device row: this card, now. 0701's nominal 453 GB/s / 2.0 us is replaced by the probe.
++    dpct::device_info prop;
++    dpct::get_device_info(prop, dpct::dev_mgr::instance().get_device(sycl_ctx->device));
++    const std::string dev_name = prop.get_name();
++    const std::string dev_drv  = dpct::dev_mgr::instance().get_device(sycl_ctx->device)
++                                     .get_info<sycl::info::device::driver_version>();
++
++    ggml_ftrace_device fdev{};
++    fdev.name   = dev_name.c_str();
++    fdev.driver = dev_drv.c_str();
++
++    struct ggml_sycl_ftrace_profile prof;
++    ggml_sycl_ftrace_probe(sycl_ctx->stream(), &prof);
++    if (prof.ok) {
++        fdev.bandwidth_gbs      = prof.gbs;
++        fdev.bandwidth_method   = ggml_sycl_ftrace_method_bw();
++        fdev.launch_cost_us     = prof.us;
++        fdev.launch_cost_method = ggml_sycl_ftrace_method_lc();
++        GGML_LOG_INFO("ggml_sycl: fusionator trace: device %s, probe %.1f GB/s, %.2f us a launch\n",
++                      dev_name.c_str(), prof.gbs, prof.us);
++    } else {
++        // the probe failed: the row says so instead of quoting a figure this run never measured
++        fdev.bandwidth_gbs      = 0.0;
++        fdev.bandwidth_method   = "not measured: ggml_sycl_ftrace_probe failed";
++        fdev.launch_cost_us     = 0.0;
++        fdev.launch_cost_method = "not measured: ggml_sycl_ftrace_probe failed";
++        GGML_LOG_WARN("ggml_sycl: fusionator probe failed (%s): the device row is not measured\n",
++                      prof.reason);
++    }
++    ggml_ftrace_set_device("sycl", &fdev);
++}
++
+ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
+     const bool ftrace_cfg_on = ggml_ftrace_config_env()->enabled;
+     bool ftrace_rec = false;
+     if (ftrace_cfg_on) {
+-        static std::atomic<bool> dev_registered{false};
+-        if (!dev_registered.exchange(true)) {
+-            static std::string dev_name;
+-            static std::string dev_drv;
+-            dpct::device_info prop;
+-            dpct::get_device_info(prop, dpct::dev_mgr::instance().get_device(sycl_ctx->device));
+-            dev_name = prop.get_name();
+-            dev_drv  = dpct::dev_mgr::instance().get_device(sycl_ctx->device).get_info<sycl::info::device::driver_version>();
+-            ggml_ftrace_device fdev{};
+-            fdev.name               = dev_name.c_str();
+-            fdev.driver             = dev_drv.c_str();
+-            fdev.bandwidth_gbs      = 453.0;
+-            fdev.bandwidth_method   = "nominal-b60";
+-            fdev.launch_cost_us     = 2.0;
+-            fdev.launch_cost_method = "nominal-l0";
+-            ggml_ftrace_set_device("sycl", &fdev);
+-        }
++        ggml_sycl_ftrace_init(sycl_ctx);   // 0730: once a process: stamps, catalogue, probe, device row
+         ftrace_rec = ggml_ftrace_graph_begin();
+     }
+ 
+@@ -7255,6 +7582,25 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
+     }
+ 
+     queue_ptr st = sycl_ctx->stream();
++    const bool stamped = g_sycl_ftrace_profiling;
++
++    // 0730: the timing markers (see the block's head). With the queue's stamps readable, one
++    // empty command group after each node's burst, plus one at the graph's begin and one at its
++    // end, and a single wait at the graph's end harvests every stamp; no wait per node, so the
++    // host runs ahead and the device stays busy. Without them, 0701's drain-and-clock is the
++    // fallback (the init said so in the log, once).
++    std::vector<sycl::event> mev;      // [0] the begin marker, then one a burst, last the end marker
++    std::vector<int>         mev_node; // the node each burst marker follows; -1 for begin and end
++    std::vector<double>      host_us;  // the fallback's per-node host wall
++    if (stamped) {
++        mev.reserve(cgraph->n_nodes + 2);
++        mev_node.reserve(cgraph->n_nodes + 2);
++        mev.push_back(st->submit([](sycl::handler &) {}));
++        mev_node.push_back(-1);
++    } else {
++        host_us.assign(cgraph->n_nodes, 0.0);
++    }
++
+     int fg_id = 0;
+     for (int i = 0; i < cgraph->n_nodes; i++) {
+         ggml_tensor * node = cgraph->nodes[i];
+@@ -7271,12 +7617,18 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
+         g_sycl_ftrace_kernel = nullptr;
+         const char * fused_name = nullptr;
+         int span = 1;
+-        st->wait();
+-        const auto t0 = std::chrono::steady_clock::now();
++        const auto t0 = std::chrono::steady_clock::now();   // the fallback's clock
++        if (!stamped) {
++            st->wait();
++        }
+         ggml_backend_sycl_graph_compute_one(sycl_ctx, cgraph, conv_window, i, &fused_name, &span);
+-        st->wait();
+-        const auto t1 = std::chrono::steady_clock::now();
+-        const double us = std::chrono::duration<double, std::micro>(t1 - t0).count();
++        if (stamped) {
++            mev.push_back(st->submit([](sycl::handler &) {}));
++            mev_node.push_back(start_i);
++        } else {
++            st->wait();
++            host_us[start_i] = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
++        }
+ 
+         std::string kname = g_sycl_ftrace_kernel ? std::string(g_sycl_ftrace_kernel)
+                                                  : (std::string("sycl_") + ggml_op_name(node->op));
+@@ -7290,7 +7642,9 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
+         kbufs.push_back(std::move(kname));
+         fnodes[start_i].kernel    = kbufs.back().c_str();
+         fnodes[start_i].launches  = 1;
+-        fnodes[start_i].device_us = us;
++        if (!stamped) {
++            fnodes[start_i].device_us = host_us[start_i];
++        }
+         if (span > 1 && fused_name != nullptr) {
+             (void) fg_id;
+             gbufs.push_back(std::to_string(start_i));
+@@ -7306,7 +7660,74 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
+             }
+         }
+     }
+-    ggml_ftrace_graph_end(cgraph, fnodes.data(), nullptr, 0.0);
++
++    if (stamped) {
++        // the graph's end marker, the single wait, and the stamps into the record
++        mev.push_back(st->submit([](sycl::handler &) {}));
++        mev_node.push_back(-1);
++        st->wait();
++
++        auto stamp = [](const sycl::event & ev, uint64_t * a, uint64_t * b) -> bool {
++            try {
++                *a = ev.get_profiling_info<sycl::info::event_profiling::command_start>();
++                *b = ev.get_profiling_info<sycl::info::event_profiling::command_end>();
++                return true;
++            } catch (const sycl::exception &) {
++                return false;
++            }
++        };
++
++        // a node's device time: the gap between the previous burst marker's end and this one's
++        // start (the first node's gap starts at the graph's begin marker's end). The markers' own
++        // runs are accounted separately, so the unattributed total is the queue's own time between
++        // the graph's markers that belongs to neither.
++        uint64_t t_begin_s = 0, t_begin_e = 0, t_end_s = 0, t_end_e = 0;
++        const bool ok_begin = stamp(mev.front(), &t_begin_s, &t_begin_e);
++        const bool ok_end   = stamp(mev.back(),  &t_end_s,   &t_end_e);
++
++        double sum_nodes   = 0.0;
++        double sum_markers = 0.0;
++        uint64_t prev_end  = t_begin_e;
++        bool     prev_ok   = ok_begin;
++        bool     any_bad   = !ok_begin || !ok_end;
++
++        for (size_t k = 1; k + 1 < mev.size(); k++) {
++            uint64_t a = 0, b = 0;
++            if (!stamp(mev[k], &a, &b)) {
++                any_bad  = true;
++                prev_ok  = false;
++                fnodes[mev_node[k]].device_us = -1.0;
++                continue;
++            }
++            sum_markers += (double) (b - a) / 1000.0;
++            if (prev_ok) {
++                const double us = (double) (a - prev_end) / 1000.0;
++                const double pos = us > 0.0 ? us : 0.0;
++                fnodes[mev_node[k]].device_us = pos;
++                sum_nodes += pos;
++            } else {
++                fnodes[mev_node[k]].device_us = -1.0;
++                any_bad = true;
++            }
++            prev_end = b;
++            prev_ok  = true;
++        }
++
++        double unus = -1.0;
++        if (!any_bad) {
++            const double total = (double) (t_end_s - t_begin_e) / 1000.0;
++            unus = total - sum_nodes - sum_markers;
++            if (unus < 0.0) {
++                unus = 0.0;
++            }
++        }
++
++        // kernels_json stays NULL and launches stays 1: this backend has no launch wrapper to
++        // count through (the block's head says what that costs the record)
++        ggml_ftrace_graph_end(cgraph, fnodes.data(), "{}", unus);
++    } else {
++        ggml_ftrace_graph_end(cgraph, fnodes.data(), nullptr, 0.0);
++    }
+ }
+ 
+ #ifdef GGML_SYCL_GRAPH
+@@ -7552,7 +7973,9 @@ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_
+     bool              use_sycl_graph = false;
+     ggml_sycl_graph * graph          = nullptr;
+ 
+-    if (g_ggml_sycl_enable_graph) {
++    // 0730: the trace's bracket is the node loop itself; a captured graph would run the loop
++    // once at recording and never again, so with the trace knob on the graph runs directly.
++    if (g_ggml_sycl_enable_graph && !ggml_ftrace_config_env()->enabled) {
+         if (!ggml_sycl_info().devices[sycl_ctx->device].graph_support) {
+             // the device does not change, so report this once
+             if (sycl_ctx->graph_compatible != false) {
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 118b0c2..9f6f062 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -934,6 +934,11 @@ llama_build_and_test(test-ggml-ftrace.cpp LINK ggml)
+ llama_build_and_test(test-opencl-fusions.cpp LINK ggml)
+ target_include_directories(test-opencl-fusions PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl)
+ 
++# patch 0730 (TQ #493): the SYCL backend's fusion catalogue - the table of the node loop's fusions and the
++# dense GEMM arms, and the state rule of each in a run, pure - red until the catalogue is written
++llama_build_and_test(test-sycl-fusions.cpp LINK ggml)
++target_include_directories(test-sycl-fusions PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-sycl)
++
+ # 0400: the few-column F16 / BF16 matvec over 9-15 columns - its rule on the served shapes, the planned launches
+ # through the kernels' indexing, and the dispatch's and the kernels' text, device-free
+ llama_build_and_test(test-opencl-f16-nc.cpp LINK ggml)
+diff --git a/tests/test-sycl-fusions.cpp b/tests/test-sycl-fusions.cpp
+new file mode 100644
+index 0000000..853c49b
+--- /dev/null
++++ b/tests/test-sycl-fusions.cpp
+@@ -0,0 +1,346 @@
++// 0730: T-S, the SYCL backend's declared fusions (the trace's fusion_catalogue) and the state of each in
++// a run. A rule test of the pure header, device-free: it includes ggml-sycl-fusions.h and the standard
++// library only, reads no environment and names no device.
++//
++// The table group is the catalogue the writer must be handed: 18 entries - the node loop's fusions in
++// compute_one's order, then the four GEMM dispatch arms - one a line, each with the chains its groups
++// carry and the switch that owns it. The sycl_fuse entry's chains are the matchers' op sequences; the
++// test checks their signatures rather than duplicating the whole text.
++//
++// The f0 group is the state of every entry in the production Intel build with no switch set: one
++// device, every switch at its default, the XMX, the Xe2 i8 DPAS file and oneDNN all built - all 18 on.
++// The state group is the rule, one row a fact changed: a fusion's own switch is read before its build,
++// so a switched-off fusion says off and not downgraded; a missing build or a multi-device run says
++// downgraded, with the reason in the DOWNGRADE key grammar. GGML_SYCL_ENABLE_FUSION is the master
++// switch of the matcher fusions and is read before each of their own.
++//
++// The summary line is "sycl fusions rules: N checks, 0 failed"; the checks are the rule: an
++// implementation changes until they pass, a check does not.
++#include "ggml-sycl-fusions.h"
++
++#include <cstdio>
++#include <cstring>
++
++static int g_checks = 0;
++static int g_failed = 0;
++
++#define CHECK(cond, ...) do { ++g_checks; if (!(cond)) { ++g_failed; std::printf("FAIL: sycl fusions "); std::printf(__VA_ARGS__); std::printf("\n"); } } while (0)
++
++// NULL-safe text equality: two nulls are the same, a null and a text are not
++static bool same(const char * a, const char * b) {
++    if (a == nullptr || b == nullptr) {
++        return a == b;
++    }
++
++    return std::strcmp(a, b) == 0;
++}
++
++// a chains text carries a signature: the op sequence of one of the entry's matchers
++static bool has_chains(const char * chains, const char * sig) {
++    return chains != nullptr && std::strstr(chains, sig) != nullptr;
++}
++
++// ---------------------------------------------------------------------------------------------
++// the expected catalogue: 18 entries, one a line
++
++struct expect {
++    const char * name;
++    const char * sw;        // the switch text, NULL: no switch of its own
++    const char * sig;       // a signature the chains text carries
++};
++
++static const expect k_expect[GGML_SYCL_FUSION_COUNT] = {
++    { "sycl_fuse",         "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)",
++      "[[\"SOFT_MAX\",\"RESHAPE\",\"ARGSORT\",\"VIEW\",\"GET_ROWS\"]" },
++    { "gdn_cache_fused",   "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)", "[[\"GATED_DELTA_NET\",\"CPY\"]]" },
++    { "add_rms_norm_mul",  "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)", "[[\"ADD\",\"RMS_NORM\",\"MUL\"]]" },
++    { "rms_norm_mul_add",  "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)", "[[\"RMS_NORM\",\"MUL\",\"ADD\"]]" },
++    { "rms_norm_mul",      "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)", "[[\"RMS_NORM\",\"MUL\"]]" },
++    { "rms_norm_scale",    "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)", "[[\"RMS_NORM\",\"SCALE\"]]" },
++    { "add_add",           "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)", "[[\"ADD\",\"ADD\"]]" },
++    { "unary_mul",         "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)", "[[\"SILU\",\"MUL\"]" },
++    { "add_unary_mul",     "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)", "[[\"ADD\",\"SILU\",\"MUL\"]" },
++    { "l2_norm_batch",     NULL, "[[{\"op\":\"L2_NORM\",\"repeat\":true}]]" },
++    { "ssm_conv_add_silu", "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)", "[[\"SSM_CONV\",\"ADD\",\"SILU\"]]" },
++    { "ssm_conv_silu",     "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)", "[[\"SSM_CONV\",\"SILU\"]]" },
++    { "mul_mat_glu",       "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)", "[[\"MUL_MAT\",\"MUL_MAT\",\"SWIGLU\"],[\"MUL_MAT\",\"MUL_MAT\",\"GEGLU\"]]" },
++    { "ssm_conv_window",   "GGML_SYCL_FUSE_CONV_WINDOW (default on; 0 turns it off) and GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)",
++      "[[\"CONCAT\",{\"op\":\"CPY\",\"repeat\":true},\"SSM_CONV\"]]" },
++    { "dense_i8_dpas",     "GGML_SYCL_DENSE_I8_DPAS (default on; 0 turns it off) with GGML_SYCL_ENABLE_ESIMD and GGML_SYCL_MMID_ESIMD", "[[\"MUL_MAT\"]]" },
++    { "dense_esimd",       "GGML_SYCL_DENSE_ESIMD_MAX_COLS (0 turns it off) with GGML_SYCL_ENABLE_ESIMD and GGML_SYCL_MMID_ESIMD", "[[\"MUL_MAT\"]]" },
++    { "gemm_dnnl",         "GGML_SYCL_ENABLE_DNN (default on; 0 turns it off)", "[[\"MUL_MAT\"]]" },
++    { "gemm_mkl",          NULL, "[[\"MUL_MAT\"]]" },
++};
++
++// the id a name has in this table: the checks name a fusion, never a number
++static int id_of(const char * name) {
++    for (int id = 0; id < GGML_SYCL_FUSION_COUNT; id++) {
++        if (std::strcmp(k_expect[id].name, name) == 0) {
++            return id;
++        }
++    }
++
++    return -1;
++}
++
++// group table: one CHECK a field
++static void test_table(void) {
++    const ggml_sycl_fusion_desc * t = ggml_sycl_fusion_table();
++
++    CHECK(GGML_SYCL_FUSION_COUNT == 18, "count is %d, expected 18", (int) GGML_SYCL_FUSION_COUNT);
++
++    for (int id = 0; id < GGML_SYCL_FUSION_COUNT; id++) {
++        CHECK(same(t[id].name, k_expect[id].name), "table %d name", id);
++        CHECK(same(t[id].sw,   k_expect[id].sw),   "table %d sw",   id);
++        CHECK(has_chains(t[id].chains, k_expect[id].sig), "table %d chains lacks the signature", id);
++    }
++
++    // the sycl_fuse entry carries six matchers' chains: each one's signature must be in the text
++    {
++        static const char * const sigs[] = {
++            "[[\"SOFT_MAX\",\"RESHAPE\",\"ARGSORT\",\"VIEW\",\"GET_ROWS\"]",              // topk-MoE routing
++            "[\"SOFT_MAX\",\"RESHAPE\",\"ARGSORT\",\"VIEW\",\"GET_ROWS\",\"RESHAPE\",\"SUM_ROWS\",\"CLAMP\",\"DIV\",\"RESHAPE\",\"SCALE\"]",   // + norm + scale
++            "[\"SIGMOID\",\"RESHAPE\",\"ARGSORT\",\"VIEW\",\"GET_ROWS\"]",              // sigmoid gating
++            "[\"ARGSORT\",\"VIEW\",\"GET_ROWS\",\"RESHAPE\",\"SOFT_MAX\",\"RESHAPE\"]",   // gpt-oss delayed softmax
++            "[\"MUL\",\"L2_NORM\",\"SCALE\",\"MUL\"]",                                 // l2 clip
++            "[\"SCALE\",\"TANH\",\"SCALE\",\"SIGMOID\",\"MUL\",\"VIEW\",\"SCALE\",\"TANH\",\"SCALE\",\"MUL\"]",   // situ
++            "[\"RMS_NORM\",\"CONCAT\",\"MUL_MAT\",\"SOFT_MAX\",\"TRANSPOSE\",\"CONT\",\"MUL_MAT\"]",   // depth mix
++            "[\"CONCAT\",\"REPEAT\",\"MUL_MAT\",\"SOFT_MAX\",\"TRANSPOSE\",\"CONT\",\"MUL_MAT\"]",   // depth mix, repeat
++            "[\"CONCAT\",\"RMS_NORM\",\"RESHAPE\",\"MUL_MAT\",\"MUL_MAT\",\"TANH\",\"MUL\",\"SUB\",\"MUL_MAT\",\"TANH\",\"MUL\",\"ADD\"]",   // loop control
++            "[\"CONCAT\",\"SSM_CONV\",\"RESHAPE\"]",                                   // short conv's core
++        };
++        for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) {
++            CHECK(has_chains(t[id_of("sycl_fuse")].chains, sigs[i]), "sycl_fuse chain %zu missing", i);
++        }
++    }
++}
++
++// ---------------------------------------------------------------------------------------------
++// the facts of the production Intel build with no switch set, and the state of every fusion under them
++
++static ggml_sycl_fusion_facts f0(void) {
++    ggml_sycl_fusion_facts f = {};
++
++    f.device_count             = 1;
++    f.enable_fusion            = true;
++    f.fuse_conv_window         = true;
++    f.enable_esimd             = true;
++    f.mmid_esimd               = 1;
++    f.dense_i8_dpas            = true;
++    f.dense_esimd_max_cols_off = false;
++    f.enable_dnn               = true;
++    f.xmx_build                = true;
++    f.i8_build                 = true;
++    f.dnnl_build               = true;
++
++    return f;
++}
++
++// group f0: every entry on in the production build with no switch set
++static void test_f0(void) {
++    ggml_sycl_fusion_facts f = f0();
++
++    for (int id = 0; id < GGML_SYCL_FUSION_COUNT; id++) {
++        const ggml_sycl_fusion_verdict v = ggml_sycl_fusion_state(id, &f);
++        CHECK(v.state == GGML_FTRACE_FUSION_ON && v.reason == nullptr, "f0 %s", k_expect[id].name);
++    }
++}
++
++// ---------------------------------------------------------------------------------------------
++// the state rule, one row a fact changed
++
++struct named {
++    const char * name;
++    int          state;
++    const char * reason;
++};
++
++#define ON(name)   { name, GGML_FTRACE_FUSION_ON, nullptr }
++#define OFF(name)  { name, GGML_FTRACE_FUSION_OFF, "switched off" }
++#define DOWN(name, why) { name, GGML_FTRACE_FUSION_DOWNGRADED, why }
++
++static void expect_state(const char * row, ggml_sycl_fusion_facts f, const named * e, size_t n,
++                         int expect_n = -1) {
++    if (expect_n < 0) {
++        expect_n = (int) n;
++    }
++
++    int matched = 0;
++    for (size_t i = 0; i < n; i++) {
++        const int id = id_of(e[i].name);
++        if (id < 0) {
++            CHECK(false, "%s: no such fusion %s", row, e[i].name);
++            continue;
++        }
++        const ggml_sycl_fusion_verdict v = ggml_sycl_fusion_state(id, &f);
++        ++matched;
++        CHECK(v.state == e[i].state, "%s: %s state %d, expected %d", row, e[i].name, v.state, e[i].state);
++        if (e[i].state == GGML_FTRACE_FUSION_ON) {
++            CHECK(v.reason == nullptr, "%s: %s reason is set on an ON", row, e[i].name);
++        } else {
++            CHECK(v.reason != nullptr && std::strstr(v.reason, e[i].reason) != nullptr,
++                  "%s: %s reason \"%s\", expected it to carry \"%s\"", row, e[i].name,
++                  v.reason ? v.reason : "(null)", e[i].reason);
++        }
++    }
++    CHECK(matched == expect_n, "%s: %d rows checked", row, matched);
++}
++
++static void test_state(void) {
++    {   // S1: the master switch off: every matcher fusion off, the l2 batch and the GEMM arms not
++        ggml_sycl_fusion_facts f = f0();
++        f.enable_fusion = false;
++
++        static const named e[] = {
++            OFF("sycl_fuse"), OFF("gdn_cache_fused"), OFF("add_rms_norm_mul"), OFF("rms_norm_mul_add"),
++            OFF("rms_norm_mul"), OFF("rms_norm_scale"), OFF("add_add"), OFF("unary_mul"), OFF("add_unary_mul"),
++            ON("l2_norm_batch"), OFF("ssm_conv_add_silu"), OFF("ssm_conv_silu"), OFF("mul_mat_glu"),
++            OFF("ssm_conv_window"), ON("dense_i8_dpas"), ON("dense_esimd"), ON("gemm_dnnl"), ON("gemm_mkl"),
++        };
++        expect_state("S1", f, e, sizeof(e) / sizeof(e[0]));
++    }
++    {   // S2: the window's own switch off
++        ggml_sycl_fusion_facts f = f0();
++        f.fuse_conv_window = false;
++
++        static const named e[] = {
++            { "ssm_conv_window", GGML_FTRACE_FUSION_OFF, "GGML_SYCL_FUSE_CONV_WINDOW" },
++            ON("sycl_fuse"), ON("l2_norm_batch"), ON("dense_i8_dpas"), ON("gemm_mkl"),
++        };
++        expect_state("S2", f, e, sizeof(e) / sizeof(e[0]));
++    }
++    {   // S3: the ESIMD master off: the two ESIMD GEMM arms off, the rest as f0
++        ggml_sycl_fusion_facts f = f0();
++        f.enable_esimd = false;
++
++        static const named e[] = {
++            { "dense_i8_dpas", GGML_FTRACE_FUSION_OFF, "GGML_SYCL_ENABLE_ESIMD" },
++            { "dense_esimd", GGML_FTRACE_FUSION_OFF, "GGML_SYCL_ENABLE_ESIMD" },
++            ON("sycl_fuse"), ON("l2_norm_batch"), ON("gemm_dnnl"),
++        };
++        expect_state("S3", f, e, sizeof(e) / sizeof(e[0]));
++    }
++    {   // S4: the grouped-ESIMD mode 0: the same two arms, by their mode switch
++        ggml_sycl_fusion_facts f = f0();
++        f.mmid_esimd = 0;
++
++        static const named e[] = {
++            { "dense_i8_dpas", GGML_FTRACE_FUSION_OFF, "GGML_SYCL_MMID_ESIMD=0" },
++            { "dense_esimd", GGML_FTRACE_FUSION_OFF, "GGML_SYCL_MMID_ESIMD=0" },
++            ON("sycl_fuse"),
++        };
++        expect_state("S4", f, e, sizeof(e) / sizeof(e[0]));
++    }
++    {   // S5: the i8 DPAS arm's own switch off
++        ggml_sycl_fusion_facts f = f0();
++        f.dense_i8_dpas = false;
++
++        static const named e[] = {
++            { "dense_i8_dpas", GGML_FTRACE_FUSION_OFF, "GGML_SYCL_DENSE_I8_DPAS" },
++            ON("dense_esimd"),
++        };
++        expect_state("S5", f, e, sizeof(e) / sizeof(e[0]));
++    }
++    {   // S6: the dense ESIMD arm's max-cols switch at 0
++        ggml_sycl_fusion_facts f = f0();
++        f.dense_esimd_max_cols_off = true;
++
++        static const named e[] = {
++            { "dense_esimd", GGML_FTRACE_FUSION_OFF, "GGML_SYCL_DENSE_ESIMD_MAX_COLS=0" },
++            ON("dense_i8_dpas"),
++        };
++        expect_state("S6", f, e, sizeof(e) / sizeof(e[0]));
++    }
++    {   // S7: the DNN switch off: the oneDNN GEMM arm off, the MKL fallback on
++        ggml_sycl_fusion_facts f = f0();
++        f.enable_dnn = false;
++
++        static const named e[] = {
++            { "gemm_dnnl", GGML_FTRACE_FUSION_OFF, "GGML_SYCL_ENABLE_DNN" },
++            ON("gemm_mkl"),
++        };
++        expect_state("S7", f, e, sizeof(e) / sizeof(e[0]));
++    }
++    {   // S8: the Xe2 i8 DPAS file not built: downgraded, the switch read first (it is on here)
++        ggml_sycl_fusion_facts f = f0();
++        f.i8_build = false;
++
++        static const named e[] = {
++            DOWN("dense_i8_dpas", "path=fallback reason=not-built what=dense_i8_dpas"),
++            ON("dense_esimd"),
++        };
++        expect_state("S8", f, e, sizeof(e) / sizeof(e[0]));
++    }
++    {   // S9: no XMX build: the dense ESIMD arm downgraded
++        ggml_sycl_fusion_facts f = f0();
++        f.xmx_build = false;
++
++        static const named e[] = {
++            DOWN("dense_esimd", "path=fallback reason=not-built what=dense_esimd"),
++            ON("dense_i8_dpas"),
++        };
++        expect_state("S9", f, e, sizeof(e) / sizeof(e[0]));
++    }
++    {   // S10: oneDNN not built: the oneDNN GEMM arm downgraded
++        ggml_sycl_fusion_facts f = f0();
++        f.dnnl_build = false;
++
++        static const named e[] = {
++            DOWN("gemm_dnnl", "path=fallback reason=not-built what=gemm_dnnl"),
++            ON("gemm_mkl"),
++        };
++        expect_state("S10", f, e, sizeof(e) / sizeof(e[0]));
++    }
++    {   // S11: a two-device run: the l2 batch is a single-device path
++        ggml_sycl_fusion_facts f = f0();
++        f.device_count = 2;
++
++        static const named e[] = {
++            DOWN("l2_norm_batch", "path=fallback reason=device what=l2_norm_batch"),
++            ON("sycl_fuse"),
++        };
++        expect_state("S11", f, e, sizeof(e) / sizeof(e[0]));
++    }
++    {   // S12: the switch read before the build: a switched-off fusion says off, not downgraded
++        ggml_sycl_fusion_facts f = f0();
++        f.enable_fusion       = false;
++        f.i8_build            = false;
++        f.dense_i8_dpas       = false;
++
++        static const named e[] = {
++            OFF("sycl_fuse"),
++            { "dense_i8_dpas", GGML_FTRACE_FUSION_OFF, "GGML_SYCL_DENSE_I8_DPAS" },
++        };
++        expect_state("S12", f, e, sizeof(e) / sizeof(e[0]));
++    }
++    {   // S13: the window's own switch read before the master
++        ggml_sycl_fusion_facts f = f0();
++        f.fuse_conv_window = false;
++        f.enable_fusion    = false;
++
++        static const named e[] = {
++            { "ssm_conv_window", GGML_FTRACE_FUSION_OFF, "GGML_SYCL_FUSE_CONV_WINDOW" },
++        };
++        expect_state("S13", f, e, sizeof(e) / sizeof(e[0]));
++    }
++}
++
++// group range: an id outside the table is none of the states (the backend never asks one)
++static void test_range(void) {
++    ggml_sycl_fusion_facts f = f0();
++
++    CHECK(ggml_sycl_fusion_state(GGML_SYCL_FUSION_COUNT, &f).state == -1, "range high state");
++    CHECK(ggml_sycl_fusion_state(-1, &f).state == -1, "range low state");
++    CHECK(ggml_sycl_fusion_state(0, nullptr).state == -1, "range null facts");
++}
++
++int main(void) {
++    test_table();
++    test_f0();
++    test_state();
++    test_range();
++
++    std::printf("sycl fusions rules: %d checks, %d failed\n", g_checks, g_failed);
++
++    return g_failed ? 1 : 0;
++}
+\ No newline at end of file

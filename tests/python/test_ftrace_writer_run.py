@@ -34,6 +34,11 @@ K_TRACE = "GGML_OPENCL_FUSIONATOR_TRACE"
 K_STEPS = "GGML_OPENCL_FUSIONATOR_STEPS"
 K_SKIP = "GGML_OPENCL_FUSIONATOR_SKIP"
 K_FLAGS = "GGML_OPENCL_FUSIONATOR_FLAGS"
+# 0730 (TQ #493): the SYCL names the neutral writer reads when the OpenCL ones are unset
+KS_TRACE = "GGML_SYCL_FUSIONATOR_TRACE"
+KS_STEPS = "GGML_SYCL_FUSIONATOR_STEPS"
+KS_SKIP = "GGML_SYCL_FUSIONATOR_SKIP"
+KS_FLAGS = "GGML_SYCL_FUSIONATOR_FLAGS"
 
 # the header of arm W; %s is the driver's own version text (ggml_version / ggml_commit)
 HEADER = r"""{"record":"header","schema":"fusionator-trace","version":"1.0","producer":{"name":"ggml","version":"%s","backend":"none","adapter":"ggml-ftrace 1 (structure-only)"},"device":{"name":"none (structure-only)","bandwidth_gbs":{"value":1,"method":"not measured: a structure-only trace has no device; placeholder 1"},"launch_cost_us":{"value":0,"method":"not measured: a structure-only trace has no device"}},"run":{"model":"tiny test graph","n_ctx":256,"kv_dtype":"f16:f16","flags":"cell \"q\" \\ x","warm":true,"steps":2,"skip":1,"depth_tokens":104}}"""
@@ -384,6 +389,71 @@ class Writer(unittest.TestCase):
                                 % (ph, got))
         if sorted(os.listdir(r["cwd"])) != []:
             problems.append("the cwd holds %s" % sorted(os.listdir(r["cwd"])))
+        self.assertEqual(problems, [])
+
+    # ------------------------------------------------- 16 (0730, TQ #493: the SYCL knob names)
+
+    def test_sycl_knob_alone_traces(self):
+        """The SYCL names alone drive the writer: a SYCL run sets no OpenCL name."""
+        trace = os.path.join(self.tmp, "sycl", "s.ftrace.jsonl")
+        r = self.arm("sycl", {KS_TRACE: trace, KS_STEPS: "2", KS_SKIP: "1"})
+        problems = []
+        if r["rc"] != 0:
+            problems.append("rc %d, expected 0 (stderr: %r)" % (r["rc"], r["err"][:200]))
+        if r["enabled"] != "ggml ftrace sequence: enabled=1 returns 0 1 1 1 0 0 1":
+            problems.append("sequence line %r" % r["enabled"])
+        if r["ft"] != [INFO % (trace, 2, 1)]:
+            problems.append("ggml_ftrace lines %r, expected the INFO naming the SYCL path" % r["ft"])
+        lines = self.file_lines(trace)
+        if lines is None:
+            problems.append("the trace file was not written")
+        else:
+            run = dict(dict(parse(lines[0]))["run"])
+            if run.get("steps") != 2 or run.get("skip") != 1:
+                problems.append("header run %r, expected steps 2 skip 1" % run)
+        self.assertEqual(problems, [])
+
+    def test_sycl_knob_warns_name_the_sycl_knob(self):
+        """A bad SYCL count warns in the SYCL name: the text names the knob that was read."""
+        trace = os.path.join(self.tmp, "syclbad", "s.ftrace.jsonl")
+        r = self.arm("syclbad", {KS_TRACE: trace, KS_STEPS: "0", KS_SKIP: "x"})
+        problems = []
+        if r["rc"] != 0:
+            problems.append("rc %d, expected 0" % r["rc"])
+        want = [WARN_STEPS.replace(K_STEPS, KS_STEPS) % "0",
+                WARN_SKIP.replace(K_SKIP, KS_STEPS.replace("_STEPS", "_SKIP")) % "x",
+                INFO % (trace, 2, 0)]
+        if r["ft"] != want:
+            problems.append("ggml_ftrace lines %r, expected %r" % (r["ft"], want))
+        lines = self.file_lines(trace)
+        if lines is None:
+            problems.append("the trace file was not written")
+        else:
+            run = dict(parse(lines[0]))["run"]
+            if run != parse(HEADER_DEFAULTS):
+                problems.append("header run %r, expected %r" % (run, parse(HEADER_DEFAULTS)))
+        self.assertEqual(problems, [])
+
+    def test_opencl_knob_wins_over_sycl(self):
+        """Both names set: the OpenCL one is read and the SYCL file is never created."""
+        ocl = os.path.join(self.tmp, "both", "ocl.ftrace.jsonl")
+        sycl = os.path.join(self.tmp, "both", "sycl.ftrace.jsonl")
+        r = self.arm("both", {K_TRACE: ocl, K_STEPS: "2", K_SKIP: "1",
+                              KS_TRACE: sycl, KS_STEPS: "3", KS_SKIP: "0"})
+        problems = []
+        if r["rc"] != 0:
+            problems.append("rc %d, expected 0" % r["rc"])
+        if r["ft"] != [INFO % (ocl, 2, 1)]:
+            problems.append("ggml_ftrace lines %r, expected the INFO naming the OpenCL path" % r["ft"])
+        lines = self.file_lines(ocl)
+        if lines is None:
+            problems.append("the OpenCL trace file was not written")
+        else:
+            run = dict(dict(parse(lines[0]))["run"])
+            if run.get("steps") != 2 or run.get("skip") != 1:
+                problems.append("header run %r: the OpenCL steps/skip won, expected 2/1" % run)
+        if os.path.exists(sycl):
+            problems.append("the SYCL path was written while the OpenCL name was set")
         self.assertEqual(problems, [])
 
 
