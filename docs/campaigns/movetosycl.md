@@ -1194,3 +1194,116 @@ OpenCL load log shows the same guard live on that arm: 24248 MiB = 99.1 %, "star
 - The teardown trap held: every sweep this session was anchored on the leg's own
   `--port <LEG_PORT>` with the full binary path (mneme 1091819); both served units verified
   `loaded:true` at the end (:8079 inkling, :8092 qwen4).
+
+## 16. TQ #490 part B (MVP 2c-B) — Inkling-2's dedicated ops in ggml-sycl (`0710`): SITU, NORM_CLIP, DEPTH_MIX, LOOP_CONTROL, DYN_CONV, CONV_STATE_STORE
+
+**Date 2026-12-28. Evidence class `measured-here` throughout unless marked. Card B60 `8086:e211`
+(DRM `card0`, 24480 MiB). Branch `feat/sycl-mvp2c-ops`, commit `19ed99bd` (integrated onto
+`movetosycl` as `7c4a020a`), patch `contrib/llama.cpp/patches/0710-sycl-inkling2-ops.patch` (1354
+lines: `inkling2-ops.{cpp,hpp}` new, `element_wise.{cpp,hpp}` + `ggml-sycl.cpp` dispatch/supports;
+`EXPECTED_PATCHES` 453 → 454 on `movetosycl`). Series zero-fuzz on a fresh `74e7f44` extract:
+454/454 applied on top of `0709`+`0730`+`0740`+`0741` (hunks land with line offsets 3–475, no
+fuzz); the applied `inkling2-ops.cpp` hashes to `351efbb5…` (the tested tree's blob, the patch's
+own index line). Candidate `arcint` sha256
+`51d988e6ac22dbcc83ab7103828b2694c47a0e17ad99e87d6e669dd962bf4bce`, `test-backend-ops` sha256
+`c0159c4fd19dbe644612e9dbb51da0fc5945787867343716837468dfcd45b536` (build host, IntelLLVM 2026.1.1,
+bmg-g21 AOT, `BUILD_SHARED_LIBS=OFF`). TQ #490 part B.**
+
+### 16.1 The gap (`code`)
+
+The Inkling-2 graph emits six dedicated ops ggml-sycl had no case for: `GGML_GLU_OP_SITU` (patch
+`0150`), `GGML_OP_NORM_CLIP` (`0158`), `GGML_OP_DEPTH_MIX` (`0204`-`0206`), `GGML_OP_LOOP_CONTROL`
+(`0221`/`0226`), `GGML_OP_DYN_CONV` (`0294`/`0296`), `GGML_OP_CONV_STATE_STORE` (`0362`). In MVP 2a
+(§11) each fell to `default: return false` and the scheduler split the graph at every node — 336
+splits per prefill step (`measured-here`, §11). The `/props` downgrade audit of §11 carried four
+keys: `NORM_CLIP` 4,896, `GLU/SITU` 1,440, `DEPTH_MIX` 1,264, `LOOP_CONTROL` (plus
+`FLASH_ATTN_EXT`, which is 2c-A's `0709`). The OpenCL arm carries the reference kernels
+(`norm_clip.cl`, `depth_mix.cl`, `loop_control*.cl`, `dyn_conv.cl`, `conv_*.cl`, `kernel_situ_f32`
+in `program_glu`).
+
+### 16.2 `0710` — the six kernels (`code`)
+
+One SYCL kernel per op in `ggml/src/ggml-sycl/inkling2-ops.cpp`, keeping the CPU reference's
+arithmetic (`ggml-cpu/ops.cpp`) and the OpenCL kernels' structure; `supports_op` + dispatch cases in
+`ggml-sycl.cpp`; the refuse gates are shared with the op contract (`ggml.c`, `ggml_depth_mix_refuse`
+and siblings), so a shape outside the admitted set is a named decline via the `0705` wrapper, never
+an abort.
+
+- **SITU**: `op_situ_gate` / `op_situ_up` operation-for-operation with `ggml_compute_forward_situ_f32`
+  (f32 throughout, `tanh`/`exp` in f32, the linear half bypassed when `linear_beta <= 0`, the
+  `swapped` word-1 half-swap).
+- **NORM_CLIP**: one work-group a row, sub-group sum of squares, `min(1, threshold/norm)`,
+  per-channel scale when `src1` is present.
+- **DEPTH_MIX**: a token a work-group, 256 lanes, states **streamed** through a `rows[7]` pointer
+  table one query column at a time (`outv[9]`): no per-lane scratch spill (`code`). SLM allocation
+  `((k + 1) * (1 + nq) + nq) * nsg` exactly covers the largest guarded index; the softmax mixes the
+  **normalized** states (`pw = p / sum(p) * inv` applied to raw rows); the folded output RMS-norm
+  with `norm_w` is applied per column. `n_embd <= 256*9` and `n_embd % 256 == 0` are enforced by
+  the refuse gate.
+- **LOOP_CONTROL**: rank 64, `n_embd % 256 == 0`, all-f32-or-all-f16 weights (the f16-weights form
+  is declined: the kernel is f32-only), `el = ne0/256 <= 9` masked per lane.
+- **DYN_CONV**: both layouts, `n_conv == 4` gated, `refuse(src0, src3, src1, src2, src4)` matches the
+  dispatch's `(x, past, w, dyn, st)` against src order `[x, w, dyn, past, st]`.
+- **CONV_STATE_STORE**: dst is stride-addressed (`nbd1..3`), a view of the state buffer, so the
+  supports case correctly omits a dst-contiguity requirement.
+- **SCALE** (sibling of the six, the same patch): a strided arm `scale_f32_strided` for a
+  row-contiguous view of a wider tensor (one half of a merged `gate_up`), the OpenCL `0145`
+  precedent — flat-index decomposition over `src0`'s `ne` with its four strides, contiguous dst.
+
+### 16.3 The `UR_RESULT_ERROR_DEVICE_LOST` — two host/device boundary bugs (`measured-here` + `code`)
+
+The first build of `0710` passed isolated `test-backend-ops` per op but faulted on a served leg
+(`UR_RESULT_ERROR_DEVICE_LOST`, level_zero error 20, `ggml-sycl.cpp:6959`, `common.hpp:246`): the
+`xe` ccs0 log showed WRITE page faults at low addresses `0x0000..0xad000`, only once a second
+request followed a warmup. Isolating with a per-op wait (`GGML_SYCL_DEBUG_WAIT_OP`) hid it — every
+per-op wait made it pass — which named the defect: under async submission a host struct read on the
+GPU after the graph builder reset it.
+
+1. **Host `ggml_tensor *` dereferenced inside `[=]` device lambdas** across all six ops
+   (`src0->data`, `dst->nb[...]`, `norm_w != nullptr`). Fix: hoist every `->data`, `->nb[]` and
+   `!= nullptr` bool into host locals before `stream->submit`. `code` + `measured-here`
+   (mneme 1096572).
+2. **64× grid over-launch** in `dyn_conv` (both layouts) and `conv_state_store`: `block_nums`
+   already held `(C + 63) / 64 * 64` and `nd_range(block_nums * block_dims, block_dims)` multiplied
+   by `block_dims(1,1,64)` again. Fix: `block_nums = (C + 63) / 64`. `code` + `measured-here`
+   (mneme 1096573).
+
+### 16.4 Measured on B60 (`measured-here`)
+
+- **`test-backend-ops`** `SYCL0`, filters `SITU,NORM_CLIP,SCALE,DEPTH_MIX,LOOP_CONTROL,DYN_CONV_TWIN,CONV_DIRECT_TWIN,CONV_STORE_TWIN`
+  (leg `all-ops-fix`, rc=0, binary `c0159c4f…`): **212/212 passed** — SITU 10, NORM_CLIP 8, SCALE 8
+  (+11 pre-existing f16/bf16/inplace not supported), DEPTH_MIX 44 passing + 45 correctly-refused
+  variants, LOOP_CONTROL 41, DYN_CONV_TWIN 9, CONV_DIRECT_TWIN 24, CONV_STORE_TWIN 23. No FAIL.
+- **Served legs** (n_ctx 28672, ub 256, `q8_0:q4_0`, SWA, `arcint` `51d988e6…`, port-anchored, leg
+  `probe2-ok-*`): warm 0 + main 693, warm 27 + main 256, warm 27 + main 693 — all pass; the
+  `xe` fault count in `dmesg` unchanged (zero new faults). Prefill rates on the 693-token main leg:
+  147.5 t/s (warm 0, 828 tok in 5.61 s), 154.9 t/s (warm 27, 828 tok in 5.34 s); load 6.5 s
+  (16.41 GiB). Peak VRAM 18.9 GiB / GTT 0.56 GiB on the `probe2-ok-27-693` sampler.
+- **`/props` downgrades** after warmup + pp693: **one key** —
+  `[src=sycl op=FLASH_ATTN_EXT type_k=q8_0 hsk=128 path=cpu reason=unsupported]`, which is 2c-A's
+  `0709` on this branch's base (`0709` is on `movetosycl`). The four op keys of §11
+  (`NORM_CLIP`/`GLU`/`DEPTH_MIX`/`LOOP_CONTROL`) are gone.
+- **Cross-model review** (qwen4-35b-a3b, read-only, 94 turns): **no code defect** in the v3 content
+  (all six kernels, launcher captures, grid math, SLM sizing, SITU/LOOP_CONTROL/DYN_CONV/
+  CONV_STATE_STORE gating, supports↔kernel consistency, hygiene). Its blocking item (the patch
+  "never built/measured") was a mis-read of a stale v2 copy and is refuted by the timeline: the
+  build host's `llama-490b` tree `inkling2-ops.cpp` (`351efbb5…`) was written 19:21:59, the ops
+  build finished 19:28, `arcint` 19:34, the card legs ran 19:35–19:40, the patch was written 19:43:51 and
+  committed 19:44:00. The one real item — a stale patch `index` line for `inkling2-ops.cpp`
+  (`3238e6c` = v2 blob → `351efbb` = tested blob) — was fixed before integration (`19ed99bd`).
+- **Integration**: cherry-picked onto `movetosycl` (`7c4a020a`; `EXPECTED_PATCHES` 453 → 454, the
+  0710 entry appended to the comment). The four lints green; 454/454 zero-fuzz on a fresh `74e7f44`
+  extract; the applied five files hash to the tested tree byte-for-byte (`351efbb`, `a5b86c5`,
+  `c45645f`, `cf42582`, and `ggml-sycl.cpp` `ed6a203b…` after the rebase).
+- **Follow-up notes** (no patch this wave): (a) a future decline of one of the six ops will emit
+  both a named line and the generic `0705` line — two `/props` keys, no precedent before `0710`;
+  (b) `f32_bits()` in `inkling2-ops.cpp` is a dead static helper (compiler drops it; left in place
+  to keep the tested blob identity).
+
+### 16.5 What is left for 2c-B
+
+- The paired B60 numbers table (`OpenCL 2.0.1-1` vs the `0710` candidate) and the Fusionator trace
+  pair (`0730` vs `GGML_OPENCL_FUSIONATOR_TRACE`) — the 2d formal exit gates (KL battery,
+  `answers.py`) are the coordinator's.
+- `tq496-cleanup` (§17, in progress) closes the remaining `FLASH_ATTN_EXT` compute-buffer bloat and
+  the `0209` SYCL gate.
