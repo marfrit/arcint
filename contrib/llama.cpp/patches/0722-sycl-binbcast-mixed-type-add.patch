@@ -1,0 +1,141 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Mon, 28 Dec 2026 20:30:00 +0100
+Subject: [PATCH] sycl: 0722 - bin_bcast mixed-type ADD/SUB/MUL/DIV (f16+f32->f32) and the supports_op gate
+
+test-backend-ops -o ADD aborted in the 450-patch base at
+binbcast.cpp:319 with "ggml_sycl_op_bin_bcast: unsupported types:
+dst: f32, src0: f16, src1: f32" -- the standalone mixed-type case
+ggml_add_cast builds (test-backend-ops.cpp: the F16 + F32 -> F32
+bin_bcast case), while do_ggml_backend_sycl_device_supports_op
+returned true for ADD/SUB/MUL/DIV unconditionally.
+
+Two changes:
+
+ - ggml_sycl_op_bin_bcast: add the src0 f16 / src1 f32 / dst f32 and
+   src0 f32 / src1 f16 / dst f32 branches. The kernel template
+   k_bin_bcast already converts through ggml_sycl_cast<float> and
+   ggml_sycl_cast<dst_t>, so these are dispatch-table entries only.
+
+ - supports_op: gate ADD/SUB/MUL/DIV on ggml_sycl_bin_bcast_supports
+   (binbcast.hpp), the exact type-triple table of the kernel dispatch.
+   A triple outside the table is a clean decline (the scheduler places
+   the op on the CPU) instead of a GGML_ABORT. The gate does not
+   change which triples run on the device: every triple the dispatch
+   table handles is accepted, including the two new branches.
+
+The 12-triple table also records the F8_E4M3 + F32 -> F8_E4M3 branch
+the dispatch already had and that supports_op's unconditional return
+had been covering.
+
+Measured on the B60 (8086:e211) SYCL0, test-backend-ops:
+  ADD  186/186 passed (before: 167 OK then abort at binbcast.cpp:319)
+  SUB  148/148 passed
+  MUL  149/149 passed
+  DIV  148/148 passed
+  rc=0, 2/2 backends passed, 0 leftover.
+
+Co-Authored-By: pi qwen4-35b-a3b <noreply@example.invalid>
+---
+diff --git a/ggml/src/ggml-sycl/binbcast.cpp b/ggml/src/ggml-sycl/binbcast.cpp
+index e8f40d2..5fcc9f6 100644
+--- a/ggml/src/ggml-sycl/binbcast.cpp
++++ b/ggml/src/ggml-sycl/binbcast.cpp
+@@ -286,6 +286,19 @@ inline void ggml_sycl_op_bin_bcast(ggml_backend_sycl_context & ctx, const ggml_t
+              ne03, ne10, ne11, ne12, ne13, ne0, ne1, ne2, ne3, nb00, nb01, nb02, nb03, nb10, nb11, nb12, nb13, nb0, nb1,
+              nb2, nb3, ggml_is_contiguous(src0), ggml_is_contiguous(src1), ggml_is_permuted(src0), ggml_is_permuted(src1),
+              main_stream);
++    } else if (src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
++        // the mixed-type case test-backend-ops builds with ggml_add_cast (src0 f16, src1 f32,
++        // dst f32). The kernel template converts through ggml_sycl_cast<float>/<dst_t>; without this
++        // branch the dispatch aborted ("unsupported types: dst f32, src0 f16, src1 f32").
++        op()((const sycl::half *) src0->data, (const float *) src1->data, (float *) dst->data, ne00, ne01, ne02,
++             ne03, ne10, ne11, ne12, ne13, ne0, ne1, ne2, ne3, nb00, nb01, nb02, nb03, nb10, nb11, nb12, nb13, nb0, nb1,
++             nb2, nb3, ggml_is_contiguous(src0), ggml_is_contiguous(src1), ggml_is_permuted(src0), ggml_is_permuted(src1),
++             main_stream);
++    } else if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F32) {
++        op()((const float *) src0->data, (const sycl::half *) src1->data, (float *) dst->data, ne00, ne01, ne02,
++             ne03, ne10, ne11, ne12, ne13, ne0, ne1, ne2, ne3, nb00, nb01, nb02, nb03, nb10, nb11, nb12, nb13, nb0, nb1,
++             nb2, nb3, ggml_is_contiguous(src0), ggml_is_contiguous(src1), ggml_is_permuted(src0), ggml_is_permuted(src1),
++             main_stream);
+     } else if (src0->type == GGML_TYPE_I32 && src1->type == GGML_TYPE_I32 && dst->type == GGML_TYPE_I32) {
+         op()((const int32_t *) src0->data, (const int32_t *) src1->data, (int32_t *) dst->data, ne00, ne01, ne02, ne03,
+              ne10, ne11, ne12, ne13, ne0, ne1, ne2, ne3, nb00, nb01, nb02, nb03, nb10, nb11, nb12, nb13, nb0, nb1, nb2,
+diff --git a/ggml/src/ggml-sycl/binbcast.hpp b/ggml/src/ggml-sycl/binbcast.hpp
+index 0e5a5ca..b7dde3f 100644
+--- a/ggml/src/ggml-sycl/binbcast.hpp
++++ b/ggml/src/ggml-sycl/binbcast.hpp
+@@ -65,5 +65,47 @@ inline bool ggml_sycl_add_kernel_supports(enum ggml_type src0, enum ggml_type sr
+     return false;
+ }
+ 
++// Type triples the SYCL bin_bcast kernel (ggml_sycl_op_bin_bcast) can run for ADD, SUB, MUL
++// and DIV: exactly the branches of its dispatch table. The kernel template converts through
++// ggml_sycl_cast<float> / <dst_t>, so the mixed triples the table lists (f16 + f32 -> f16,
++// f16 + f32 -> f32, f32 + f16 -> f32, bf16 + f32 -> bf16) are the ones it handles; a triple
++// outside this set aborts in the dispatch, so supports_op declines it and the scheduler runs
++// the op on the CPU instead (the f16 + f32 -> f32 case aborted at binbcast.cpp).
++inline bool ggml_sycl_bin_bcast_supports(enum ggml_type src0, enum ggml_type src1, enum ggml_type dst) {
++    if (src0 == GGML_TYPE_F32 && src1 == GGML_TYPE_F32 && dst == GGML_TYPE_F32) {
++        return true;
++    }
++    if (src0 == GGML_TYPE_F16 && src1 == GGML_TYPE_F16 && dst == GGML_TYPE_F16) {
++        return true;
++    }
++    if (src0 == GGML_TYPE_F16 && src1 == GGML_TYPE_F32 && dst == GGML_TYPE_F16) {
++        return true;
++    }
++    if (src0 == GGML_TYPE_F16 && src1 == GGML_TYPE_F32 && dst == GGML_TYPE_F32) {
++        return true;
++    }
++    if (src0 == GGML_TYPE_F32 && src1 == GGML_TYPE_F16 && dst == GGML_TYPE_F32) {
++        return true;
++    }
++    if (src0 == GGML_TYPE_I32 && src1 == GGML_TYPE_I32 && dst == GGML_TYPE_I32) {
++        return true;
++    }
++    if (src0 == GGML_TYPE_I16 && src1 == GGML_TYPE_I16 && dst == GGML_TYPE_I16) {
++        return true;
++    }
++    if (src0 == GGML_TYPE_F8_E4M3 && src1 == GGML_TYPE_F32 && dst == GGML_TYPE_F8_E4M3) {
++        return true;
++    }
++#ifdef GGML_SYCL_HAS_BF16
++    if (src0 == GGML_TYPE_BF16 && src1 == GGML_TYPE_BF16 && dst == GGML_TYPE_BF16) {
++        return true;
++    }
++    if (src0 == GGML_TYPE_BF16 && src1 == GGML_TYPE_F32 && dst == GGML_TYPE_BF16) {
++        return true;
++    }
++#endif
++    return false;
++}
++
+ #endif //GGML_SYCL_BINBCAST_HPP
+ 
+diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
+index a288f60..8273f6f 100644
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -8545,14 +8545,18 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+         case GGML_OP_VIEW:
+         case GGML_OP_PERMUTE:
+         case GGML_OP_TRANSPOSE:
+-        case GGML_OP_ADD:
+         case GGML_OP_ADD_ID:
+-        case GGML_OP_SUB:
+         case GGML_OP_COUNT_EQUAL:
+-        case GGML_OP_MUL:
+-        case GGML_OP_DIV:
+         case GGML_OP_REPEAT:
+             return true;
++        // the bin_bcast dispatch handles a fixed table of type triples and aborts on any
++        // other; decline the rest here so the scheduler places the op on the CPU instead.
++        case GGML_OP_ADD:
++        case GGML_OP_SUB:
++        case GGML_OP_MUL:
++        case GGML_OP_DIV:
++            return op->src[0] != nullptr && op->src[1] != nullptr &&
++                   ggml_sycl_bin_bcast_supports(op->src[0]->type, op->src[1]->type, op->type);
+         case GGML_OP_PAD_REFLECT_1D:
+             return ggml_is_contiguous(op->src[0]) && op-> type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32;
+         case GGML_OP_SQR:
