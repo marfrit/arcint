@@ -36,39 +36,45 @@ reordered for MoE, so the grouped path is always the canonical layout; a
 reordered dense weight is read with one transposed 2D block load.
 
 Dispatch gates, all falling back to the existing path when they decline:
-GGML_SYCL_DENSE_IQ4NL_I8_DPAS (default 1), GGML_SYCL_DENSE_IQ4NL_I8_MAX_COLS
-(default 1024), GGML_SYCL_DENSE_IQ4NL_I8_MIN_WEIGHTS (default 4M values). A
-dense product needs N > MMVQ_MAX_BATCH_SIZE, M a multiple of 16, K a multiple
-of 32, f32 activations and destination, contiguous operands, and the Xe2 INT8
-XMX combination on the device. ggml-ftrace tags the two launches
-sycl_mm_dense_iq4nl_i8_dpas and sycl_mmid_iq4nl_i8_dpas;
-ggml_sycl_mul_mat_id_needs_sync mirrors the grouped gate so graph recording
-stays enabled.
+GGML_SYCL_DENSE_IQ4NL_I8_DPAS (default 0), GGML_SYCL_MMID_IQ4NL_I8_DPAS
+(default 1), GGML_SYCL_DENSE_IQ4NL_I8_MAX_COLS (default 1024),
+GGML_SYCL_DENSE_IQ4NL_I8_MIN_WEIGHTS (default 4M values). A dense product needs
+N > MMVQ_MAX_BATCH_SIZE, M a multiple of 16, K a multiple of 32, f32 activations
+and destination, contiguous operands, and the Xe2 INT8 XMX combination on the
+device. ggml-ftrace tags the two launches sycl_mm_dense_iq4nl_i8_dpas and
+sycl_mmid_iq4nl_i8_dpas; ggml_sycl_mul_mat_id_needs_sync mirrors the grouped
+gate so graph recording stays enabled.
 
-Measured on Arc Pro B60 (8086:e211, measured-here 2026-12-29, test-backend-ops
-sha256 39b78357): MUL_MAT type_a=iq4_nl 140/140, MUL_MAT_ID type_a=iq4_nl
-135/135, no new FAIL. The red case of the same battery with the SWAR bit3
-argument order of this kernel's first draft (sha256 a82e4f38) fails 2/140 with
-ERR 0.0049 against the 5e-4 bound, so the battery does see this kernel.
+The two arms ship with different defaults because they measured differently on
+Arc Pro B60 (8086:e211, measured-here 2026-12-29): the routed arm is 1.07-5.16x
+the FP16 grouped GEMM on the served shapes, so it is on; the dense arm is
+0.80-0.87x the FP16 ESIMD dense GEMM, so it is off and opt-in. Both are
+test-backend-ops clean (sha256 bcc2b34d): MUL_MAT type_a=iq4_nl 140/140 at the
+shipped default and 140/140 with the dense arm forced over every shape,
+MUL_MAT_ID type_a=iq4_nl 135/135 with the routed arm on and 135/135 with it
+off, no new FAIL. The red case of the dense battery with the SWAR bit3 argument
+order of this kernel's first draft (sha256 a82e4f38) fails 2/140 with ERR 0.0049
+against the 5e-4 bound, so the battery does see this kernel.
 
 Co-Authored-By: Antigravity <noreply@google.com>
 ---
 diff --git a/ggml/src/ggml-sycl/common.hpp b/ggml/src/ggml-sycl/common.hpp
-index 76f8bcd..5a5d585 100644
+index 76f8bcd..77ea084 100644
 --- a/ggml/src/ggml-sycl/common.hpp
 +++ b/ggml/src/ggml-sycl/common.hpp
-@@ -81,6 +81,9 @@ extern int g_ggml_sycl_dense_esimd_kranges;
+@@ -81,6 +81,10 @@ extern int g_ggml_sycl_dense_esimd_kranges;
  extern int g_ggml_sycl_dense_i8_dpas;
  extern int g_ggml_sycl_dense_i8_max_cols;
  extern int64_t g_ggml_sycl_dense_i8_min_weights;
 +extern int g_ggml_sycl_dense_iq4nl_i8_dpas;
 +extern int g_ggml_sycl_dense_iq4nl_i8_max_cols;
 +extern int64_t g_ggml_sycl_dense_iq4nl_i8_min_weights;
++extern int g_ggml_sycl_mmid_iq4nl_i8_dpas;
  
  // ARC-LAB 0705: record a backend downgrade (logged once per distinct key, counted for /props).
  void ggml_sycl_downgrade(const char * fmt, ...) GGML_ATTRIBUTE_FORMAT(1, 2);
 diff --git a/ggml/src/ggml-sycl/dense-gemm-i8.hpp b/ggml/src/ggml-sycl/dense-gemm-i8.hpp
-index 6035e49..23a5cf6 100644
+index 6035e49..f55a553 100644
 --- a/ggml/src/ggml-sycl/dense-gemm-i8.hpp
 +++ b/ggml/src/ggml-sycl/dense-gemm-i8.hpp
 @@ -3,6 +3,7 @@
@@ -79,7 +85,7 @@ index 6035e49..23a5cf6 100644
  #include "pool.hpp"
  
  // Dense Xe2 INT8 DPAS (u8 x s8 -> int32) online-dequant ESIMD GEMM for Q4_K and Q5_K.
-@@ -14,4 +15,31 @@ bool ggml_sycl_dense_gemm_i8_xe2(ggml_type src0_type, const void * src0, const f
+@@ -14,4 +15,33 @@ bool ggml_sycl_dense_gemm_i8_xe2(ggml_type src0_type, const void * src0, const f
                                   float * dst, int64_t M, int64_t N, int64_t K, bool reordered,
                                   ggml_sycl_pool & pool, dpct::queue_ptr stream);
  
@@ -106,6 +112,8 @@ index 6035e49..23a5cf6 100644
 +
 +
 +// Everything ggml_sycl_grouped_gemm_iq4nl_i8_xe2 checks before it queues work; queues nothing.
++// GGML_SYCL_MMID_IQ4NL_I8_DPAS gates the grouped arm (default 1: measured faster on B60),
++// GGML_SYCL_DENSE_IQ4NL_I8_DPAS the dense one (default 0: measured slower than the FP16 ESIMD GEMM).
 +bool ggml_sycl_grouped_gemm_iq4nl_i8_xe2_supported(ggml_type src0_type, int64_t n_as, int64_t n_ids,
 +                                                   int64_t n_tokens, int64_t M, int64_t K, bool reordered,
 +                                                   dpct::queue_ptr stream);
@@ -113,7 +121,7 @@ index 6035e49..23a5cf6 100644
  #endif // GGML_SYCL_DENSE_GEMM_I8_HPP
 diff --git a/ggml/src/ggml-sycl/dense-gemm-iq4nl-i8-xe2.cpp b/ggml/src/ggml-sycl/dense-gemm-iq4nl-i8-xe2.cpp
 new file mode 100644
-index 0000000..7eec23d
+index 0000000..ba2a49f
 --- /dev/null
 +++ b/ggml/src/ggml-sycl/dense-gemm-iq4nl-i8-xe2.cpp
 @@ -0,0 +1,570 @@
@@ -613,7 +621,7 @@ index 0000000..7eec23d
 +bool ggml_sycl_grouped_gemm_iq4nl_i8_xe2_supported(ggml_type src0_type, int64_t n_as, int64_t n_ids,
 +                                                   int64_t n_tokens, int64_t M, int64_t K, bool reordered,
 +                                                   dpct::queue_ptr stream) {
-+    if (src0_type != GGML_TYPE_IQ4_NL || g_ggml_sycl_dense_iq4nl_i8_dpas == 0 ||
++    if (src0_type != GGML_TYPE_IQ4_NL || g_ggml_sycl_mmid_iq4nl_i8_dpas == 0 ||
 +        g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 ||
 +        !ggml_sycl_grouped_gemm_esimd_enabled() ||
 +        !device_supports_xe2_i8_dpas(stream)) {
@@ -688,40 +696,45 @@ index 0000000..7eec23d
 +
 +#endif
 diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
-index 32adf35..601d408 100644
+index 32adf35..37fea1b 100644
 --- a/ggml/src/ggml-sycl/ggml-sycl.cpp
 +++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
-@@ -168,6 +168,9 @@ int g_ggml_sycl_dense_esimd_kranges = -1;
+@@ -168,6 +168,12 @@ int g_ggml_sycl_dense_esimd_kranges = -1;
  int g_ggml_sycl_dense_i8_dpas = 1;
  int g_ggml_sycl_dense_i8_max_cols = 1024;
  int64_t g_ggml_sycl_dense_i8_min_weights = 4 * 1024 * 1024;
-+int g_ggml_sycl_dense_iq4nl_i8_dpas = 1;
++// 0745: the dense IQ4_NL arm ships off (measured 0.80-0.87x of the FP16 ESIMD dense GEMM on B60), the
++// routed one on (measured 1.07-5.16x of the FP16 grouped GEMM on B60, both test-backend-ops clean)
++int g_ggml_sycl_dense_iq4nl_i8_dpas = 0;
 +int g_ggml_sycl_dense_iq4nl_i8_max_cols = 1024;
 +int64_t g_ggml_sycl_dense_iq4nl_i8_min_weights = 4 * 1024 * 1024;
++int g_ggml_sycl_mmid_iq4nl_i8_dpas = 1;
  int g_ggml_sycl_mmvq_wide = 1;
  int g_ggml_sycl_enable_xmx_esimd = 1;
  int g_ggml_sycl_xmx_max_cols = GGML_SYCL_XMX_MAX_COLS_DEFAULT;
-@@ -513,6 +516,9 @@ static void ggml_check_sycl() try {
+@@ -513,6 +519,10 @@ static void ggml_check_sycl() try {
          g_ggml_sycl_dense_i8_dpas = ggml_sycl_get_env("GGML_SYCL_DENSE_I8_DPAS", 1);
          g_ggml_sycl_dense_i8_max_cols = ggml_sycl_get_env("GGML_SYCL_DENSE_I8_MAX_COLS", 1024);
          g_ggml_sycl_dense_i8_min_weights = ggml_sycl_get_env("GGML_SYCL_DENSE_I8_MIN_WEIGHTS", 4 * 1024 * 1024);
-+        g_ggml_sycl_dense_iq4nl_i8_dpas = ggml_sycl_get_env("GGML_SYCL_DENSE_IQ4NL_I8_DPAS", 1);
++        g_ggml_sycl_dense_iq4nl_i8_dpas = ggml_sycl_get_env("GGML_SYCL_DENSE_IQ4NL_I8_DPAS", 0);
++        g_ggml_sycl_mmid_iq4nl_i8_dpas = ggml_sycl_get_env("GGML_SYCL_MMID_IQ4NL_I8_DPAS", 1);
 +        g_ggml_sycl_dense_iq4nl_i8_max_cols = ggml_sycl_get_env("GGML_SYCL_DENSE_IQ4NL_I8_MAX_COLS", 1024);
 +        g_ggml_sycl_dense_iq4nl_i8_min_weights = ggml_sycl_get_env("GGML_SYCL_DENSE_IQ4NL_I8_MIN_WEIGHTS", 4 * 1024 * 1024);
          g_ggml_sycl_mmvq_wide = ggml_sycl_get_env("GGML_SYCL_MMVQ_WIDE", 1);
          g_ggml_sycl_enable_xmx_esimd = ggml_sycl_get_env("GGML_SYCL_ENABLE_XMX_ESIMD", 1);
          g_ggml_sycl_xmx_max_cols = std::max(0, ggml_sycl_get_env("GGML_SYCL_XMX_MAX_COLS", GGML_SYCL_XMX_MAX_COLS_DEFAULT));
-@@ -670,6 +676,9 @@ static void ggml_check_sycl() try {
+@@ -670,6 +680,10 @@ static void ggml_check_sycl() try {
          GGML_LOG_INFO("  GGML_SYCL_DENSE_ESIMD_MIN_WEIGHTS: %lld\n", (long long) g_ggml_sycl_dense_esimd_min_weights);
          GGML_LOG_INFO("  GGML_SYCL_DENSE_I8_DPAS: %d (max_cols=%d, min_weights=%lld)\n",
                        g_ggml_sycl_dense_i8_dpas, g_ggml_sycl_dense_i8_max_cols, (long long) g_ggml_sycl_dense_i8_min_weights);
 +        GGML_LOG_INFO("  GGML_SYCL_DENSE_IQ4NL_I8_DPAS: %d (max_cols=%d, min_weights=%lld)\n",
 +                      g_ggml_sycl_dense_iq4nl_i8_dpas, g_ggml_sycl_dense_iq4nl_i8_max_cols,
 +                      (long long) g_ggml_sycl_dense_iq4nl_i8_min_weights);
++        GGML_LOG_INFO("  GGML_SYCL_MMID_IQ4NL_I8_DPAS: %d\n", g_ggml_sycl_mmid_iq4nl_i8_dpas);
          GGML_LOG_INFO("  GGML_SYCL_XMX_GATHER_SHAPES: %d\n", g_ggml_sycl_xmx_gather_shapes);
          GGML_LOG_INFO("  GGML_SYCL_XMX_EMULATED_HW: %d\n", g_ggml_sycl_xmx_emulated_hw);
          GGML_LOG_INFO("  GGML_SYCL_DYNAMIC_PRECISION: %s\n",
-@@ -5474,6 +5483,22 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
+@@ -5474,6 +5488,22 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
                              ggml_type_name(src0->type), (int) src0->ne[0],
                              dense_n <= 80 ? "9-80" : dense_n <= 512 ? "81-512" : "513+");
      }
@@ -744,13 +757,13 @@ index 32adf35..601d408 100644
      if (g_ggml_sycl_dense_esimd_max_cols != 0 && g_ggml_sycl_enable_esimd && !split && dst->op == GGML_OP_MUL_MAT &&
          ggml_is_quantized(src0->type) && src0->ne[2] == 1 && src0->ne[3] == 1 && src1->type == GGML_TYPE_F32 &&
          dst->type == GGML_TYPE_F32 && dense_n > MMVQ_MAX_BATCH_SIZE &&
-@@ -6111,6 +6136,39 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
+@@ -6111,6 +6141,39 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
          opt_for_reorder_id(&ctx, src0);
      }
  
 +    // 0745: IQ4_NL on the Xe2 INT8 DPAS, over the same device schedule as the FP16 grouped GEMM. IQ4_NL
 +    // experts are never reordered for MoE (opt_for_reorder_id), so this is the canonical layout.
-+    if (g_ggml_sycl_dense_iq4nl_i8_dpas != 0 && g_ggml_sycl_enable_esimd &&
++    if (g_ggml_sycl_mmid_iq4nl_i8_dpas != 0 && g_ggml_sycl_enable_esimd &&
 +        src0->type == GGML_TYPE_IQ4_NL && ggml_sycl_mul_mat_id_device_sched_eligible(dst)) {
 +        const bool reordered = src0->extra && ((const ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder;
 +        const ggml_sycl_grouped_gemm_rows src1_rows = { (char *) src1->data, nullptr, ne11, nb11, nb12 };
@@ -784,7 +797,7 @@ index 32adf35..601d408 100644
      if (ggml_sycl_mul_mat_id_device_sched_eligible(dst)) {
          if (g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F32 &&
              ggml_sycl_xmx_gather_type_enabled(src0->type)) {
-@@ -7914,6 +7972,12 @@ static bool ggml_sycl_mul_mat_id_needs_sync(ggml_backend_sycl_context * ctx, con
+@@ -7914,6 +7977,12 @@ static bool ggml_sycl_mul_mat_id_needs_sync(ggml_backend_sycl_context * ctx, con
          return reordered ? !ggml_sycl_mul_mat_vec_q_id_reorder_supports_type(src0->type) :
                             !ggml_sycl_mul_mat_vec_q_id_supports_type(src0->type);
      }
