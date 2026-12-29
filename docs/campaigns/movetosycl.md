@@ -1445,3 +1445,291 @@ count including the two BF16 triples as if unconditional; corrected here.)
 - B70 (`8086:e223`) untested — only B60 was authorized.
 - The `0720` change is per-node reservation + in-kernel dequant only; the MKL and oneDNN paths
   keep their own staging (unchanged).
+
+## 18. TQ #491 — MVP 2d formal exit gate: Inkling-2-Mini on the integrated `movetosycl` tree (B60, `measured-here`)
+
+**Date 2026-12-29. Evidence class `measured-here` throughout unless marked. Card B60 `8086:e211`
+(DRM `card0`, 24480 MiB). Branch `feat/sycl-mvp2d-gate`, base `f124a982` (the integrated
+`movetosycl` tip = `99a98d6d` + §17's commits). Numbering note: §15 (MVP 3), §16 (MVP 2c-B) and
+§17 (TQ #496) exist on `movetosycl`, so this entry takes the next free number, §18.**
+`EXPECTED_PATCHES` on this tree is **456** (the brief's 454 is the pre-§15/§16 count: 495 added
+`0740`/`0741`, 496 added `0720`/`0722`); the series applies zero-fuzz on a fresh `74e7f44` extract
+(456/456, 0 fuzz lines). No patch is added by this task; the four lints pass on the record commit
+(`test_patch_series_order` 4/4, `test_patch_attribution_lint` 20/20, `test_patches_parse` rc=0,
+`test_downgrade_check` 7/7).
+
+**VERDICT: EXIT GATE FAILED.** Items 1 (ops), 2 (KL), 4 (needle) pass; item 3 (answers) FAILS
+(0/10 perfect on the candidate against 10/10 on the OpenCL reference, Fisher p = 0.000005); item 5
+(residency/boot) passes, **throughput FAILS** (SYCL 0.14–0.58× of OpenCL 2.0.1-1 on every paired
+metric, against a ≤ 5 % bar), and the `/props` `downgrades` list is `[]` at boot but carries one
+SYCL-path key after traffic. Details and the measured root causes are below.
+
+### 18.1 Binaries and provenance (`measured-here`)
+
+| Arm | Binary | Version | sha256 |
+|---|---|---|---|
+| SYCL candidate `arcint` (456 patches, AOT `bmg-g21`, static) | `arcint` | `2.0.1 (f124a982) Release, IntelLLVM 2026.1.1` | `494b1a6c742b2ed6ac86190bf2c1e709b9c93d8da74f00dd5d3a47f0b8bd4687` |
+| SYCL candidate `test-backend-ops` | same llama tree | — | `da7f9cd3dece97e6e93d88083bdffe6284c6510cb2634434eff59efc1aa846f4` |
+| SYCL candidate `llama-perplexity` | same llama tree | — | `e57b73e4ebafbf1800354fb9a8763dd4307075eda875ae082bb0a0306d3a22a7` |
+| SYCL candidate `arcint-test` | same tree | — | `35d62b211a27664245d6fb0256239ae4c9d5978444ea86e78d905ea28ee6ef6b` |
+| OpenCL reference `/usr/bin/arcint` (package `2.0.1-1`) | `arcint` | `2.0.1 (af834215) Release, GNU 14.2.0` | `9dae38d88b514e1b5fcd4fe4443145c954757eb80eead71fbc9eb780c11fec4e` |
+| OpenCL `llama-perplexity` (same 456-patch series, `GGML_OPENCL=ON`, built on the card host) | — | — | `488ce06f4115a7688d8c6a1d18cdaddf2846ba739e0dab418151e9c9879468cc` |
+| 0708 base `test-backend-ops` (`tbo-base`, §13's pre-`0709` binary) | — | — | `589ba23062876e3f285e996b2b474e2be21470c7567a67ed4f7a99c7e80d50be` |
+| CPU f32 KL reference `inkling-ref.kld` | — | 819,070,232 B, `n_ctx=4096`, `n_vocab=200058`, `n_chunk=1`, PPL 2.6582 | `1d772ce373fd8f7f54fb49bf24c5d1094cfc33e606f9d2b15e6b2cdef0b981ef` |
+
+The candidate was built from this branch's own source (a tree extract of `f124a982`) against a
+fresh `74e7f44` extract with the full series applied by `contrib/llama.cpp/apply-series.sh`
+(456/456, zero-fuzz), `icx`/`icpx` `2026.1.1`, `Ninja`, `Release`, `BUILD_SHARED_LIBS=OFF`,
+`-DARCINT_BACKEND=sycl -DARCINT_SYCL_AOT_TARGETS=bmg-g21 -DARCINT_LLAMA=ON -DGGML_SYCL_F16=ON
+-DGGML_SYCL_DNN=ON -DGGML_SYCL_GRAPH=ON -DGGML_SYCL_SUPPORT_XMX=ON
+-DGGML_SYCL_MAX_PARALLEL_LINK_JOBS=4 -DARCINT_TESTS=ON -DARCINT_GIT_SHA=f124a982…`. The ops build
+is the same llama tree (`-DGGML_SYCL=ON … -DGGML_SYCL_HOST_MEM_FALLBACK=ON -DBUILD_SHARED_LIBS=OFF
+-DLLAMA_BUILD_TESTS=ON`, targets `test-backend-ops llama-perplexity`).
+
+**Build note (`measured-here`):** the first `-j4` link on the build host was OOM-killed
+(`llvm-foreach: Killed` ×4 in the SYCL AOT link, 8 GiB/0 swap); the links were re-run at `-j1`
+and succeeded (the `-j4` objects were reused). The build host was upgraded to 20 GiB mid-session;
+the `-j1` links are the ones that produced the binaries above. The `--target arcint arcint-test`
+restriction matters: a bare `cmake --build` links 52 probe targets (hours).
+
+### 18.2 Item 1 — `test-backend-ops` on B60 `SYCL0` (`measured-here`)
+
+Binary `da7f9cd3…`; every leg sampler-first, port-anchored, `ZE_AFFINITY_MASK=0000:06:00.0`,
+`ONEAPI_DEVICE_SELECTOR=level_zero:0`, `SYCL_UR_USE_LEVEL_ZERO_V2=0`,
+`SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS=1`; card host leg dirs `arcint-sycl-491/legs/tbo-*`.
+
+| Filter (`-o … [-p …]`) | pass | FAIL | not supported | leg |
+|---|---:|---:|---:|---|
+| `FLASH_ATTN_EXT` (all) | **5106/5111** | 4 (+1 FA_DEC27) | 1554 | `tbo-FLASH_ATTN_EXT` |
+| `FLASH_ATTN_EXT -p hsk=128` (the served shape) | **940/940** | 0 | 110 | `tbo-FLASH_ATTN_EXT-hsk_128` |
+| `FLASH_ATTN_EXT -p type_K=q8_0.*type_V=q4_0` | **159/162** | 3 | 41 | `tbo-fa-q8q4-bias` |
+| `SITU,NORM_CLIP,SCALE,DEPTH_MIX,LOOP_CONTROL,DYN_CONV_TWIN,CONV_DIRECT_TWIN,CONV_STORE_TWIN` | **212/212** | 0 | 11 (SCALE f16/bf16/variants) | `tbo-inkling2-ops` |
+| `RMS_NORM,ROPE` | **771/771** (61 + 710) | 0 | 84 | `tbo-norms-rope` |
+| `CPY,SET_ROWS,GET_ROWS` | **1302/1302** (443 + 603 + 256) | 0 | 496 | `tbo-rows-cpy` |
+| `SOFT_MAX,ADD,SUB,MUL,DIV` | **872/872** (241 + 186 + 148 + 149 + 148) | 0 | 0 | `tbo-elemwise` |
+| `ARGSORT,TOP_K` | **635/641** (ARGSORT 101/101, TOP_K 534/540) | **6** (all `ordered=1`) | 0 | `tbo-sort` |
+| `MUL_MAT -p type_a=iq4_nl` | **140/140** | 0 | 0 | `tbo-mulmat-iq4nl` |
+| `MUL_MAT -p type_a=q8_0` | **326/328** | **2** (`big=1`) | 46 | `tbo-mulmat-q8` |
+| `MUL_MAT -p type_a=f16` | **385/385** | 0 | 106 | `tbo-mulmat-f16` |
+| `MUL_MAT_ID -p type_a=iq4_nl` | **135/135** | 0 | 0 | `tbo-mmid-iq4nl` |
+| `MUL_MAT_ID -p type_a=q8_0` | **204/204** | 0 | 0 | `tbo-mmid-q8_0` |
+| `MUL_MAT_ID -p type_a=q4_0` | **118/118** | 0 | 0 | `tbo-mmid-q4_0` |
+| `SSM_CONV` | **75/75** | 0 | 0 | `tbo-ssm-conv` |
+| `GLU` | — | — | — | `tbo-glu`: "no test case matches the filters" (no GLU test case in this tree; SITU is the Inkling FFN) |
+| `MUL_MAT_ID` (full) | timed out at 900 s (rc=137; 444 OK seen) | — | — | `tbo-mmid` (the full filter is > 15 min on B60, §11) |
+
+Per-op counts in `tbo-inkling2-ops` (212 OK): SITU 10, NORM_CLIP 8, SCALE 8 (+11 declined),
+DEPTH_MIX 44, LOOP_CONTROL 41, DYN_CONV_TWIN 9, CONV_DIRECT_TWIN 24, CONV_STORE_TWIN 23.
+(`DEPTH_MIX` 44 of the 89 printed lines are the tool's OK lines; 45 are the correctly-refused
+variants of §16.4. No FAIL.)
+
+**Every FAIL, and its pre-existing proof (`measured-here`, same window, base `tbo-base`
+`589ba230…`):**
+
+1. `FLASH_ATTN_EXT(hsk=256,hsv=256,nh=4,nr23=[6,1],kv=245760,type_K=q8_0,type_V=q4_0)`
+   nb=4 `ERR 0.000534165`, nb=5 `0.000534410`, nb=6 `0.000511379`, nb=7 `0.000523642` — all
+   against the `0.0005` bound. Base in the same window (`base-fa-245760`): **2/4 pass**, nb=6
+   `0.000515066` and nb=7 `0.000510362` FAIL. The candidate fails nb=4..7 (`cand-fa-245760`,
+   0/4). This is the documented bidirectional borderline family (§13.4, §17.2): every ERR in
+   both arms is `0.000510–0.000543` against a `0.000500` bound, the passing set flips between
+   arms and runs, and the base fails the same family. **Pre-existing / borderline, not a new
+   kernel defect.** The count (5106 vs 5107/5108 in §13.4/§17.2) is the same noise.
+2. `FLASH_ATTN_EXT(hkv=4,G=6,kv=131072,nb=6,hide=0,vfloor=1)` (FA_DEC27) `ERR 0.634736225` —
+   byte-identical on the base (`base-fa-dec27`: same `0.634736225`, nmse 0.635). **Pre-existing.**
+3. `TOP_K(type=f32, ordered=1)` ×6: `ne=[200058,7,1,1],k=256` (ties 0/1, cut 0/1),
+   `ne=[1000,4,1,1],k=1000` (ties 0/1), `ne=[4096,3,1,1],k=1024` (ties 1) — `ERR 1155–4000`
+   against a `1e-7` bound (values right, index order wrong for `ordered=1`; `ordered=0` passes).
+   Base (`base-topk-ordered`): **0/6, the same 6 cases** (`ERR 1226–3936`). **Pre-existing.**
+4. `MUL_MAT(type_a=q8_0, …, big=1)` ×2 (`n=1024`, `n=1025`): `SYCL0=-nan` vs CPU
+   `-13645846.0` / `-6286976.0` (the FP16-overflow of `to_fp16_sycl` + FP16 GEMM, §11.5).
+   Base (`base-mulmat-q8-big`): **0/2, the same two NaN cases**. **Pre-existing.**
+
+No new FAIL was found; item 1 is **PASS** (with the four pre-existing FAIL classes named).
+
+### 18.3 Item 2 — KL gate (`measured-here`)
+
+Tool: `tools/capture_vs_capture.py` (twin mode: `--baseline A B --candidate C --window 0`) against
+the CPU f32 reference `inkling-ref.kld` (sha `1d772ce3…`, PPL 2.6582). **Mask:** none — a plain-text
+corpus arm (`llama-perplexity --kl-divergence-base` over `corpus.txt`, sha `02bb47e3…`, 13,110,131 B)
+has no roles; the tool prints that note. **Window:** 0 of the capture (`-c 4096`; the reference is
+`n_ctx=4096`, `n_chunk=1`; the prefill captures are `--chunks 4`, window 0 is the first 4096-token
+chunk, same token ids as the reference's window 0). **Rows:** 2047 scored per arm (positions
+`n_ctx//2`..`n_ctx-2`). **Invocation (both arms):** `llama-perplexity -m <gguf> -f corpus.txt -c 4096
+-b <1|512> --chunks <1|4> -ngl 99 -ctk q8_0 -ctv q4_0 --kl-divergence-base <out>`; OpenCL arm with
+the unit's nine `GGML_OPENCL_*` switches and `ZE_AFFINITY_MASK=0`; SYCL arm with
+`ONEAPI_DEVICE_SELECTOR=level_zero:0 ZE_AFFINITY_MASK=0000:06:00.0 SYCL_UR_USE_LEVEL_ZERO_V2=0
+SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS=1` (the OpenCL switches are inert on the SYCL build).
+
+Captures (card host `arcint-sycl-491/captures/`): `ocl-decode-a.kld` and `ocl-decode-b.kld` sha
+`f519eed8e1ab35daa99fde5e54b5db38b0bf35edaffb79edf519484dad62f345` (byte-identical, 819,070,232 B);
+`sycl-decode.kld` sha `3124f48a561cc0c51f4b9e841a022414917d7c052dca36f65a301c125a05c779`;
+`ocl-prefill.kld` / `ocl-prefill-b.kld` sha
+`5bf5f6722ba08651f79b4b105b918aec51f1186f35d1aa62422aacd79f470d26` (byte-identical,
+3,276,280,868 B); `sycl-prefill.kld` sha `1bd23f9558fba3467c7e9c7223e03f0e9421959b7c10f36adb3d10e0b4c000fe`.
+Reports: `arcint-sycl-491/reports/kl-decode.txt`, `kl-prefill.txt`, `kl-red.txt`.
+
+| Shape | Ref PPL | OpenCL twin (two runs, spread) | SYCL candidate | Diff (SYCL − twin) | Bar (`<= +0.03 nats`, `<= 1.0 pt`) |
+|---|---:|---|---|---|---|
+| Decode `-b 1 --chunks 1` | 2.6582 | PPL 2.6665, mean KL **0.0112** (0.0112 / 0.0112, spread 0.0000), argmax **0.9722** (spread 0.0000), 2047 rows | PPL 2.6615, mean KL **0.0100** (median 0.0006, max 0.444), argmax **0.9697**, 2047 rows | KL **−0.0012**, argmax **−0.0024** | **PASS** (mean KL at most +0.03 worse: pass; argmax at most 1 pt below: pass) |
+| Prefill `-b 512 --chunks 4` | 2.6582 | PPL 2.1575 (4 chunks), mean KL **0.0105** (0.0105 / 0.0105, spread 0.0000), argmax **0.9712** (spread 0.0000), 2047 rows | PPL 2.1520, mean KL **0.0102** (median 0.0007, max 1.322), argmax **0.9726**, 2047 rows | KL **−0.0003**, argmax **+0.0015** | **PASS** |
+
+Both arms are **outside the twin's floor** in the tool's wording, because the two OpenCL twin runs
+are byte-identical (spread 0.0000 — the OpenCL kernels are deterministic); the candidate's mean KL
+is *lower* than the twin on both shapes and its argmax is within 0.24 pt. The answer-level bar is
+the verdict and it passes on both shapes. **`-b 1024` was not run** (the 1d shape is `-b 512`; a
+`-b 1024` capture pair would be a separate shape and was not taken).
+
+**Red case (`measured-here`, `reports/kl-red.txt`):** a synthetic 64×100 capture pair (ref = twin,
+candidate with one token moved +8.0): floor 0.0000, candidate mean KL 2.8346, argmax 0.0000, bar
+line `-> FAIL`. The tool can fail.
+
+**Verdict: KL gate PASS.**
+
+### 18.4 Item 3 — Answer-quality gate: **FAIL** (`measured-here`)
+
+Harness: the card host's `answers_driver.py` + `gate_served.py` (the same scripts the §5.4 MVP 1d
+battery and the 197 windows used), `aufgabe.txt` sha
+`233ad0c1c6c62602b722766351ddff982244ece6344e66fa9f6605619128911b`, `pruefstand.lua` sha
+`0a5a21aa11a7c308f9f813dc8accf1c4a754e0dffe751bcafe26af2d8f90cfdf`, `lua5.4 pruefstand.lua <answer>`;
+`old` = `/usr/bin/arcint` (`9dae38d8…`), `new` = the SYCL candidate (`494b1a6c…`), one process per
+run, strict old/new alternation (`seq=1..20`), 10 distinct shared seeds **101..110**, `--cap 4000`,
+`--effort none --think-budget 1` (the served template's reasoning switch), greedy (`temperature 0`),
+served unit flags read from `arcint-inkling.service`. Decision:
+`tests/acceptance/answers.py --rows arcint-sycl-491/answers/run/answers-inkling.tsv --label
+inkling2-mini`.
+
+```
+seq arm run seed cases
+1 old 1 101 10    2 new 1 101 0
+3 old 2 102 10    4 new 2 102 0
+5 old 3 103 10    6 new 3 103 0
+7 old 4 104 10    8 new 4 104 0
+9 old 5 105 10   10 new 5 105 0
+11 old 6 106 10  12 new 6 106 0
+13 old 7 107 10  14 new 7 107 0
+15 old 8 108 10  16 new 8 108 0
+17 old 9 109 10  18 new 9 109 0
+19 old 10 110 10 20 new 10 110 0
+```
+
+`old: 10 runs, 10 perfect (10/10), mean 10.00 of 10 cases a run`; `new: 10 runs, 0 perfect, mean
+0.00`. One-sided Fisher: **p = 0.000005 (exact 1/184756)**, bar p < 0.05 → **`ANSWERS FAIL
+(inkling2-mini)`** (exit 1). rows.tsv: `arcint-sycl-491/answers/run/answers-inkling.tsv`; verdict:
+`answers/run/answers-verdict.txt`.
+
+**Root cause (`measured-here`, same window, hand probes):** on the same task and seed the SYCL
+arm's greedy completion spends the whole cap inside the reasoning block and returns **empty
+`content`** (`best_block("")` = `""` → 0/10); the OpenCL arm closes the block at ~3,597 tokens and
+returns the Lua code (1,327 chars, 10/10). Measured on the served config: SYCL `max_tokens=4000`
+→ `finish=length`, `content` 0 chars, `reasoning_content` 9,396 chars, 4,000 completion tokens;
+SYCL `max_tokens=12000` → `finish=length`, `content` 0, reasoning 18,828 chars, 12,000 tokens;
+SYCL `max_tokens=6000` with **no** `think_budget` → `finish=length`, content 0, reasoning 22,994
+chars, 6,000 tokens (it never closes the block). OpenCL `max_tokens=4000` → `finish=stop`,
+content 1,327 chars, reasoning 9,401 chars, 3,597 tokens. The two arms' greedy reasoning traces
+diverge at **character 587** of the trace (both arms are greedy, temperature 0; the SYCL trace
+enters a repetition loop — `Text = "a,b\n\n\n\n…"` — and never emits the closer). The sampler log
+shows the forced think-budget closer fires on **both** arms (`think-budget: the thinking budget
+reached its budget (0 left); the think-block's closer is forced as the next token`, `thinking
+budget: closed 1`), so the empty content is the model's own trace diverging on the SYCL kernels,
+not a missing switch. A control probe ("What is 2+2? Answer with one word.", 80 tokens) answers
+identically on both arms (`4`). **This is a genuine answer-level FAIL on the candidate and is the
+primary reason the gate fails.**
+
+### 18.5 Item 4 — Needle 44k / 131k on the served config (`measured-here`)
+
+The §5.4 served check (`gate_served.py inkling <bin> --unit arcint-inkling --needle-tokens N
+--needle-answer-tokens 1024 --reasoning-effort none --think-budget 1 --capital-tokens 512`,
+`--assets corpus.txt`), the same probe the 197 windows ran. Prompt fitted with the serve's own
+tokenizer; needle is `VIOLET-HARBOR-42`; the `prefill` metric is the serve's own slot line.
+
+| Needle | Arm | prompt tokens (fitted) | needle found | prefill | peak VRAM / GTT | leg |
+|---|---|---:|---|---:|---|---|
+| 44k | SYCL | 44,021 (44,008 fitted @ 3.048 c/t) | **yes** (`'VIOLET-HARBOR-42'`) | **135.4 t/s** (325.17 s) | 24,032 / 1,927 MiB | `needle-44k-sycl` |
+| 44k | OpenCL | 44,021 | **yes** | **1023.2 t/s** | 24,189 / 308 MiB | `needle-44k-ocl` |
+| 131k | SYCL | 131,041 (131,028 fitted @ 2.894 c/t) | **yes** | **57.0 t/s** (2299.29 s) | 24,031 / 1,927 MiB | `needle-131k-sycl` |
+| 131k | OpenCL | 131,041 | **yes** | **659.3 t/s** | 24,205 / 412 MiB | `needle-131k-ocl` |
+
+Both needles pass on both arms (the needle string is in the answer). **Verdict: PASS**; the prefill
+rate is the throughput gap of item 5 (SYCL 0.132× / 0.086× of OpenCL). Each SYCL needle leg's
+server log carries one `DOWNGRADE src=sycl op=FLASH_ATTN_EXT type_k=q8_0 hsk=128 path=tile
+reason=onednn-declined` (the TILE kernel runs on the card; see 18.6).
+
+### 18.6 Item 5 — Throughput and residency, paired (`measured-here`)
+
+Served config on both arms: `--n-ctx 262144 --llama-swa-window --prefill-ubatch 1024 --llama-kv
+q8_0:q4_0 --tool-grammar --llama-dflash-gguf <drafter> --llama-dflash 3 --llama-dflash-shortlist
+512 --llama-copy-lookup 6 --temp 1.0 --top-k 50 --top-p 1.0 --min-p 0 --queue-timeout 30`, B60
+`8086:e211`; `bench.py` (warmup / pp693 / pp4k / tg_d0 / pp32k / tg32k), 2 s port-anchored
+sampler (`vram0` + `gtt`), 4 GiB `MemAvailable` watchdog, same window (legs `bench-ocl-262k`,
+`bench-sycl-262k`).
+
+| Metric | OpenCL `2.0.1-1` (`9dae38d8`) | SYCL candidate (`494b1a6c`) | Ratio |
+|---|---:|---:|---:|
+| Warm load to `/health` | 12 s | **8 s** (`arcint.log`: in 7.3 s) | 1.5× faster |
+| pp693 (828 tok) | 1128.3 t/s (0.734 s) | 403.6 t/s (2.052 s) | **0.358×** |
+| pp4k (4,554 tok) | 1260.3 t/s (3.614 s) | 342.1 t/s (13.313 s) | **0.271×** |
+| pp32k (36,519 tok) | 1070.3 t/s (34.121 s) | 154.5 t/s (236.420 s) | **0.144×** |
+| tg d0 (128 tok) | 38.5 t/s (3.325 s; draft accept 26.8 % 57/213) | 22.4 t/s (5.710 s; 28.6 % 59/206) | **0.582×** |
+| tg32k (128 tok @ 36.5k) | 33.8 t/s (3.790 s; accept 34.8 % 65/187) | 16.6 t/s (7.712 s; 39.4 % 69/175) | **0.491×** |
+| Peak `vram0` | 24,188 MiB | 24,034 MiB | — |
+| Peak `gtt` | 308 MiB | 1,927 MiB | — |
+| GTT eviction (2 s sampler) | 0 (flat) | **0** (137 samples, 0 drops; flat at 1,927 MiB after load) | — |
+| `/props` `downgrades` at boot | `[]` | **`[]`** | — |
+| `/props` `downgrades` after the bench | `[]` | 1 key: `src=sycl op=FLASH_ATTN_EXT type_k=q8_0 hsk=128 path=tile reason=onednn-declined` ×2,016 | — |
+
+**Throughput verdict: FAIL.** Every paired metric is far beyond the ≤ 5 % bar: the candidate is
+0.14–0.58× of OpenCL 2.0.1-1 (prefill −64 % to −86 %, decode −42 % to −51 %). Warm load is
+faster. The DSpark acceptance rate is comparable (28.6 % vs 26.8 % at d0; 39.4 % vs 34.8 % at
+32k).
+
+**Downgrades note (measured-here):** the boot leg's `/props` is `downgrades: []` (the gate's
+expectation holds at boot). After traffic `/props` carries one key,
+`src=sycl op=FLASH_ATTN_EXT type_k=q8_0 hsk=128 path=tile reason=onednn-declined` (count 2,016
+after the bench): oneDNN declines the quantized-KV op and the dispatcher runs the SYCL **TILE**
+kernel on the card — a SYCL path, not a CPU placement (the server log line is `path=tile
+reason=onednn-declined`, and the 44k/131k needle legs show the same single key). It is not one of
+the four CPU declines of §11.4 (those are gone: no `NORM_CLIP`, `GLU`, `DEPTH_MIX`,
+`FLASH_ATTN_EXT path=cpu` keys; `checkpoints: on`).
+
+**262,144 + DSpark boot (`measured-here`, leg `boot-491-262k-dspark`):** **loads** without
+`--llama-allow-spill` — `loaded=1 after 8 s` (the log's own figure: `in 7.3 s`), spill guard
+`weights 16331 + context 3556 + compute 1851 + draft/head 2031 + other 40 + margin 422 = 24231 MiB
+of 24480 (99.0 %)`, verdict `fits=true`, peak `vram0 21,828 MiB`, peak `gtt 1,741 MiB`, `/props`
+`downgrades: []`, `checkpoints: on`, `dflash: enabled, drafts 6`. Against §17's 0720 measurement
+(24,254 MiB / 10 s, compute 1,874 MiB): the compute buffer is 23 MiB smaller (1,851) and the load
+is 8 s. The §13.5 DSpark-at-262144 negative is fixed. No GTT eviction.
+
+### 18.7 Dispositions (evidence class on every row)
+
+| Finding | Evidence class |
+|---|---|
+| `test-backend-ops` FAILs are the four pre-existing classes (FA `hsk=256 kv=245760 q8_0:q4_0` borderline, FA_DEC27, TOP_K `ordered=1`, MUL_MAT q8_0 `big=1` NaN); the base binary fails the same cases | `measured-here` (base `tbo-base` legs `base-fa-245760`, `base-fa-dec27`, `base-topk-ordered`, `base-mulmat-q8-big`) |
+| `FLASH_ATTN_EXT hsk=128` (served shape) 940/940, `q8_0:q4_0` 159/162 (3 borderline), Inkling-2 ops 212/212, SSM_CONV 75/75, norms/rope/rows/elemwise 2945/2945, MUL_MAT iq4_nl 140/140, MUL_MAT_ID iq4_nl/q8_0/q4_0 457/457 | `measured-here` (`tbo-*` legs) |
+| KL passes the answer-level bar on both shapes: decode −0.0012 nats / −0.0024 argmax, prefill −0.0003 / +0.0015; twin floor 0.0112 / 0.0105 (spread 0.0000, byte-identical twin runs) | `measured-here` (`reports/kl-decode.txt`, `kl-prefill.txt`) |
+| The KL tool can fail (synthetic candidate: mean KL 2.8346, argmax 0.0000 → bar FAIL) | `measured-here` (`reports/kl-red.txt`) |
+| **Answer gate FAILS**: SYCL 0/10 perfect, OpenCL 10/10, Fisher p = 0.000005 | `measured-here` (`answers/run/answers-inkling.tsv`) |
+| The answer failure's root cause is the SYCL arm's greedy reasoning trace diverging at char 587 and looping inside the think block until the cap (empty `content`); the forced think-budget closer fires on both arms | `measured-here` (hand probes, same window: cap 4000/6000/12000, think_budget 0/1; control "2+2" identical on both) |
+| Needles 44k and 131k pass on both arms; SYCL prefill 135.4 / 57.0 t/s vs OpenCL 1023.2 / 659.3 | `measured-here` (`needle-*` legs) |
+| **Throughput FAILS**: SYCL 0.144–0.582× of OpenCL across pp693/pp4k/pp32k/tg d0/tg32k; warm load 8 s vs 12 s | `measured-here` (`bench-ocl-262k`, `bench-sycl-262k`) |
+| 262,144 + DSpark boots without spill: 24,231 MiB (99.0 %), 8 s, 21,828 MiB VRAM, 1,741 MiB GTT, 0 eviction, `checkpoints: on`, `/props` downgrades `[]` at boot | `measured-here` (`boot-491-262k-dspark`) |
+| `/props` after traffic carries one SYCL-path key (`FLASH_ATTN_EXT … path=tile reason=onednn-declined`), not a CPU decline | `measured-here` (`props-after.json`, server logs) |
+| DSpark acceptance is backend-independent (28.6 % vs 26.8 % at d0; 39.4 % vs 34.8 % at 32k) | `measured-here` |
+
+### 18.8 What is left (hand-off to the coordinator)
+
+- **The answer-gate FAIL (primary blocker).** The candidate's greedy trace diverges from OpenCL
+  and loops in the thinking block (empty content, 0/10). This is a candidate defect at the answer
+  level; the logit-fidelity gate passes, so the divergence is in the long-horizon greedy trace,
+  not in a per-token KL breach. It needs a kernel/arithmetic review (the divergence point is
+  character 587 of the trace) — not fixable in this gate task.
+- **The throughput gap** (0.14–0.58× of OpenCL) is the general kernel-efficiency gap of §13.8
+  (MUL_MAT, MUL_MAT_ID, FA, GET_ROWS), unchanged by this gate.
+- **`-b 1024`** was not captured (the 1d shape is `-b 512`); a separate prefill shape if wanted.
+- `MUL_MAT_ID` full filter exceeds 15 min on B60 (timeout 900 s); the per-type legs cover the
+  served types (iq4_nl, q8_0, q4_0).
+- The 0708 base binary used for the pre-existing proofs is `tbo-base` (`589ba230…`, §13's base);
+  a fresh build of the pre-`0709` tree was not made in this window.
+- Card host leg root for every path named above: `arcint-sycl-491/` (legs `legs/*`, captures
+  `captures/*.kld`, reports `reports/*.txt`, answers `answers/run/`).
+- The teardown trap held: every sweep anchored on the leg's own port or binary path; both served
+  units verified `loaded:true` after every leg (:8079 inkling, :8092 qwen4).
