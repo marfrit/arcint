@@ -41,17 +41,17 @@ inline bool swa_window_trim_complete(int n_swa, long long pos_min, size_t common
 // offset and ggml_new_tensor_impl folds the view's offset into tensor->data), and
 // CMakeLists.txt verifies both halves of that at configure; a SYCL build against
 // a tree that changes either one keeps 1.8.1's refusal.
-// `on_opencl`: the model runs on a GPU backend that takes this path (the OpenCL
-// device the build picked; a SYCL start passes its device too and the
-// `view_writes` argument decides); `k_q4q8` / `v_q4q8`: the K / V cache type is
+// `on_gpu`: the model runs on a GPU backend that takes this path (the device the
+// build picked — OpenCL or SYCL; the `view_writes` argument decides whether that
+// backend's llama.cpp carries the view write); `k_q4q8` / `v_q4q8`: the K / V cache type is
 // q8_0 or q4_0; `view_writes`: the llama.cpp tree the binary was built against
 // writes through a q8_0 / q4_0 view (found at configure,
 // ARCINT_LLAMA_KV_VIEW_WRITES: the OpenCL 0209 marker, or the SYCL byte-copy and
 // folded view_offs check; the recipe builds the whole series, so a release always
 // does). A build against a tree without it keeps 1.8.1's refusal instead of
 // restoring wrong cells.
-inline bool swa_ckpt_restore_refused(int n_swa, bool on_opencl, bool k_q4q8, bool v_q4q8, bool view_writes) {
-    return n_swa > 0 && on_opencl && (k_q4q8 || v_q4q8) && !view_writes;
+inline bool swa_ckpt_restore_refused(int n_swa, bool on_gpu, bool k_q4q8, bool v_q4q8, bool view_writes) {
+    return n_swa > 0 && on_gpu && (k_q4q8 || v_q4q8) && !view_writes;
 }
 
 // /props `checkpoints`: "on", "off", or "off: <reason>" for the refusal above (a build

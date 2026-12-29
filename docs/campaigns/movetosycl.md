@@ -1316,8 +1316,11 @@ GPU after the graph builder reset it.
 `291151eb`); the record commit is this one. Numbering note: §15 (MVP 3) and §16 (MVP 2c-B) already
 exist on `movetosycl`, so this entry takes the next free number, §17.** Patches `0720`, `0722`
 (0721 is the arcint-side 0209 gate — CMake + sources, no llama.cpp patch; 0730 stays #493's).
-`EXPECTED_PATCHES` 451 → 453; the series applies zero-fuzz on a fresh `74e7f44` extract
-(453/453, `zerofuzz-496`).
+`EXPECTED_PATCHES` 451 → 453 on the worker branch (→ 456 on `movetosycl` after the rebase onto
+§15/§16's 454 patches); the series applies zero-fuzz on a fresh `74e7f44` extract (453/453 on the
+branch, 456/456 on `movetosycl`). Integration note: cherry-picked onto `movetosycl` as
+`dfaea9a5` (0209 gate), `f57cd9ab` (0722), `58c508d2` (0720), `35af7094` (§17), `9711f28e` (review
+fixes).
 
 ### 17.1 The compute-buffer bloat: where the +1,033 MiB came from (`measured-here`)
 

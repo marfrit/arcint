@@ -23,9 +23,11 @@ Two changes:
    change which triples run on the device: every triple the dispatch
    table handles is accepted, including the two new branches.
 
-The 12-triple table also records the F8_E4M3 + F32 -> F8_E4M3 branch
+The 10-triple table also records the F8_E4M3 + F32 -> F8_E4M3 branch
 the dispatch already had and that supports_op's unconditional return
-had been covering.
+had been covering, and the two GGML_SYCL_HAS_BF16-guarded BF16 triples
+(the gate and the dispatch test the same guard, so the gate can never
+accept a triple the dispatch does not compile).
 
 Measured on the B60 (8086:e211) SYCL0, test-backend-ops:
   ADD  186/186 passed (before: 167 OK then abort at binbcast.cpp:319)

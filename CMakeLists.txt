@@ -380,10 +380,12 @@ if(ARCINT_LLAMA)
     # ggml-sycl.cpp and the folded view offset in ggml.c. A tree that changes either one (a set_tensor
     # that branches on the type, a view that keeps its offset in view_offs alone) turns the define off
     # and the q8_0 / q4_0 sliding-window checkpoints stay refused (core/swa_window.h, 1.8.1's rule).
+    # the regexes are anchored to a line start: a comment that quoted the pattern would otherwise
+    # set the define (fail-open)
     file(STRINGS "${ARCINT_LLAMA_DIR}/ggml/src/ggml-sycl/ggml-sycl.cpp" ARCINT_LLAMA_0209_SYCL_WRITE
-         REGEX "char \\*[ \\t]+dst[ \\t]+=[ \\t]+\\(char \\*\\) tensor->data \\+ offset" LIMIT_COUNT 1)
+         REGEX "^[ \\t]*char \\*[ \\t]+dst[ \\t]+=[ \\t]+\\(char \\*\\) tensor->data \\+ offset" LIMIT_COUNT 1)
     file(STRINGS "${ARCINT_LLAMA_DIR}/ggml/src/ggml.c" ARCINT_LLAMA_0209_VIEW_OFFS
-         REGEX "data = \\(char \\*\\) data \\+ view_offs" LIMIT_COUNT 1)
+         REGEX "^[ \\t]*data = \\(char \\*\\) data \\+ view_offs" LIMIT_COUNT 1)
     # the scans are configure steps: a tree that changes under an existing build directory must re-run them
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
                  "${ARCINT_LLAMA_DIR}/ggml/src/ggml-sycl/ggml-sycl.cpp" "${ARCINT_LLAMA_DIR}/ggml/src/ggml.c")

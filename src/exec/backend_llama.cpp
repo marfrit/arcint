@@ -1719,8 +1719,9 @@ public:
         if (const std::string no = checkpoints_refusal(cfg.llama_checkpoints_asked, can_snapshot, a); !no.empty())
             throw std::runtime_error(no);
         ckpt_on_   = ckpt_max_ > 0 && can_snapshot;
-        // a q8_0 / q4_0 K/V restore of sliding-window cells writes no bytes on OpenCL
-        // without contrib/llama.cpp 0209 (core/swa_window.h); a binary built against a
+        // a q8_0 / q4_0 K/V restore of sliding-window cells writes no bytes on a GPU
+        // backend whose llama.cpp lacks the view write (OpenCL without 0209; SYCL if
+        // either half of its check fails — core/swa_window.h); a binary built against a
         // llama.cpp tree without the view-write path keeps 1.8.1's refusal: no
         // checkpoints, and the prompt is re-read where it would have resumed. The llama
         // engine runs on the device it picked (devs_, the build's one GPU backend); the
