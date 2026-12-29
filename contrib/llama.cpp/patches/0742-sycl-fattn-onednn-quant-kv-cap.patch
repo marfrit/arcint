@@ -1,0 +1,210 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Tue, 29 Dec 2026 13:45:00 +0100
+Subject: [PATCH] sycl: 0742 - cap oneDNN FA quantized-KV staging; decline its reservation for decode-only graphs (TQ #495)
+
+The SYCL FLASH_ATTN_EXT reservation (ggml_sycl_fattn_get_extra in fattn.cpp)
+asks ggml_sycl_flash_attn_ext_onednn_supported with use_shape_limit=false and,
+when the answer is yes and the KV cache is not bound in place (every non-F16
+type), reserves a dense F16 staging copy of the whole cache (need_K = k_nelem,
+need_V = v_nelem). Two consequences at the served 262144-context MTP 5 config
+(Qwen3.8-27B Q4_K_M, q8_0 K / q4_0 V, Arc Pro B60 8086:e211), both measured
+on the 0720 build (measured-here, TQ #495b):
+
+ - the MTP draft graph (Q <= 6) reserved 1048 MiB of staging for a kernel that
+   can never execute on it: the launch declines oneDNN below
+   GGML_SYCL_FA_ONEDNN_MIN_Q = 32 (use_shape_limit=true), but the reservation
+   asked with the shape limit off, so the two disagreed (draft/head 1952 MiB
+   against the OpenCL reference's 904 MiB);
+ - the main graph's prefill nodes reserved 994 MiB of staging with no byte cap
+   (GGML_SYCL_FA_ONEDNN_MAX_KV is a length cap, default 0 = unlimited), pushing
+   the guard to 26254 MiB of the card's 24480 MiB (107.2 %): start refused.
+   With --llama-allow-spill 2 the start ran but spilled 1.7 GiB to GTT and
+   decoded at 0.2 t/s (GTT peak 17599 MiB).
+
+The 0720 fix (TILE reads q8_0 / q4_0 in-kernel) cut the TILE branch's own
+staging (DSpark@262144: 2901 -> 1874 MiB) but not this reservation: that model
+carries no indexed bias, so its FA nodes take the oneDNN branch, which reserved
+on its own terms.
+
+The reservation side and the launch side now ask the same question:
+
+ - ggml_sycl_fattn_get_extra declines oneDNN for graphs whose Q is below
+   GGML_SYCL_FA_ONEDNN_MIN_Q; the define moves to fattn-onednn.hpp so one
+   constant serves both sides. The oneDNN-only Q/out/scale scratch is declined
+   with it (the TILE and native paths never read it - proven by the A/B leg
+   below, where every graph was declined that way and the full bench +
+   multiturn passed).
+ - ggml_sycl_flash_attn_ext_onednn_supported declines a cache it cannot bind
+   in place when the dense F16 staging copy would exceed
+   GGML_SYCL_FA_ONEDNN_MAX_STAGING_MB (new, default 512 MiB per node,
+   0 = unlimited = the pre-0742 behaviour). A declined graph routes to the
+   direct-TILE kernel (0720), which reads q8_0 / q4_0 K/V from the cache with
+   no staging at all. An F16 cache binds in place (ggml_sycl_fattn_onednn_binds_kv)
+   and never reaches the cap.
+
+Cap derivation (code arithmetic over 0720's measured per-node staging):
+staging = (K + V) F16 = 2 * n_kv * H * d bytes a node. At 262144 with
+H * d = 1024 that is 1024 MiB (0720 measured "1024 MiB per global-layer
+node") -> declined -> direct TILE, zero staging. The Cydonia 24B shape at 98k
+with q8_0 KV - the shape 0702 keeps on oneDNN (667 us/layer, 1.67x faster
+than OpenCL dpas2) - is 384 MiB a node -> kept. 512 MiB separates the two
+with margin; the 256 MiB the TQ #495b steer suggested would decline Cydonia
+too (recorded deviation, arithmetic above). The Cydonia figure is derived,
+not re-measured: no Cydonia model is on the card host.
+
+Measured on the B60 (8086:e211), served config, same window (measured-here,
+TQ #495b legs agent-mtp-sycl-0720-onednn0 / agent-mtp-sycl-0742):
+
+  0720 + GGML_SYCL_FA_ONEDNN=0 (A/B): guard 24212 MiB (98.9 %) start fits;
+    compute 398 MiB, draft/head 904 MiB; pp4k 723.7 t/s, pp32k 681.8 t/s,
+    tg d0 52.0 t/s, accept 43.6 % (48/110); load 56.9 s; peak VRAM/GTT not
+    sampled (the leg's sampler anchored on the binary copy, not the wrapper's
+    exec path - recorded deviation).
+  0742 build, DEFAULT env (no GGML_SYCL_FA_ONEDNN, no --llama-allow-spill,
+    default BMG check): guard 24212 MiB (98.9 %) start fits - the identical
+    breakdown; pp4k 798.2 t/s, pp32k 723.3 t/s, tg d0 53.9 t/s, accept
+    45.7 % (48/105, the OpenCL reference's accept numbers); tg32k 15.9 t/s
+    against OpenCL's 29.0 (the deep-context decode gap is a TILE-kernel
+    property, not a staging one); multiturn checkpoint resume passes;
+    /props downgrades [] and checkpoints on; load 8.3 s warm; peak VRAM
+    24295 MiB, GTT 919 MiB (the by-design host buffers, 978 MiB, not counted
+    in the guard), RSS 16546 MiB. Binary sha256
+    0cd98a398e2a1f2276c49749bcfcacab5d48297fcb94125054f77fd04d619845, built
+    from the arcint tree at f124a9823cf8ce45f8fd01212ebf8115bfb1f98a with
+    this patch applied in the build tree.
+
+OpenCL 2.0.1-1 paired reference (same card, same config): 24356 MiB (99.5 %)
+fits, pp4k 784.1 t/s, pp32k 700.6 t/s, tg d0 48.6 t/s, accept 45.7 % (48/105).
+0742's prefill meets or exceeds it; deep decode (tg32k) does not - a follow-up
+kernel question (Xe2 DPAS quantized-KV decode), not a capacity one.
+
+Co-Authored-By: pi qwen4-35b-a3b <noreply@example.invalid>
+--- ggml/src/ggml-sycl/common.hpp       |  1 +
+ ggml/src/ggml-sycl/fattn-onednn.cpp | 28 +++++++++++++++++++++++++---
+ ggml/src/ggml-sycl/fattn-onednn.hpp |  5 +++++
+ ggml/src/ggml-sycl/fattn.cpp        |  9 +++++++--
+ ggml/src/ggml-sycl/ggml-sycl.cpp    |  3 +++
+ 5 files changed, 41 insertions(+), 5 deletions(-)
+
+diff --git a/ggml/src/ggml-sycl/common.hpp b/ggml/src/ggml-sycl/common.hpp
+index 76f8bcd..7275bda 100644
+--- a/ggml/src/ggml-sycl/common.hpp
++++ b/ggml/src/ggml-sycl/common.hpp
+@@ -174,6 +174,7 @@ extern int g_ggml_sycl_enable_flash_attention;
+ extern int g_ggml_sycl_dev2dev_memcpy;
+ extern int g_ggml_sycl_fa_onednn;
+ extern int g_ggml_sycl_fa_onednn_max_kv;
++extern int g_ggml_sycl_fa_onednn_max_staging_mb;
+ extern int g_ggml_sycl_enable_mkl_fa;
+ extern int g_ggml_sycl_fa_dpas;
+ extern int g_ggml_sycl_memtrace;
+diff --git a/ggml/src/ggml-sycl/fattn-onednn.cpp b/ggml/src/ggml-sycl/fattn-onednn.cpp
+index 0e28193..2f05408 100644
+--- a/ggml/src/ggml-sycl/fattn-onednn.cpp
++++ b/ggml/src/ggml-sycl/fattn-onednn.cpp
+@@ -12,9 +12,6 @@
+ #include "fattn-tile.hpp"
+ #include "convert.hpp"
+ 
+-// set minimum query length to treat as prefill (32)
+-#define GGML_SYCL_FA_ONEDNN_MIN_Q 32
+-
+ bool ggml_sycl_fattn_onednn_binds_kv(const ggml_tensor * K, const ggml_tensor * V) {
+     if (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) {
+         return false;
+@@ -93,6 +90,31 @@ bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use
+     if (g_ggml_sycl_fa_onednn_max_kv > 0 && n_kv > g_ggml_sycl_fa_onednn_max_kv) {
+         return false;
+     }
++    // 0742: a KV cache oneDNN cannot bind in place (every non-F16 type, and F16 with
++    // unbindable strides) needs a dense F16 staging copy of it. Past
++    // GGML_SYCL_FA_ONEDNN_MAX_STAGING_MB that copy is not worth the VRAM it reserves:
++    // decline, so the graph routes to the direct-TILE kernel (0720), which reads
++    // q8_0 / q4_0 K/V from the cache with no staging at all. The reservation side
++    // (ggml_sycl_fattn_get_extra) asks the same question through this predicate, so
++    // reservation and launch cannot disagree. 0 = no cap (the pre-0742 behaviour).
++    if (g_ggml_sycl_fa_onednn_max_staging_mb > 0 && !ggml_sycl_fattn_onednn_binds_kv(K, V)) {
++        size_t k_nelem = (size_t) ggml_nelements(K);
++        size_t v_nelem = (size_t) ggml_nelements(V);
++        if (kv_rows) {
++            const size_t k_gather = (size_t) K->ne[0] * kv_rows->ne[0] * K->ne[2];
++            const size_t v_gather = (size_t) V->ne[0] * kv_rows->ne[0] * V->ne[2];
++            if (k_gather > k_nelem) {
++                k_nelem = k_gather;
++            }
++            if (v_gather > v_nelem) {
++                v_nelem = v_gather;
++            }
++        }
++        if ((k_nelem + v_nelem) * sizeof(sycl::half) >
++                ((size_t) g_ggml_sycl_fa_onednn_max_staging_mb << 20)) {
++            return false;
++        }
++    }
+     // buffer sizing only: a later ubatch can hold the queries of all slices in one slice
+     const bool any_slices = kv_rows && !use_shape_limit && Q->ne[1] >= GGML_SYCL_FA_ONEDNN_MIN_Q;
+     // gate for the following cases
+diff --git a/ggml/src/ggml-sycl/fattn-onednn.hpp b/ggml/src/ggml-sycl/fattn-onednn.hpp
+index 4756b24..e870876 100644
+--- a/ggml/src/ggml-sycl/fattn-onednn.hpp
++++ b/ggml/src/ggml-sycl/fattn-onednn.hpp
+@@ -3,6 +3,11 @@
+ 
+ #include "common.hpp"
+ 
++// set minimum query length to treat as prefill (32). Shared with the reservation side
++// (ggml_sycl_fattn_get_extra in fattn.cpp) so a graph the launch declines as decode-only
++// is also declined for staging reservation (0742).
++#define GGML_SYCL_FA_ONEDNN_MIN_Q 32
++
+ // Static-only check: fused-XMX oneDNN Graph SDPA path==flash-attn op
+ // (f16 KV, no softcap/ALiBi, single stream, tuned head_dim, prefill-sized q.)
+ bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use_shape_limit = true);
+diff --git a/ggml/src/ggml-sycl/fattn.cpp b/ggml/src/ggml-sycl/fattn.cpp
+index 79e16dd..4164664 100644
+--- a/ggml/src/ggml-sycl/fattn.cpp
++++ b/ggml/src/ggml-sycl/fattn.cpp
+@@ -588,8 +588,13 @@ ggml_sycl_fattn_extra ggml_sycl_fattn_get_extra(const ggml_tensor * dst) {
+     const int64_t H = Q->ne[2];
+     const int64_t q = Q->ne[1] * Q->ne[3];
+ 
+-    // calculate the worst-case memory consumption across all kernels
+-    const bool onednn_supported = (!dst->src[5] || ggml_sycl_fattn_can_gather_kv(K, V)) &&
++    // calculate the worst-case memory consumption across all kernels.
++    // 0742: a graph whose Q is shorter than GGML_SYCL_FA_ONEDNN_MIN_Q can never run
++    // oneDNN SDPA - the launch declines decode-only graphs - so its staging must not
++    // be reserved here either. At the served 262144 config the MTP draft graph
++    // (Q <= 6) reserved 1048 MiB of F16 staging for a kernel that could not execute.
++    const bool onednn_supported = Q->ne[1] >= GGML_SYCL_FA_ONEDNN_MIN_Q &&
++        (!dst->src[5] || ggml_sycl_fattn_can_gather_kv(K, V)) &&
+         ggml_sycl_flash_attn_ext_onednn_supported(dst, /* use_shape_limit */ false);
+ 
+     // the TILE kernel reads q8_0 / q4_0 K/V straight from the cache (no F16 staging
+diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
+index 32adf35..1f8fe2a 100644
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -152,6 +152,7 @@ int g_ggml_sycl_enable_graph = 0;
+ int g_ggml_sycl_enable_dnn = 1;
+ int g_ggml_sycl_fa_onednn = 1;
+ int g_ggml_sycl_fa_onednn_max_kv = 0;
++int g_ggml_sycl_fa_onednn_max_staging_mb = 512;
+ int g_ggml_sycl_enable_mkl_fa = 1;
+ int g_ggml_sycl_fa_dpas = 1;
+ int g_ggml_sycl_memtrace = 0;
+@@ -496,6 +497,7 @@ static void ggml_check_sycl() try {
+         g_ggml_sycl_enable_dnn = ggml_sycl_get_env("GGML_SYCL_ENABLE_DNN", 1);
+         g_ggml_sycl_fa_onednn = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN", 1);
+         g_ggml_sycl_fa_onednn_max_kv = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN_MAX_KV", 0);
++        g_ggml_sycl_fa_onednn_max_staging_mb = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN_MAX_STAGING_MB", 512);
+         g_ggml_sycl_enable_mkl_fa = ggml_sycl_get_env("GGML_SYCL_ENABLE_MKL_FA", 1);
+         g_ggml_sycl_fa_dpas = ggml_sycl_get_env("GGML_SYCL_FA_DPAS", 1);
+         g_ggml_sycl_memtrace = ggml_sycl_get_env("GGML_SYCL_MEMTRACE", 0);
+@@ -640,6 +642,7 @@ static void ggml_check_sycl() try {
+         GGML_LOG_INFO("  GGML_SYCL_FA_ONEDNN: %d\n", g_ggml_sycl_fa_onednn);
+ #endif
+         GGML_LOG_INFO("  GGML_SYCL_FA_ONEDNN_MAX_KV: %d\n", g_ggml_sycl_fa_onednn_max_kv);
++        GGML_LOG_INFO("  GGML_SYCL_FA_ONEDNN_MAX_STAGING_MB: %d\n", g_ggml_sycl_fa_onednn_max_staging_mb);
+         GGML_LOG_INFO("  GGML_SYCL_ENABLE_MKL_FA: %d\n", g_ggml_sycl_enable_mkl_fa);
+         GGML_LOG_INFO("  GGML_SYCL_FA_DPAS: %d\n", g_ggml_sycl_fa_dpas);
+         GGML_LOG_INFO("  GGML_SYCL_MEMTRACE: %d\n", g_ggml_sycl_memtrace);
