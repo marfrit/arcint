@@ -1307,3 +1307,138 @@ GPU after the graph builder reset it.
   `answers.py`) are the coordinator's.
 - `tq496-cleanup` (§17, in progress) closes the remaining `FLASH_ATTN_EXT` compute-buffer bloat and
   the `0209` SYCL gate.
+
+## 17. TQ #496 — MVP 2c-cleanup: the FA staging reservation (`0720`), the SYCL 0209 gate, and the binbcast mixed-type ADD (`0722`)
+
+**Date 2026-12-29. Evidence class `measured-here` throughout unless marked. Card B60 `8086:e211`
+(DRM `card0`, 24480 MiB). Branch `feat/sycl-mvp2c-cleanup`, commits `1baf93f8` (0209 gate),
+`3eb7c471` (0722, review-scrubbed from `e5e72243`), `631f0921` (0720, review-scrubbed from
+`291151eb`); the record commit is this one. Numbering note: §15 (MVP 3) and §16 (MVP 2c-B) already
+exist on `movetosycl`, so this entry takes the next free number, §17.** Patches `0720`, `0722`
+(0721 is the arcint-side 0209 gate — CMake + sources, no llama.cpp patch; 0730 stays #493's).
+`EXPECTED_PATCHES` 451 → 453; the series applies zero-fuzz on a fresh `74e7f44` extract
+(453/453, `zerofuzz-496`).
+
+### 17.1 The compute-buffer bloat: where the +1,033 MiB came from (`measured-here`)
+
+The per-node reservation in `ggml_sycl_fattn_get_extra` (`fattn.cpp`), dumped with
+`GGML_SYCL_FA_ALLOC_DEBUG=1` on the 262144-context ub1024 q8_0:q4_0 + SWA boot (576 lines). That
+knob was an audit instrument only — it is **not** shipped in `0720` (removed in review; the
+shipped patch carries no env knob and `docs/switches.md` does not list it):
+
+| node | K / V shape (type) | `extra` | `total` |
+|---|---|---:|---:|
+| global layer (64 lines) | K `[128,262144,8,1]` q8_0, V same q4_0 | **1024.00 MiB** | 1036.00 MiB |
+| SWA layer (320 lines) | K `[128,2048,8,1]` q8_0, V same q4_0 | 8.00 MiB | 20.00 MiB |
+
+`tile_needs_K/V = type != F16` set `need_K = need_V = ggml_nelements(K)` halves — a full F16 copy
+of the cache per node — and the TILE launcher always called `launch_fattn(..., true, true, …)`.
+The graph allocator sizes each node by `get_alloc_size`, so the 1036 MiB node sets the compute
+buffer: **SYCL0 2901 MiB vs OpenCL 1868 MiB (+1033 MiB)**.
+
+### 17.2 Patch `0720`: TILE reads q8_0 / q4_0 in-kernel (`measured-here` + `code`)
+
+`flash_attn_tile_load_tile_quant` dequantizes q8_0 / q4_0 rows straight into the shared-memory
+tile (`q4_0`: nibble − 8, × d; `q8_0`: d × int8). `type_K` / `type_V` are **runtime scalars** on
+`fattn_kernel_t`, uniform across the work-group — **no new template instantiations**. One predicate
+`ggml_sycl_fattn_tile_direct_kv_t` (q8_0 or q4_0, `d % 32 == 0`, `nb[1]` = row of all KV heads,
+`nb[2]` = one head's row) drives both the reservation (`ggml_sycl_fattn_get_extra`) and the launch
+(`need_f16_K/V`), so the two cannot disagree; anything else keeps the staging copy.
+
+The VEC path is `code`-verified in the same tree (`llama-496`): `ggml_sycl_flash_attn_ext_vec_case_impl`
+sets `need_f16_K = type_K == GGML_TYPE_F16` / `need_f16_V = type_V == GGML_TYPE_F16`, and the q8_0 /
+q4_0 `type_K` / `type_V` cases are instantiated (`EXTERN_DECL_FATTN_VEC_CASES`, `fattn-vec.hpp:711–743`),
+so a q8_0 / q4_0 VEC node also reserves **no** F16 staging copy; `launch_fattn` then passes
+`rt_K`/`rt_V` = the real type.
+
+Measured, same config, SYCL0:
+
+| | before (0709, `b0a1041d`) | after (`0720`, `3bbea49e`) | OpenCL `2.0.1-1` |
+|---|---:|---:|---:|
+| compute buffer | 2901 MiB | **1874 MiB** | 1868 MiB |
+| DSpark@262144 | refused (`cannot allocate 1024 MiB: 23614 MiB already allocated, 818 MiB usable`) | **boots**, `loaded=1 after 10s` | fits |
+| spill guard | — | weights 16331 + context 3556 + compute 1874 + draft 2031 + other 40 + margin 422 = **24254 MiB of 24480 (99.1 %)** | — |
+| peak drm-resident / GTT | 19873 MiB / 1845 MiB (no draft) | **21828 MiB / 1911 MiB** (with draft) | 23786 MiB sum |
+| `test-backend-ops -o FLASH_ATTN_EXT` | 5107/5111 | **5108/5111** | — |
+
+The 3 remaining FAILs are the pre-existing marginal cases (§13.4): two `kv=245760 hsk=256 q8_0/q4_0`
+cases at `ERR 0.00051` vs bound `0.0005` (base: `0.000514660` / `0.000535494`) and `FA_DEC27` nmse
+0.635. No regression, no new FAIL.
+
+The `5107 → 5108` delta is those borderline `kv=245760` cases flipping: the 0709 arm's FAILs were
+**nb=4** (`0.000532315`), **nb=5** (`0.000531739`), **nb=7** (`0.000526167`); the `0720` arm's are
+**nb=6** (`0.000516193`) and **nb=7** (`0.000509910`) — **nb=4 and nb=5 flipped to pass, nb=6 flipped
+to fail, nb=7 stayed marginally over** (net +1: 5107 → 5108). The 0708 base's pair was nb=6
+(`0.000514660`) and nb=7 (`0.000535494`) — the same bidirectional flip at the 0.0005 bound §13.4
+documented, so nb=6 was already a flip in the 0709 arm too. Not a regression under either
+explanation: the run-to-run borderline, or the f16-rounding tie of the in-kernel dequant in the
+direct decode.
+
+### 17.3 The SYCL 0209 gate: enabled and measured end-to-end (`measured-here`)
+
+`CMakeLists.txt`'s SYCL branch runs two configure-time checks (`char * dst = (char *) tensor->data
++ offset` in `ggml-sycl.cpp`, `data = (char *) data + view_offs` in `ggml.c`, both `^[ \t]*`-anchored
+to a line start after review so a comment quoting the pattern cannot set the define) and sets
+`ARCINT_LLAMA_KV_VIEW_WRITES=1` only when both match; a near-miss in code fails closed (define off,
+checkpoints refused — perf-only). Configure message:
+`SYCL backend: q8_0 / q4_0 sliding-window checkpoints are restored (set_tensor writes through a
+view: … no OpenCL 0209 defect)`. `kKvViewWrites` is true; the log and `/props` strings now name the
+backend (`kBackendLabel`).
+
+Two-turn leg on B60, 28672 ctx `--llama-swa-window --prefill-ubatch 256 --llama-kv q8_0:q4_0`,
+turn 1 = pp24k (`cache_prompt: false`), turn 2 = tg24k (`cache_prompt: true`):
+
+| | gate off (`b0a1041d`) | gate on (binary `03070fe8`; git tree `e5e72243` = `1baf93f8` + the `0722` commit) |
+|---|---:|---:|
+| `/props` `checkpoints` | `off: … lacks the view-write patch` | **`on`** |
+| server.log turn 2 | `prefix reuse refused: … no checkpoint, re-prefilled 27721 tokens` | `resumes from its checkpoint at 27707 tokens (68.7 MiB, restored in 26.7 ms)` … `re-prefilled 14 tokens` |
+| tg24k `pp_tok` / `pp_ms` / `pp_tps` | 27721 / 305.158 s / 90.8 | 27721 / **0.490 s / 56515.9** |
+| `cache_n` | 0 | **27707 (99.9 %)** |
+
+A 623× prefill-time drop, same prompt and token count. **Caveat, stated plainly:** the two arms'
+128-token completions were **not** byte-identical — both `finish_reason=length`, `content` empty,
+`reasoning_content` differs. The serve config carries `--temp 1.0 --top-k 50` and the request's
+`temperature: 0.0` did not make the arm greedy, so output identity was **not** established this
+session; the restore is the 0709/0721 correctness question and needs a greedy re-run before the
+identity claim.
+
+### 17.4 Patch `0722`: the binbcast mixed-type ADD abort (`measured-here`)
+
+`ggml_sycl_op_bin_bcast` gained the src0 f16 / src1 f32 / dst f32 and src0 f32 / src1 f16 / dst f32
+branches (the kernel template already converts through `ggml_sycl_cast`), and `supports_op` gates
+ADD/SUB/MUL/DIV on `ggml_sycl_bin_bcast_supports` — the exact **10-triple** table of the dispatch,
+so an unhandled triple is a clean decline (scheduler places it on CPU) instead of a `GGML_ABORT`.
+
+The 10 triples read from the built tree (`llama-496`, `code`), in the same order in both tables:
+F32+F32→F32, F16+F16→F16, F16+F32→F16, **F16+F32→F32** (new), **F32+F16→F32** (new),
+I32+I32→I32, I16+I16→I16, F8_E4M3+F32→F8_E4M3, and the two under the same `#ifdef
+GGML_SYCL_HAS_BF16` (defined in `common.hpp` for `__INTEL_LLVM_COMPILER` with the bfloat16
+header): BF16+BF16→BF16 and BF16+F32→BF16. The gate and the dispatch test the same guard, so the
+gate cannot accept a triple the dispatch does not compile; the set and the order compare equal.
+(A stale "12-triple" wording in the `0722` patch header and in this section's first draft was the
+count including the two BF16 triples as if unconditional; corrected here.)
+
+| filter | before | after |
+|---|---:|---:|
+| ADD | 167 OK then abort at `binbcast.cpp:319` (`dst f32, src0 f16, src1 f32`), rc=134 | **186/186**, rc=0 |
+| SUB | — | **148/148** |
+| MUL | — | **149/149** |
+| DIV | — | **148/148** |
+
+2/2 backends passed, leftover=0, `qwen4`/`inkling` health `loaded:true` after every leg.
+
+### 17.5 mneme cards (`/arcint/sycl-port`)
+
+`1103082` (bloat audit + `0720`), `1103083` (SYCL 0209 gate + the two-turn leg), `1103084`
+(`0722` type triples + the supports_op gate), `1103085` (the `free_mem_enough` accounting).
+
+### 17.6 What is left
+
+- **Greedy output identity** for the 0209 restore arm (17.3 caveat): re-run the two-turn leg with
+  a genuinely greedy sampler and compare the completions byte-for-byte.
+- `GGML_SYCL_MEMTRACE` was not captured in this session (arcint's `lgc` logger filters the
+  writer's INFO lines without `-v`); the ~2800 MiB "allocated but not yet written" figure is
+  derived from the `free_mem_enough` message and fdinfo, not a memtrace dump.
+- B70 (`8086:e223`) untested — only B60 was authorized.
+- The `0720` change is per-node reservation + in-kernel dequant only; the MKL and oneDNN paths
+  keep their own staging (unchanged).
