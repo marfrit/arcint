@@ -185,6 +185,33 @@ TEST(a_think_budget_leaves_the_answer_alone) {
     CHECK_EQ(s.loop_guard_counts().think_closes, 1);
 }
 
+TEST(a_think_budget_does_not_spend_itself_on_the_opener) {
+    // A block the model opens itself: the opener is a marker, not reasoning, so
+    // a budget of 1 is one reasoning token and then the forced closer. With the
+    // opener spending the budget the block closed EMPTY, and the model reasoned
+    // on in a second block the once-per-turn latch leaves unbounded -- a turn
+    // with a budget of 1 and thousands of reasoning tokens (measured on the
+    // Inkling-2 answer gate, both backends).
+    SamplerParams p = ctx_params();
+    p.think_budget = 1;
+    p.think_ids.open_close_ids = {{6, 5}};   // the model opens with id 6, closes with 5
+    Sampler s(p, 1);
+    s.set_prompt({1, 2});
+    s.set_think_ctx_budget(1, true);
+    s.start_in_think_block(false);          // the template did NOT open the block
+
+    std::vector<float> l = row_with_argmax(6);
+    CHECK_EQ(s.sample(l.data(), l.size()), 6);
+    s.observe(6, "opened");
+    CHECK(s.think_block_open());
+    CHECK_EQ(s.think_ctx_remaining(), 1);   // the opener is not a reasoning token
+    CHECK_EQ(drive(s), 2);                  // the one reasoning token the budget allows
+    CHECK_EQ(s.think_ctx_remaining(), 0);
+    CHECK_EQ(drive(s), 5);                  // the closer, forced
+    CHECK_EQ(s.loop_guard_counts().think_closes, 1);
+    CHECK(!s.think_block_open());
+}
+
 TEST(think_budget_flag_and_request_field) {
     Config cfg;
     CHECK(run({"--stub", "--think-budget", "20000"}, cfg).ok);
