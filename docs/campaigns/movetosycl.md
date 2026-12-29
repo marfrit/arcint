@@ -1195,6 +1195,143 @@ OpenCL load log shows the same guard live on that arm: 24248 MiB = 99.1 %, "star
   `--port <LEG_PORT>` with the full binary path (mneme 1091819); both served units verified
   `loaded:true` at the end (:8079 inkling, :8092 qwen4).
 
+### 15.7 The 0720 re-test and `0742`: MTP 5 + 262144 fits the B60 after all (measured-here)
+
+TQ #495b, the operator's follow-up to §15.5/§15.6 on the integrated tree
+(`movetosycl`, 456 patches at test time, incl. `0720`/`0740`/`0741`). Seven legs on the
+B60 (`8086:e211`, 24480 MiB), inkling stopped per leg window, port-anchored sweeps, one
+process per leg; every leg directory is under the campaign's leg directory on the card
+host. Red cases first, then the diagnosis, then the fix and its verification.
+
+**Red cases (recorded negatives, all reproduced):**
+
+- `agent-mtp-red-recheck` (`0741` binary, default env): §15.5's BMG refusal reproduces
+  verbatim — `ggml_sycl_free_mem_enough: SYCL0: cannot allocate 1372 MiB: 24256 MiB
+  already allocated, 175 MiB usable (1494 MiB free of 24480 MiB)`.
+- `agent-mtp-sycl-0720` (`0720` binary, default env): the **same** BMG refusal, verbatim —
+  the `0720` compute-buffer fix does not rescue this config (below: why).
+- `agent-mtp-sycl-0720-nocheck` (`0720` + `GGML_SYCL_BMG_VRAM_CHECK=0`): the guard
+  refuses — `weights 15622 + context 6826 + compute 1392 + draft/head 1952 + other 40 +
+  margin 422 = 26254 MiB (107.2 %)`, `start refused`, with §15.5's `--n-ctx 193792 would
+  fit` suggestion. Identical to the `0741` nocheck leg.
+- `agent-mtp-sycl-0720-spill` (`0720` + `--llama-allow-spill 2` + check off): the clean
+  version of §15.5's contaminated spill attempt. The guard allows the start (`the spill
+  it needs 1.7 GiB is inside the budget`), the unit serves — and decodes at **0.2 t/s**
+  (tg d0, 68 tok in 443.66 s; GTT peak **17599 MiB**, VRAM peak 24439 MiB; pp32k 74.2
+  t/s against OpenCL's 700.6). MTP accept is unaffected (45.7 %, 48/105 — the same
+  acceptance count as the OpenCL leg): the spill is a capacity artifact, not a
+  correctness one. The bench was externally terminated mid-tg32k; every number above
+  predates that.
+
+**The diagnosis (`code`, read against the built tree; the numbers `measured-here`):**
+`ggml_sycl_fattn_get_extra` asks `ggml_sycl_flash_attn_ext_onednn_supported` with
+`use_shape_limit=false` and, when the answer is yes and the cache is not bound in place
+(every non-F16 type), reserves a dense F16 copy of the whole cache. The launch, by
+contrast, declines oneDNN below `GGML_SYCL_FA_ONEDNN_MIN_Q` = 32 — so the MTP draft graph
+(Q ≤ 6) reserved **1048 MiB** for a kernel that can never run on it, and the main graph's
+prefill nodes reserved **994 MiB** with no byte cap (`GGML_SYCL_FA_ONEDNN_MAX_KV` is a
+length cap, default 0 = unlimited). The two reservations are exactly the config's excess:
+1048 + 994 = 2042 MiB = 26254 − 24212 (the A/B breakdown below differs from the 0720
+breakdown in those two buckets and nothing else). `0720` cut the TILE branch's own
+staging (DSpark@262144: 2901 → 1874 MiB), but this config's FA nodes take the oneDNN
+branch (no indexed bias), which reserved on its own terms — and the base compute (398 MiB,
+the A/B and OpenCL legs' figure) already matches the OpenCL reference to the MiB. The BMG
+refusal is the same over-reservation seen one gate earlier: at compute 1392 the 1372 MiB
+compute pp buffer cannot fit what is left after weights + context + draft (24256 MiB
+allocated, 175 usable); with the staging declined it fits, and both the BMG check and the
+guard pass — the A/B and `0742` legs below both ran with the check at its default 1.
+
+**The A/B (`measured-here`):** `agent-mtp-sycl-0720-onednn0` — the `0720` binary with
+`GGML_SYCL_FA_ONEDNN=0`, default BMG check, no spill flag: guard `weights 15622 + context
+6826 + compute 398 + draft/head 904 + other 40 + margin 422 = 24212 MiB (98.9 %)`,
+**start fits** — compute 1392 → 398 (−994) and draft/head 1952 → 904 (−1048), the
+operator's predicted deltas exactly. Bench: pp693 449.3, pp4k 723.7, pp32k 681.8, tg d0
+52.0 t/s, accept 43.6 % (48/110); load 56.9 s (first SYCL load of the window). Deviation
+recorded: this leg's sampler anchored on the leg's binary copy while the wrapper execs the
+campaign bin's canonical path, so VRAM/GTT peaks were not sampled (the watchdog and the
+guard's own accounting are unaffected).
+
+**The OpenCL pair (`measured-here`):** `agent-mtp-ocl-201` (`/usr/bin/arcint` 2.0.1-1,
+same flags, inkling stopped): `weights 15622 + context 6970 + compute 398 + draft/head
+904 + other 40 + margin 422 = 24356 MiB (99.5 %)`, start fits, zero spill (GTT peak
+120 MiB, VRAM peak 24176 MiB, RSS 2388 MiB); load 14.0 s; pp693 572.1, pp4k 784.1, tg d0
+48.6 t/s, pp32k 700.6, tg32k 29.0 t/s, accept 45.7 % (48/105). This answers §15.5's open
+question: the OpenCL unit fits because its compute (398 MiB) and draft/head (904 MiB)
+buckets carry no oneDNN staging — the same two deltas the A/B leg removes from SYCL.
+
+**`0742` (`code` + `measured-here`):** patch
+`0742-sycl-fattn-onednn-quant-kv-cap` — (a) the reservation declines oneDNN for graphs
+whose Q is below the shared `GGML_SYCL_FA_ONEDNN_MIN_Q` (the define moves to
+`fattn-onednn.hpp`; the oneDNN-only Q/out/scale scratch goes with it — the A/B leg is the
+proof that declining every graph that way still serves correct answers); (b)
+`ggml_sycl_flash_attn_ext_onednn_supported` declines a cache it cannot bind in place when
+the dense F16 staging copy would exceed `GGML_SYCL_FA_ONEDNN_MAX_STAGING_MB` (new, default
+512 MiB a node, 0 = unlimited), so reservation and launch cannot disagree, and a declined
+graph routes to the direct-TILE kernel (`0720`). Cap derivation: staging = 2 × n_kv × H × d
+bytes a node; at 262144 with H × d = 1024 that is 1024 MiB (`0720`'s measured per-node
+figure) → declined; the Cydonia 24B 98k q8_0 shape `0702` keeps on oneDNN (667 us/layer,
+1.67× faster than OpenCL dpas2) is 384 MiB a node → kept. 512 separates the two; the
+steer's suggested 256 would decline Cydonia too (recorded deviation; the Cydonia figure is
+arithmetic over `0702`'s measured numbers, not re-measured — no Cydonia model on the card
+host).
+
+`agent-mtp-sycl-0742` — the rebuilt binary (sha256
+`0cd98a398e2a1f2276c49749bcfcacab5d48297fcb94125054f77fd04d619845`; arcint tree
+`f124a982` + this patch in the build tree; build rc=0, 15.5 min, `-j4`, oneAPI env sourced
+— the first attempt died at configure because the build shell lacked `DNNLROOT` and the
+reconfigure dropped oneDNN's include dirs, recorded): **default env** (no
+`GGML_SYCL_FA_ONEDNN`, no spill flag, default BMG check) → the guard prints the identical
+24212 MiB (98.9 %) breakdown, **start fits**; load 8.3 s (warm); pp693 532.3, pp4k
+**798.2**, tg d0 **53.9**, pp32k **723.3**, tg32k 15.9 t/s; accept 45.7 % (**48/105 — the
+OpenCL leg's accept numbers exactly**); multiturn checkpoint resume passes
+(`content='4711'`); `/props` downgrades `[]`, checkpoints `on`; peak VRAM 24295 MiB, GTT
+919 MiB (the by-design host buffers, 978 MiB, not counted in the guard — not spill), RSS
+16546 MiB.
+
+**The paired table (same window, same card, same flags; the legs' own logs are the source
+of every cell):**
+
+| metric | OpenCL 2.0.1-1 | SYCL 0720 (262144) | SYCL 0720 + ONEDNN=0 | SYCL 0742 (default env) |
+|---|---|---|---|---|
+| guard / verdict | 24356 MiB, 99.5 %, fits | BMG refusal (check on); 26254 MiB, 107.2 %, refused (check off) | 24212 MiB, 98.9 %, fits | 24212 MiB, 98.9 %, fits |
+| load (s) | 14.0 | — | 56.9 (first of window) | 8.3 (warm) |
+| pp693 (t/s) | 572.1 | — | 449.3 | 532.3 |
+| pp4k (t/s) | 784.1 | — | 723.7 | 798.2 |
+| tg d0 (t/s) | 48.6 | — | 52.0 | 53.9 |
+| pp32k (t/s) | 700.6 | — | 681.8 | 723.3 |
+| tg32k (t/s) | 29.0 | — | 15.4 | 15.9 |
+| MTP accept (tg d0) | 45.7 % (48/105) | — | 43.6 % (48/110) | 45.7 % (48/105) |
+| peak VRAM (MiB) | 24176 | — | not sampled | 24295 |
+| peak GTT (MiB) | 120 | — | not sampled | 919 |
+| spill | none | — | none | none (GTT = by-design host buffers) |
+
+(`—` = the leg failed to boot. The spill leg is not in the table: that config ran only
+under `--llama-allow-spill`, at 0.2 t/s decode and a 17599 MiB GTT peak — see its bullet
+above.)
+
+**Verdict on MTP 5 + 262144 (§15.5's question, answered):** on the integrated tree the
+`0720` binary alone does **not** fit — with the default env the BMG check refuses at the
+compute pp buffer (1372 MiB, 175 usable), with the check off the guard refuses at 107.2 %,
+and with the spill override the unit serves at 0.2 t/s decode on a 17.2 GiB GTT thrash.
+With `0742` it **fits**: 24212 MiB = 98.9 % of the card, zero spill, default env, no
+manual flag. Against the OpenCL reference: pp4k 798.2 vs 784.1 and pp32k 723.3 vs 700.6 —
+at or above; depth-0 decode 53.9 vs 48.6 — above; MTP acceptance identical (48/105); the
+short prompt (pp693 532.3 vs 572.1) below it. The guard's `--n-ctx 193792 would fit`
+suggestion is moot: the full 262144 starts. The one real gap is deep-context decode
+(tg32k 15.9 vs 29.0 t/s, `measured-here`) — a TILE-kernel property, not a capacity one;
+the follow-up is an Xe2 DPAS quantized-KV decode kernel (or chunked oneDNN staging under
+the cap), not a reservation change.
+
+**What is left (updates §15.6):** the op battery beyond the GDN family and the Fusionator
+trace pair remain owed (§15.6, unchanged). New: the tg32k decode kernel above; the ops
+binary (`test-backend-ops`) was not rebuilt with `0742` — the serve-level gate was the
+ask, and a unit-level FA battery under the cap (262k shape declined, 98k shape kept) is
+owed if the coordinator wants it; the Cydonia 98k keep is arithmetic until a Cydonia model
+is on the card host. The 193792-depth paired legs (§15.6's reduced-ctx question) were not
+run: the operator's plan superseded them once 262144 began to fit. The teardown discipline
+held: every sweep anchored on the leg's own `--port` with the full binary path (mneme
+1091819); both served units verified `loaded:true` at the end (:8079 inkling, :8092 qwen4).
+
 ## 16. TQ #490 part B (MVP 2c-B) — Inkling-2's dedicated ops in ggml-sycl (`0710`): SITU, NORM_CLIP, DEPTH_MIX, LOOP_CONTROL, DYN_CONV, CONV_STATE_STORE
 
 **Date 2026-12-28. Evidence class `measured-here` throughout unless marked. Card B60 `8086:e211`
