@@ -1743,3 +1743,391 @@ is 8 s. The §13.5 DSpark-at-262144 negative is fixed. No GTT eviction.
   (`boot-491-262k-dspark`), the heading with no body in the two bench `done.txt`, and no health
   line at all in the answers leg — the check raced the ~8 s unit reload; both units were verified
   `loaded:true` at session end.
+
+## 19. TQ #507 — MVP 2e: Qwen4-35B-A3B on SYCL, the B70 bring-up (B70 `8086:e223`, `measured-here`)
+
+**Date 2026-12-29/30. Evidence class `measured-here` throughout unless a row says `code`. Card B70
+`8086:e223` (PCI `0000:0f:00.0`, Xe2 `bmg-g31`, the second card of the host `dirac`; the B60
+`8086:e211` is `0000:06:00.0` and was not touched). Branch `feat/sycl-mvp2e-qwen4` off `3b8a61a5`
+(the integrated `movetosycl` tip). Numbering note: §18 (TQ #491) is the last section on the branch
+base, so this entry takes the next free number, **§19**.**
+`EXPECTED_PATCHES` stays **456**: **no patch is added by this task**. The four lints pass on the
+record commit (`test_patch_series_order` 4/4 with 1 skip, `test_patch_attribution_lint` 20/20,
+`test_downgrade_check` 7/7, `test_patches_parse` rc=0 on the 456-patch series — 0 failures, and its
+red case, a real patch truncated mid-hunk, is caught). `test_patches_parse`'s repo-wide variant
+still trips on the 5 pre-existing corrupt `contrib/llama.cpp/drafts/` files §15 names (identical at
+the base, untouched here).
+
+**VERDICT: BRING-UP FAILED** — the model's SYCL route does not meet the campaign's exit gate
+(§5.4). Per item of the task:
+
+| # | Item | Verdict |
+|---|---|---|
+| 1 | Gap list | **recorded** — named declines with code evidence (§19.2) |
+| 2 | Boot on the B70 | **PASS** — loads, generates, multi-turn checkpoint, 0 eviction, one downgrade key (§19.3) |
+| 3 | Ops battery | **PASS** — 6951/6962 cases, the 11 FAILs all pre-existing on the 0708 base (§19.4) |
+| 4 | Paired numbers | **FAIL** — SYCL 0.64–0.82× of OpenCL 2.0.1-1 on every metric, against the ≤ 5 % bar (§19.5) |
+| 4 | KL gate | **PASS** — decode and prefill inside the answer-level bar, red case fails (§19.6) |
+| 4 | Needles | **PASS** — 32k and 131k on both arms (§19.5) |
+| 5 | Answers battery | **PASS as the gate is written**, with a qualification that matters: the candidate's answer is not reproducible run to run, and the reproducible configuration scores 3.00 of 10 cases against the reference's 8.00 (§19.6, §19.7) |
+| — | Record | this section, committed on the branch; not pushed |
+
+The root cause of the non-reproducibility was measured (§19.6): the oneDNN route of `ggml-sycl`,
+turned off by one run-time environment variable. **Not run**: `-b 1024` KL, the Fusionator trace
+pair, and MTP at the served context (the spill guard refuses it; §19.7).
+
+**The window.** The operator stopped `arcint-qwen4.service` (:8092) for the night and granted a
+dedicated B70 window until 2026-12-30 08:00 CET (`B70-WINDOW-GRANTED`, mode
+`dedicated_no_restart`); every leg took `/home/mfritsche/arcint-sycl-b70/B70.lock`, verified that
+the unit was `inactive` and :8092 silent, and **never started or stopped any unit**. The B60 unit
+`arcint-inkling.service` was not touched by this session — it was, however, started and stopped 81
+times by another party between 18:20 and 00:34 CET (its own spill guard refusing while the card was
+full), and §19.5.1 shows what that did to the first paired window.
+
+### 19.1 Binaries and provenance (`measured-here`)
+
+| Arm | Binary | sha256 |
+|---|---|---|
+| SYCL candidate `arcint` (456 patches, AOT `bmg-g21,bmg-g31`, static, 881,063,280 B) | `bin/arcint-507b` | `62bbb57b2e36f82e1445a2c014824cbad00ac136df791534312ac5fc9e3d0737` |
+| SYCL candidate `test-backend-ops` (871,832,728 B) | `bin/test-backend-ops-507b` | `e24b5fa8d7e9afda8c4768cbce1f664b684bc514d2194f81cd46c649a3ad7e61` |
+| SYCL candidate `llama-perplexity` (879,494,528 B) | `bin/llama-perplexity-507b` | `dc8a2035ff05d048c97e5230f8b37d7f36a8228c2940d1bd16727d32d0ff17fb` |
+| SYCL candidate `arcint` (AOT `bmg-g21` only; fallback arm, not used for the record) | `bin/arcint-507` | `fdf6a5066ce26be1e967c6979317be4fc76ab0fbc025f98a1c22ea6bd872d56f` |
+| SYCL candidate `test-backend-ops` (bmg-g21 only) | `bin/test-backend-ops-507` | `cbfeee8a2aaadf5aced106456e1eea7ca9bc693a66dd26e557ac6bff98870ce6` |
+| SYCL candidate `llama-perplexity` (bmg-g21 only) | `bin/llama-perplexity-507` | `faa7fe3a7f5c7b69883182411b5aff6829203e2d72f25a9ee6d5a7193da3a8ce` |
+| OpenCL `llama-perplexity` (same 456-patch series, `GGML_OPENCL=ON`) | `bin/llama-perplexity-ocl` | `a00cd235a0ed15a46a53ca44bb3ba59b1a48c3c0aea438405723025a78cd061d` |
+| 0708 base `test-backend-ops` (§13's pre-`0709` binary) | `bin/tbo-base-0708` | `589ba23062876e3f285e996b2b474e2be21470c7567a67ed4f7a99c7e80d50be` |
+| OpenCL reference `/usr/bin/arcint` (package 2.0.1-1, `af834215`) | — | `9dae38d88b514e1b5fcd4fe4443145c954757eb80eead71fbc9eb780c11fec4e` |
+| CPU f32 KL reference `qwen4-2735.kld` (`n_ctx` 2735, `n_vocab` 248320, PPL 3.7849) | — | `792d75901abe7f7b8ea7022c0fb43067d30cf328e7650a56fb2c41c2c406711c` |
+
+The candidate was built on the build host from a fresh `74e7f44` extract with the full series applied
+zero-fuzz (456/456), `icx`/`icpx` 2026.1.1, `Release`, `BUILD_SHARED_LIBS=OFF`,
+`-DARCINT_BACKEND=sycl -DARCINT_SYCL_AOT_TARGETS=bmg-g21,bmg-g31 -DARCINT_LLAMA=ON
+-DGGML_SYCL_F16=ON -DGGML_SYCL_DNN=ON -DGGML_SYCL_GRAPH=ON -DGGML_SYCL_SUPPORT_XMX=ON
+-DGGML_SYCL_MAX_PARALLEL_LINK_JOBS=1 -DARCINT_TESTS=ON` (rc=0); the ops build is the same llama tree
+(`-DGGML_SYCL=ON … -DGGML_SYCL_HOST_MEM_FALLBACK=ON -DLLAMA_BUILD_TESTS=ON`, rc=0). The candidate is
+**`bmg-g21,bmg-g31`** because the B70 is `bmg-g31`: the `bmg-g21`-only build is kept as a fallback arm
+and was not used for any number below. Device-free `arcint-test` filters on the candidate:
+`syclcard` 3/3, `openclcard` 19/19, `spill` 36/36.
+
+**Card selection, measured on this driver.** `arcint --device B70` picks the card by PCI ID and
+runs **unmasked**; `ZE_AFFINITY_MASK=0000:0f:00.0` (and the short form `0f:00.0`) **hides the B70
+itself** on this driver — the process then reports `no SYCL GPU matches; the GPUs are level_zero:0
+(Intel(R) Arc(TM) Pro B60 Graphics, pci 8086:e211 @ 0000:06:00.0)`. Standalone binaries pin by index
+with `ONEAPI_DEVICE_SELECTOR=level_zero:1` (verified with `sycl-ls`: `level_zero:0` is the B60,
+`level_zero:1` the B70). The OpenCL arm uses the unit's own `ZE_AFFINITY_MASK=1`. This corrects the
+brief's and mneme 1091831's form for this driver/GPU pair.
+
+### 19.2 The gap list (`code`, with the file:line the tree carries)
+
+The served graph of `arcint-qwen4.service` (Qwen4-35B-A3B UD-Q4_K_M, `qwen4exp`, 41 blocks = 40
+layers + the MTP block 40, 30 recurrent GDN layers, 11 QSA layers 3, 7, …, 39 and 40, 256 experts
+with 8 used, `n_ctx` 332032, `--prefill-ubatch 2048`, `--llama-kv q8_0`, MTP declared in the file
+but off on the unit) against `ggml/src/ggml-sycl`:
+
+| Op the served graph needs | SYCL today | Evidence |
+|---|---|---|
+| `GGML_OP_TOP_K_MASK` (every QSA layer, fused selection) | **no case at all** in `ggml-sycl` — `supports_op` falls to `default: return false`, the 0705 wrapper logs `DOWNGRADE src=sycl op=TOP_K_MASK type=f16 path=cpu reason=unsupported`, `resolve_fused_ops` disables the fusion (`llama-context.cpp:754-757`, probe at `:172-176`) and the graph builder takes the unfused path | `code`: `grep -rn TOP_K_MASK ggml/src/ggml-sycl` is empty; OpenCL has the op at `ggml-opencl.cpp:22515/26251/72158`. `measured-here`: `/props` `downgrades` = one key with `count: 200` (220 with MTP), §19.3. **What the count is:** the 0705 counter (`ggml_sycl_downgrade`, `if (g_sycl_downgrades[buf]++ == 0)`) counts every `supports_op` call that declines, so 200 is the number of decline decisions the scheduler asked for while building its graphs — it is *not* 200 nodes executed on the CPU per step, and it does not grow with traffic (§19.3). The unfused path's own ops (`GET_ROWS`, `SET_ROWS`, `FILL`, `REPEAT`, `CONCAT`, `CLAMP`, `CAST`, `CONT`) all have SYCL cases and log no downgrade |
+| `GGML_OP_TOP_K` ordered (`ggml_top_k_ordered`, `op_params[0] = 1`; the DSpark shortlist and the `logits_topk` verify path, not the served qwen4 graph) | accepted by `supports_op`, but `ggml_sycl_op_top_k` (`ggml-sycl.cpp:3657`) never reads `op_params[0]` — the kernel returns unordered ids | `code` + `measured-here`: 6 FAIL, §19.4 |
+| `GGML_OP_GATED_DELTA_NET` rows form | declined by name (`0741`); the gathered form and `GATED_DELTA_NET_REPLAY` are supported | `code`: `ggml-sycl.cpp:8831-8844`; 9 rows declines in the battery |
+| `GGML_OP_GATED_DELTA_NET` rectangular (`key_size != head_size`) | declined by `0614`'s allowlist | `code`; 11 declines in the battery |
+| `GGML_OP_SOLVE_TRI` | only `n, k ≤ 64` (`SYCL_SOLVE_TRI_MAX_N/K`, `solve_tri.hpp:5-6`) | `code`: `ggml-sycl.cpp:8895`; 19 declines |
+| `MUL_MAT_ID` | q4_K/q5_K/q6_K/iq4_xs/q8_0 supported; **bf16 `src1` declined** | `measured-here`: 4 declines, all `type_b=bf16` |
+| `GET_ROWS` q8_0 (the PLE n-gram table, 128 × 160,003,584, shard 2) | supported | `measured-here`: `GET_ROWS(type=q8_0 …): OK` |
+| `LIGHTNING_INDEXER` (WARP_SIZE·8 = 128 = the indexer's head size), `DSV4_HC_PRE/COMB/POST`, `HC_*`, `IM2COL`, `SOFTPLUS`, `SGN`/`ABS`, `SSM_CONV` | supported | `measured-here`: 264/264, 75/75, 113/113, 75/75 |
+| `CONV_STATE_STORE` (`0710`) | supported; the qwen4exp graph does not emit it (its conv state goes through `build_conv_state_store` → `CPY`) | `measured-here`: 23/23 under the case's own name `CONV_STORE_TWIN` |
+| `--loop-file` / `qwen4exp_loop` (the #500 feature) | **not in arcint**: no `--loop-file` flag exists; `--llama-qwen35-loop-passes` serves `qwen35_loop` only and `admission.h:43` says `qwen4exp_loop` "is not admitted (its package owns that decision)" | `code`: `grep -rn -- "--loop-file\|loop_file" src include` finds only test names |
+
+### 19.3 The boot on the B70 (`measured-here`)
+
+Boot line (clean round 1, `clean-r1-sycl/server.log`):
+
+```
+lgc  load: llama.cpp qwen4exp 35B.A3B Q4_K - Medium (qwen4exp, 42.29 GiB) on Intel(R) Arc(TM) Pro B70 Graphics, SYCL device level_zero:1, in 2.4 s; 1 lane x 332032 ctx
+```
+
+| | SYCL 507b | OpenCL 2.0.1-1 |
+|---|---|---|
+| warm load | 2.2–2.4 s (clean rounds), 3.4 s (first window) | 22.0–31.3 s (clean rounds), 26.8–30.2 s (first window) |
+| spill guard | weights 21658 + context 4370 + **compute 3878** + margin 422 = 30327 of 31023 MiB (97.8 %), "start fits"; host by design 21495 MiB | weights 21658 + context 4370 + compute 2557 + other 40 + margin 422 = 29046 of 32656 MiB (driver, 88.9 %), "start fits" |
+| card figure | Level Zero 32,530,182,144 B; the guard's own line says the driver's figure is not available and it falls back to OpenCL's 31023 MiB | driver 34,242,297,856 B |
+| peak `vram0` (2 s sampler) | 30,930,304 kB (30205 MiB) | 29,752,408 kB (29055 MiB) |
+| peak GTT | 629,224 kB (614 MiB) | 38,956 kB (38 MiB) |
+| `gtt_drops_after_peak` | 0 (no eviction) | 0 |
+| host RSS | 22,784 MiB | 21,822 MiB |
+| `/props` `downgrades` | `[{count: 200, key: "src=sycl op=TOP_K_MASK type=f16 path=cpu reason=unsupported"}]` — one key, at boot and after traffic alike | `[]` |
+| `/props` `checkpoints` / `mtp` / `dflash` | `on` / `enabled: false, requested: off` / `enabled: false` | `on` / off / off |
+| generation | `17*23 → 391`; multi-turn `391/17 → 23` | identical |
+| multi-turn checkpoint | resumes from its checkpoint ("restored in 5.3 ms"), prefix reuse refused (`seq_rm refused`), as on Inkling | same |
+
+The `downgrades` count is identical at boot and after a full bench (200 both times): it counts
+`supports_op` declines, not executions (§19.2). The compute buffer is 1321 MiB larger on SYCL (3878
+against 2557 MiB), and that is what brings the SYCL arm to 97.8 % of the figure the guard uses: at 332,032 cells it fits, with 696 MiB of the
+guard's own margin. **With MTP on it does not fit** (§19.7). The first window's 4 GiB watchdog never
+fired; `MemAvailable` stayed above 90 GiB in every leg.
+
+### 19.4 The ops battery on the B70 (`test-backend-ops`, `SYCL0` = `level_zero:1`, candidate 507b)
+
+**6951 of 6962 cases pass (11 FAIL, in 4 classes), with 1012 further cases declined by name** — every FAIL class proven
+pre-existing on the 0708 base binary `tbo-base-0708` (`589ba230…`). No kernel was changed.
+
+| Leg | tests passed | named declines | what the declines are |
+|---|---|---|---|
+| `tbo-gdn-family` (`-o 'GATED_DELTA_NET.*'`) | 135/135 | 20 | 9 rows form (`0741`), 11 rectangular `key_size=64` (`0614`), 1 of them both; 1 `GATED_DELTA_NET_CACHE_FUSION` rectangular |
+| `tbo-gdn-replay` | 10/10 | 0 | — |
+| `tbo-ssm-conv` | 75/75 | 0 | — |
+| `tbo-mulmat-q4k` | 155/155 | 54 | shapes/types outside the kernel's range |
+| `tbo-mulmat-q8` | **326/328** | 46 | 2 FAIL, below |
+| `tbo-mulmat-f16` | 385/385 | 106 | — |
+| `tbo-mmid-q4k` | 147/147 | 4 | all `type_b=bf16` |
+| `tbo-mmid-q5k` / `q6k` / `iq4xs` / `q8` | 13/13, 13/13, 30/30, 204/204 | 0 | — |
+| `tbo-fa-hsk256` | 497/497 | 15 | 6 f16:q8_0, 6 f16:f16 with `mask_heads>1`, 2 f8_e4m3, 1 f16:f8_e4m3 |
+| `tbo-fa-hsk128` | 940/940 | 110 | 41 f16:f16 (mostly `mask_heads>1`), 26 q8_0:q4_0, 17 q8_0:q8_0, 6 f16:q8_0, 2 f8_e4m3, 1 q8_0:f32, the rest `port=1`/`split_case=1` |
+| `tbo-fa-q8kv` (`type_K=q8_0.*type_V=q8_0`) | 535/535 | 20 | all `bias=1, port=1, split_case=1` (the FA port sources `src[14-18]`, which §13 declines by name) |
+| `tbo-rows-cpy` (`CPY,SET_ROWS,GET_ROWS`) | 1302/1302 | 496 | 247 `SET_ROWS`, 213 `CPY`, 36 `GET_ROWS` — the low-bit IQ/TQ/f8 types; q8_0 `GET_ROWS` passes |
+| `tbo-sort` (`TOP_K,ARGSORT`) | **635/641** | 0 | 6 FAIL, below |
+| `tbo-topk-mask` | **0/0** | 38 | every case "not supported" (no SYCL case); the backend's verdict line FAILs because no test ran |
+| `tbo-lightning` | 264/264 | 0 | — |
+| `tbo-solve-tri` | 7/7 | 19 | `n` or `k` > 64 |
+| `tbo-norms-rope` (`SOFT_MAX,RMS_NORM,ROPE`) | 1012/1012 | 84 | — |
+| `tbo-hc` (`DSV4_HC_*`, `HC_*`) | 75/75 | 0 | — |
+| `tbo-im2col` | 113/113 | 0 | — |
+| `tbo-hadamard` (`MUL_MAT_HADAMARD,MV_F16_PAIR`) | 41/41 | 0 | — |
+| `tbo-topk-qsa` (`TOPK_QSA,MOE_GU,MOE_LAYER,MOE_REDUCE`) | **14/17** | 0 | 3 FAIL, below |
+| `tbo-conv-store-twin` (`CONV_STORE_TWIN`) | 23/23 | 0 | — |
+| `tbo-conv-state` (`-o CONV_STATE_STORE`) | — | — | the filter matched no case: the case names itself `CONV_STORE_TWIN` (`tests/test-backend-ops.cpp:7510`); re-run under its own name in the row above |
+
+The four FAIL classes, each with its 0708-base proof:
+
+| Class | Cases | Candidate | 0708 base |
+|---|---|---|---|
+| `MUL_MAT` q8_0 `big=1` NaN | `m=3072,n=1024,k=2304` and `m=24,n=1025,k=2304` (`NaN at index 21504`, `168`) | 2 FAIL (326/328) | `base-mulmat-q8-big`: 0/2 passed, the same two cases |
+| `TOP_K` `ordered=1` | 6 cases (`ne=[200058,7,1,1] k=256` ×3, `[1000,4,1,1] k=1000` ×2, `[4096,3,1,1] k=1024`), ERR 1725–4000 against a bound of 1e-7 | 6 FAIL (635/641) | `base-topk-ordered`: 0/6 passed, the same six cases (ERR 1660–3936) |
+| `TOP_K_MASK` | 38 cases, none supported | "0/0 tests passed … no test case ran" → backend FAIL | `base-topk-mask`: identical |
+| `MOE_GU` SWIGLU | q4_K / q5_K / q6_K, `n_mats=16,n_used=8,m=512,k=2048`, ERR 4.7e-5–5.5e-5 against 1e-7 | 3 FAIL (14/17) | `base-topk-qsa`: 14/17, the same three (ERR 4.4e-5–5.5e-5) |
+
+`TOPK_QSA`, `MOE_LAYER` and `MOE_REDUCE` pass; `GATED_DELTA_NET_CACHE_FUSION` has one rectangular
+decline. The 0708 base predates `0740`/`0741`, so the GDN family was not re-run on it.
+
+### 19.5 Paired numbers (same window, same card, same flags)
+
+**The clean rounds.** Three rounds, three arms interleaved (`queue-507n.sh`), each leg holding
+`B70.lock` alone, `arcint-qwen4.service` inactive, the B60 unit's state and the host load recorded
+before and after every leg (`legs/queue-507n.log`). The table is the **median of the three rounds**.
+
+| metric | OpenCL 2.0.1-1 | SYCL 507b | ratio | SYCL 507b, `GGML_SYCL_ENABLE_DNN=0` | ratio |
+|---|---:|---:|---:|---:|---:|
+| warm load | 26.5 s | 2.2 s | 0.08× | 2.2 s | 0.08× |
+| pp693 | 2153.3 t/s | 1449.8 | **0.673×** | 1601.2 | 0.744× |
+| pp4k | 3097.1 | 2456.3 | **0.793×** | 2334.5 | 0.754× |
+| pp32k | 2496.9 | 2051.7 | **0.822×** | 2031.8 | 0.814× |
+| tg d0 | 115.6 | 81.9 | **0.708×** | 81.5 | 0.705× |
+| tg32k | 111.1 | 70.9 | **0.638×** | 70.5 | 0.635× |
+| MTP accept % (unit has no MTP flag) | 0 | 0 | — | 0 | — |
+| peak `vram0` | 29055 MiB | 30205 MiB | 1.040× | 30198 MiB | 1.039× |
+| peak GTT | 38 MiB | 614 MiB | 16× | 614 MiB | 16× |
+| eviction | 0 | 0 | — | 0 | — |
+
+Round-to-round spread is small on every metric (SYCL tg d0 75.6 / 81.9 / 82.0, OpenCL 115.3 / 115.7 /
+115.6). The two independent rounds before it (`bench-sycl-dnnon-rep`, `bench-sycl-nodnn-rep`) agree
+with the SYCL column to within 2 %.
+
+**Needles** (re-run in a quiet window, `queue-507q.sh`; both arms found the needle at both depths):
+
+| | SYCL 507b | OpenCL 2.0.1-1 | ratio |
+|---|---:|---:|---:|
+| 32k (`fitted 32875`, `prompt_n 32897`) | PASS, 1886.5 t/s | PASS, 2457.8 t/s | 0.768× |
+| 131k (`fitted 131909`, `prompt_n 131931`) | PASS, 1076.8 t/s | PASS, 1462.0 t/s | 0.737× |
+
+#### 19.5.1 The first paired window is discarded, and why (`measured-here`)
+
+The first paired bench (legs `bench-ocl-332k-v2`, `bench-sycl-332k`, `needle-*-v2`, 19:24–19:34 UTC)
+measured SYCL tg d0 at 42.0–46.8 t/s and pp693 at 879–1045 t/s. **It does not reproduce**: the same
+binary, flags and card give 75.6–82.8 t/s in every later window. What differed:
+
+- **Ruled out — the core count.** Pinning the leg to 2 of the 16 cores changes nothing (tg d0 82.6 /
+  82.4 against 81.8 / 82.1 unpinned, `pin-r*-sycl-*`), 8 cores 82.4 / 82.8, all 16 cores 82.1 / 81.8.
+- **Ruled out — leftovers and host memory.** `leftover=0` in every leg's `done.txt`; `MemAvailable`
+  ≥ 90 GiB in every sampler log; `other clients 0 MiB` at every SYCL load.
+- **Ruled out — the OpenCL arm.** It read 109.0–115.8 t/s in every window, the contaminated one
+  included; a card-side slowdown would have moved it too.
+- **Not ruled out — host CPU contention.** The B60 unit `arcint-inkling.service` was being started
+  and stopped 81 times between 18:20 and 00:34 CET by another party (its own spill guard refusing
+  while the card was full; every attempt loads 16 GiB of weights and builds the graph on the host).
+  It was active for 120 s of each 2-minute leg window of the first pair, and another agent's
+  `test-backend-ops` leg on the **B60** (`arcint-sycl-504/legs/perf-base-mmid-iq4nl`, header
+  `20261229T192121Z`, `dirac B60 8086:e211`) overlapped the same minutes — that agent's other legs in
+  that window are on the B60 as well, so this is host contention, not a second client on the B70.
+- **Measured, as a self-contained experiment** (`queue-507s.sh`): the leg pinned to cores 0–1 with
+  four busy loops pinned to **the same** cores 0–1 — nothing outside those two cores touched, no
+  other process signalled — took SYCL tg d0 from 67.4 to **25.4 t/s** (0.38×) and OpenCL from 115.8
+  to **69.2 t/s** (0.60×). The SYCL arm is the more host-bound of the two: with the fused top-k mask
+  declined its QSA layers run the unfused scatter path and the scheduler splits a layer across the
+  card and the CPU. How much of a step's time is host time was **not** measured (that needs the
+  Fusionator trace pair, not run here); what is measured is that both arms lose decode speed when
+  the host is starved, SYCL more than OpenCL (0.38× against 0.60×).
+
+The first window's numbers are therefore reported as **contaminated, not reproducible**, and no
+conclusion in this section rests on them. The lesson is recorded in mneme 1103094: a SYCL leg whose
+graph has CPU nodes must not be benched while another unit loads or crash-loops on the same host.
+
+### 19.6 KL gate, and the non-reproducibility finding (`measured-here`)
+
+Captures: `llama-perplexity -c 2735 -b {1,512,2048} --chunks 1 -ngl 99 -ctk q8_0 -ctv q8_0` over
+`/flash-model/stage-assets/corpus.txt`, on the B70, against the CPU f32 reference `qwen4-2735.kld`
+(`792d7590…`, PPL 3.7849). The gate is `tools/capture_vs_capture.py` in twin mode: two OpenCL
+captures as the baseline pair, the SYCL capture as the candidate; the bar is the answer-level one
+(`CLAUDE.md`): mean KL at most +0.03 nats worse than the baseline arm's, argmax agreement at most
+1 point below.
+
+| shape | floor (OpenCL twin) | candidate | difference | bar |
+|---|---|---|---|---|
+| decode `-b 1` | mean KL 0.0167, argmax 0.9583 (spread 0.0000) | 0.0164, 0.9605 | −0.0004, +0.0022 | **pass** |
+| prefill `-b 512` | mean KL 0.0159, argmax 0.9576 (spread 0.0000) | 0.0156, 0.9598 | −0.0003, +0.0022 | **pass** |
+| prefill `-b 512`, `GGML_SYCL_ENABLE_DNN=0` | same | 0.0165, 0.9590 | +0.0006, +0.0015 | **pass** |
+| decode `-b 1`, `GGML_SYCL_ENABLE_DNN=0` | same as decode | 0.0164, 0.9605 | −0.0004, +0.0022 | **pass** |
+
+The OpenCL twin is byte-identical across runs (`ocl-decode-a/b/a2` sha `dc87a60b…`,
+`ocl-prefill/prefill-b` sha `697f7882…`). The red case (`kl-red.py`: 64 of 1367 scored rows replaced
+by a wrong spike) gives mean KL 1.96e38 and argmax 0.9144 → **FAIL**, so the gate can fail. PPL:
+OpenCL decode 3.7762, OpenCL prefill 3.8025, SYCL decode 3.8025, SYCL prefill 3.8044, SYCL prefill
+with the oneDNN route off 3.7816. `-b 1024` was not captured.
+
+**The finding: the SYCL forward is not reproducible run to run with the oneDNN route on, and is
+with it off.** The decode path (`-b 1`) was byte-identical twice (`ae525286…`). The batched paths
+were not:
+
+| configuration | captures | sha256 (first 16) |
+|---|---|---|
+| `-b 512`, default | 4 runs | `c570b1ac…`, `5225fc0a…`, `cd7b99e5…`, `7de520ce…` — all different |
+| `-b 2048` (the served `--prefill-ubatch`), default | 2 runs | `4910634b…`, `fea918a6…` — different |
+| `-b 512`, `GGML_SYCL_ENABLE_DNN=0` | 4 runs | `60e76849…` every time |
+| `-b 2048`, `GGML_SYCL_ENABLE_DNN=0` | 2 runs | `60e76849…` both |
+| `-b 1`, `GGML_SYCL_ENABLE_DNN=0` | 2 runs | `ae525286…` both |
+
+`capdiff.py` (two captures read through `kld_served.read_capture`): two default `-b 512` captures
+differ in 1358 of 1367 rows, the first differing row is row 0, the largest log-probability
+difference is 5.60 nats, and **48 of 1367 rows have a different argmax** — enough to change the
+token a greedy decode picks. Two captures with the route off differ in 0 rows.
+
+The probes that localise it (`queue-507j/k.sh`; the run-time reads are `ggml-sycl.cpp:496-500`):
+
+| run-time knob | two `-b 512` captures | verdict |
+|---|---|---|
+| `GGML_SYCL_ENABLE_DNN=0` | identical | **the oneDNN matmul route is the source** |
+| `GGML_SYCL_FA_ONEDNN=0 GGML_SYCL_FA_DPAS=0 GGML_SYCL_ENABLE_MKL_FA=0` | different (`951f4795…` / `e6e62284…`) | the flash-attention routes are not |
+| the same three plus `GGML_SYCL_ENABLE_DNN=0` | identical (`cd7b4e25…` twice) | confirms it |
+| `GGML_SYCL_GRAPH=0` | different | (a build flag, not a run-time read — the probe is void) |
+
+The served engine shows the same thing at the answer level. The same request (the acceptance task,
+seed 101, temperature 0, cap 4000, `enable_thinking` false) across fresh processes:
+
+| leg | runs | distinct content hashes | what the answers score |
+|---|---|---|---|
+| SYCL 507b, default | 4 | **4 of 4** (3819 / 4335 / 12618 / 3489 chars; first differing character 207 in a later pair) | — |
+| SYCL 507b, default | 2 | 2 of 2 (3143 / 4050 chars) | 10/10 and 10/10 |
+| SYCL 507b, `LLAMA_GDN_REPLAY=1`, default | 3 | 3 of 3 (9158 / 6695 / 3228 chars) | 10/10, 0/10, 10/10 |
+| SYCL 507b, `GGML_SYCL_ENABLE_DNN=0` | 3 | **1 of 3** (2924 chars) | 3/10 each |
+| OpenCL 2.0.1-1 (control) | 4 + 2 | 1 of 4, 1 of 2 (3308 chars, `adb541af…`) | 8/10 |
+
+The OpenCL arm's answer is `adb541af2686e072` in every one of its six runs — but it is **8 of 10
+cases**, not 10: the reference does not solve the acceptance task on this model either, and it is
+reproducible in doing so. The SYCL arm with the oneDNN route off is reproducible at 3 of 10.
+
+### 19.7 Answers battery (`measured-here`)
+
+`answers-leg.sh` → `answers/answers_driver.py` + `gate_served.py`, the served unit's own text as
+`--unit-file`, 10 interleaved runs an arm, seeds 101–110, cap 4000, `enable_thinking` false, scored
+by `lua5.4 pruefstand.lua`, decided by `tests/acceptance/answers.py` (one-sided Fisher, bar
+p < 0.05). The gate's own red case (old 10/10 perfect, new 0/10) gives `p = 0.000005 → ANSWERS FAIL`.
+
+| battery | configuration | old (OpenCL) | new (SYCL 507b) | Fisher p | verdict |
+|---|---|---|---|---|---|
+| `answers-qwen4` | default | 10 runs, 0 perfect, mean 8.00 | 2 perfect, mean 3.20 | 1.000000 | PASS |
+| `answers-qwen4-replay` | `LLAMA_GDN_REPLAY=1` **on the OpenCL arm only** (the driver passes the unit's `Environment`, not the caller's; `LEG_ENV` was not read by `answers-leg.sh` at the time) | 0 perfect, 8.00 | 3 perfect, mean 3.50 | 1.000000 | PASS (not a replay measurement) |
+| `answers-qwen4-nodnn` | **default** (same defect: the variable never reached the server) | 0 perfect, 8.00 | 3 perfect, mean 5.30 | 1.000000 | PASS (mislabeled) |
+| `answers-qwen4-nodnn-rep` | **default** (same defect) | 0 perfect, 8.00 | 3 perfect, mean 4.40 | 1.000000 | PASS (mislabeled) |
+| `answers-qwen4-dnnoff-a` | `GGML_SYCL_ENABLE_DNN=0` | 0 perfect, 8.00 | **0 perfect, mean 3.00** | 1.000000 | PASS |
+| `answers-qwen4-dnnoff-b` | `GGML_SYCL_ENABLE_DNN=0` | 0 perfect, 8.00 | **0 perfect, mean 3.00** | 1.000000 | PASS |
+
+The per-seed vectors show what the mean hides: with the oneDNN route on, four batteries of the same
+ten seeds gave four different SYCL vectors (`3 3 1 0 10 0 0 5 0 10`, `0 0 0 10 1 0 10 1 3 10`,
+`1 1 9 0 10 10 10 9 0 3`, `8 10 3 10 10 3 0 0 0 0`); with it off, two batteries gave
+`3 3 3 3 3 3 3 3 3 3` both times, and the saved answers are byte-identical. The OpenCL arm's vector
+is `8 8 8 8 8 8 8 8 8 8` in all six.
+
+The gate's question — "are the candidate's perfect runs significantly fewer than the reference's?" —
+is answered **no** in every battery, because the reference never scores a perfect run on this model
+(8 of 10 cases, two failing cases in every one of its 60 runs). The candidate's perfect runs are
+therefore a coin flip of a nondeterministic forward, not a quality signal: in the reproducible
+configuration it never scores above 3 of 10, and its answer fails the same way every time
+("ZEITLIMIT: Instruktionsbudget erschoepft" in the quoted-field cases). Against `CLAUDE.md`'s
+quality bar (the acceptance task at 10/10) this model on the SYCL backend is **not** at the bar,
+and neither is the OpenCL reference — which is a finding about the served model, not about the
+backend, and belongs to whoever owns the unit.
+
+**MTP.** The unit has no `--llama-mtp` flag, so the paired table's accept column is 0 on both arms.
+Measured with `--llama-mtp 2` (the file's `nextn` block 40):
+
+- at the served `n_ctx` 332032 the SYCL arm **refuses to start**: the spill guard computes
+  weights 22224 + context 4375 + compute 3878 + draft/head 1888 + margin 422 = **32787 of 31023 MiB
+  (105.7 %)** and names `--n-ctx 198144 would fit`. The OpenCL arm starts at the same context
+  (30714 of 32656 MiB, 94.1 %, peak `vram0` 30788 MiB).
+- at `--n-ctx 198144` both arms run with MTP 2: SYCL tg d0 68.1 t/s, accept 47.0 %, peak `vram0`
+  28797 MiB, 220 `TOP_K_MASK` downgrade nodes; OpenCL tg d0 88.3 t/s, accept 49.2 %, peak 27640 MiB,
+  0 downgrades. These two legs ran 41 s apart while the B60 unit was cycling (host load 8–10), so
+  they are lower-bound evidence for both arms, not a paired measurement.
+
+### 19.8 Dispositions (evidence class on every row)
+
+| Finding | Evidence class |
+|---|---|
+| `TOP_K_MASK` has no SYCL case; the served graph's QSA layers log one downgrade key (`count` 200) and run the node on the CPU | `code` (`ggml-sycl` has no `TOP_K_MASK` symbol) + `measured-here` (`/props`, §19.3) |
+| `TOP_K` ordered is accepted by `supports_op` and returns unordered ids | `code` (`ggml-sycl.cpp:3657`) + `measured-here` (6 FAIL, base 6 FAIL) |
+| `MUL_MAT` q8_0 `big=1` NaN, `MOE_GU` SWIGLU tolerance, `TOP_K_MASK` unsupported are pre-existing | `measured-here` (base legs `base-mulmat-q8-big`, `base-topk-ordered`, `base-topk-qsa`, `base-topk-mask`) |
+| `CONV_STATE_STORE` passes under its own case name; the `-o CONV_STATE_STORE` filter matches nothing | `measured-here` (`tbo-conv-store-twin` 23/23) + `code` (`test-backend-ops.cpp:7510`) |
+| The B70 boots at 332,032 cells with 0 eviction, 30205 MiB peak, load 2.2 s, and one downgrade key | `measured-here` (`clean-r*-sycl`) |
+| Throughput is 0.64–0.82× of OpenCL 2.0.1-1 on every paired metric (bar ≤ 5 %) | `measured-here` (3 interleaved rounds) |
+| Needles pass at 32k and 131k on both arms | `measured-here` (`needle-*-clean`) |
+| KL passes the answer-level bar on decode and prefill, with and without the oneDNN route | `measured-here` (twin-mode gates) |
+| The SYCL batched forward is not reproducible run to run with the oneDNN route on; it is with `GGML_SYCL_ENABLE_DNN=0` | `measured-here` (12 captures, `capdiff.py`, 5 knob probes, 3 served determinism legs) |
+| Turning the oneDNN route off costs nothing measurable in throughput | `measured-here` (3 interleaved rounds: pp693 +10 %, pp4k −5 %, pp32k −1 %, tg −0.5 %) |
+| Both arms' decode depends on host CPU availability, SYCL more than OpenCL (0.38× against 0.60× of their own speed with two cores saturated); the share of a SYCL step that is host time is unmeasured | `measured-here` (`s-c2-hog`, `o-c2-hog`); the split is **not** measured |
+| The first paired window's SYCL numbers (42–46 t/s) are contaminated by another unit's crash loop and do not reproduce | `measured-here` (journal, 3 clean rounds, pin rounds, hog experiment) |
+| The answers gate passes in all six batteries; the reference never scores a perfect run on this model, and the candidate's reproducible score is 3.00 of 10 | `measured-here` (6 batteries, `pruefstand` on the saved answers) |
+| MTP 2 does not fit the SYCL arm at the served context (105.7 %); both arms run it at 198,144 | `measured-here` (spill-guard lines, `mtp2-198k-*`) |
+| `--loop-file` / `qwen4exp_loop` is not implemented in arcint | `code` (`admission.h:43`, no flag in `src/`) |
+
+### 19.9 What is left (hand-off to the coordinator)
+
+- **Throughput** (0.64–0.82×) is the open item against the §5.4 bar. The gap is the general
+  kernel-efficiency gap of §13.8 and §18; the clean rounds give a stable baseline to work from, and
+  the oneDNN route's removal is not the fix (it costs 0–5 % on prefill and nothing on decode).
+- **The oneDNN route's non-reproducibility** is a defect of `ggml-sycl`'s oneDNN matmul on Xe2
+  (which part — a split-K reduction order, a scratchpad reuse, a race — was not localised; this task
+  was scoped to report, not to fix kernels). Until it is fixed or disabled, a served SYCL unit whose
+  prefill is batched has no reproducible greedy output, and `CLAUDE.md`'s "equivalence must be
+  byte-exact" cannot be met with the route on. The switch to turn it off is one environment variable
+  per unit; the measured price is in §19.8.
+- **`TOP_K_MASK` on SYCL** is a named decline: the served graph's 11 QSA layers fall back to the
+  unfused scatter path, and the scheduler splits those layers across the card and the CPU. It is the
+  one structural difference from the OpenCL arm that the served boot exposes, and the first candidate
+  for the next SYCL kernel; its cost in tokens per second is not isolated by any measurement here.
+- **MTP at the served context** needs either a smaller `--n-ctx` (the guard's 198,144) or a lighter
+  compute/draft accounting on SYCL; an operator decision, with the measured numbers in §19.7.
+- **Not run**: `-b 1024` KL; the Fusionator trace pair (`0730` vs `GGML_OPENCL_FUSIONATOR_TRACE`);
+  the replay (`LLAMA_GDN_REPLAY=1`) on the SYCL arm through the answers driver (the one battery that
+  tried ran it on the OpenCL arm only — `answers-leg.sh` did not pass `LEG_ENV` to the driver at the
+  time; it does now, untested for the replay variable); the `qwen4exp_loop` artifact (not admitted).
+- **Script defect found and fixed in this session**: `answers-leg.sh` did not read `LEG_ENV`, so
+  three batteries ran with the default route while labelled otherwise. The fix passes the variables
+  to the driver; the two batteries measured after the fix (`dnnoff-a/b`) are the ones to trust.
+- **Card host leg root** for every path named above: `arcint-sycl-507/` — `legs/<label>/` (header,
+  `server.log` or `run.log`, `sampler.log`, `done.txt`, `bench.txt`, `props.json`), `captures/*.kld`,
+  `answers/run/` (rows, verdicts, saved answers), the leg scripts `serve-leg.sh`, `tbo-leg.sh`,
+  `kl-leg.sh`, `determinism-leg.sh`, `answers-leg.sh`, `lib.sh`, `sampler.sh`, `bench.py`,
+  `needle.py`, `determinism.py`, `capdiff.py`, `kl-red.py`, and the queues `queue-507.sh` …
+  `queue-507s.sh`. The B70 lock was released after every leg; `arcint-qwen4.service` was left
+  `inactive` and :8092 silent, as the operator asked; the B60 was not touched by this session.
+- **Teardown**: every sweep was anchored on the leg's own `--port` (serve legs) or its own binary
+  path (ops and KL legs); `leftover=0` in every leg that records it; the two hog processes of the
+  contention experiment were killed by the PIDs the script started, and none remained afterwards.
