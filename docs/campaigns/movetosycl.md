@@ -1452,8 +1452,8 @@ count including the two BF16 triples as if unconditional; corrected here.)
 (DRM `card0`, 24480 MiB). Branch `feat/sycl-mvp2d-gate`, base `f124a982` (the integrated
 `movetosycl` tip = `99a98d6d` + §17's commits). Numbering note: §15 (MVP 3), §16 (MVP 2c-B) and
 §17 (TQ #496) exist on `movetosycl`, so this entry takes the next free number, §18.**
-`EXPECTED_PATCHES` on this tree is **456** (the brief's 454 is the pre-§15/§16 count: 495 added
-`0740`/`0741`, 496 added `0720`/`0722`); the series applies zero-fuzz on a fresh `74e7f44` extract
+`EXPECTED_PATCHES` on this tree is **456** (the brief's 454 is the count before §17: 495 added
+`0740`/`0741`, 496 added `0720`/`0722`, 454 → 456); the series applies zero-fuzz on a fresh `74e7f44` extract
 (456/456, 0 fuzz lines). No patch is added by this task; the four lints pass on the record commit
 (`test_patch_series_order` 4/4, `test_patch_attribution_lint` 20/20, `test_patches_parse` rc=0,
 `test_downgrade_check` 7/7).
@@ -1519,9 +1519,10 @@ Binary `da7f9cd3…`; every leg sampler-first, port-anchored, `ZE_AFFINITY_MASK=
 | `MUL_MAT_ID` (full) | timed out at 900 s (rc=137; 444 OK seen) | — | — | `tbo-mmid` (the full filter is > 15 min on B60, §11) |
 
 Per-op counts in `tbo-inkling2-ops` (212 OK): SITU 10, NORM_CLIP 8, SCALE 8 (+11 declined),
-DEPTH_MIX 44, LOOP_CONTROL 41, DYN_CONV_TWIN 9, CONV_DIRECT_TWIN 24, CONV_STORE_TWIN 23.
-(`DEPTH_MIX` 44 of the 89 printed lines are the tool's OK lines; 45 are the correctly-refused
-variants of §16.4. No FAIL.)
+DEPTH_MIX 89, LOOP_CONTROL 41, DYN_CONV_TWIN 9, CONV_DIRECT_TWIN 24, CONV_STORE_TWIN 23. No FAIL.
+(`DEPTH_MIX` 89: the leg's log prints all 89 lines as `: OK` — 44 non-`n_slot` shape cases and 45
+`n_slot=` variants, 0 refusal lines; §16.4's "44 passing + 45 correctly-refused" gloss does not
+match that log and is not rewritten here, §16.4 is 2c-B's record.)
 
 **Every FAIL, and its pre-existing proof (`measured-here`, same window, base `tbo-base`
 `589ba230…`):**
@@ -1622,10 +1623,11 @@ arm's greedy completion spends the whole cap inside the reasoning block and retu
 `content`** (`best_block("")` = `""` → 0/10); the OpenCL arm closes the block at ~3,597 tokens and
 returns the Lua code (1,327 chars, 10/10). Measured on the served config: SYCL `max_tokens=4000`
 → `finish=length`, `content` 0 chars, `reasoning_content` 9,396 chars, 4,000 completion tokens;
-SYCL `max_tokens=12000` → `finish=length`, `content` 0, reasoning 18,828 chars, 12,000 tokens;
-SYCL `max_tokens=6000` with **no** `think_budget` → `finish=length`, content 0, reasoning 22,994
-chars, 6,000 tokens (it never closes the block). OpenCL `max_tokens=4000` → `finish=stop`,
-content 1,327 chars, reasoning 9,401 chars, 3,597 tokens. The two arms' greedy reasoning traces
+OpenCL `max_tokens=4000` → `finish=stop`, content 1,327 chars, reasoning 9,401 chars, 3,597
+tokens. (Two longer SYCL probes agree but are **not retained**: a `max_tokens=12000` run's log
+file was overwritten by a later 40-token probe, and a `max_tokens=6000` run with no `think_budget`
+kept its decode line — `decode 6000 tok` — but not the reasoning text; the FAIL verdict does not
+depend on them.) The two arms' greedy reasoning traces
 diverge at **character 587** of the trace (both arms are greedy, temperature 0; the SYCL trace
 enters a repetition loop — `Text = "a,b\n\n\n\n…"` — and never emits the closer). The sampler log
 shows the forced think-budget closer fires on **both** arms (`think-budget: the thinking budget
@@ -1673,7 +1675,7 @@ sampler (`vram0` + `gtt`), 4 GiB `MemAvailable` watchdog, same window (legs `ben
 | tg32k (128 tok @ 36.5k) | 33.8 t/s (3.790 s; accept 34.8 % 65/187) | 16.6 t/s (7.712 s; 39.4 % 69/175) | **0.491×** |
 | Peak `vram0` | 24,188 MiB | 24,034 MiB | — |
 | Peak `gtt` | 308 MiB | 1,927 MiB | — |
-| GTT eviction (2 s sampler) | 0 (flat) | **0** (137 samples, 0 drops; flat at 1,927 MiB after load) | — |
+| GTT eviction (2 s sampler) | 0 (flat) | **0** (138 samples, 0 drops; flat at 1,927 MiB after load) | — |
 | `/props` `downgrades` at boot | `[]` | **`[]`** | — |
 | `/props` `downgrades` after the bench | `[]` | 1 key: `src=sycl op=FLASH_ATTN_EXT type_k=q8_0 hsk=128 path=tile reason=onednn-declined` ×2,016 | — |
 
@@ -1731,5 +1733,13 @@ is 8 s. The §13.5 DSpark-at-262144 negative is fixed. No GTT eviction.
   a fresh build of the pre-`0709` tree was not made in this window.
 - Card host leg root for every path named above: `arcint-sycl-491/` (legs `legs/*`, captures
   `captures/*.kld`, reports `reports/*.txt`, answers `answers/run/`).
-- The teardown trap held: every sweep anchored on the leg's own port or binary path; both served
-  units verified `loaded:true` after every leg (:8079 inkling, :8092 qwen4).
+- The teardown trap held: every sweep anchored on the leg's own port or binary path. Unit health
+  as recorded per leg: qwen4 (:8092) `loaded:true` wherever the leg records it (37/37 legs);
+  inkling (:8079) `loaded:true` in 16 leg headers (the 7 `base-*`/`cand-*` proof legs,
+  `tbo-FLASH_ATTN_EXT`, `tbo-FLASH_ATTN_EXT-hsk_128`, `tbo-elemwise`, `tbo-mmid`, `tbo-mulmat-f16`,
+  `tbo-mulmat-iq4nl`, `tbo-mulmat-q8`, `tbo-rows-cpy`, `tbo-sort`), an empty response in 18 (the 6
+  KL legs, the 4 needle legs, `tbo-fa-q8q4-bias`, `tbo-glu`, `tbo-inkling2-ops`, `tbo-mmid-iq4nl`,
+  `tbo-mmid-q4_0`, `tbo-mmid-q8_0`, `tbo-norms-rope`, `tbo-ssm-conv`), `(restarting)` in 1
+  (`boot-491-262k-dspark`), the heading with no body in the two bench `done.txt`, and no health
+  line at all in the answers leg — the check raced the ~8 s unit reload; both units were verified
+  `loaded:true` at session end.
