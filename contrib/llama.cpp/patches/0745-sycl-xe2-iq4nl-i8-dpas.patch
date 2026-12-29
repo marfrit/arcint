@@ -1,0 +1,799 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Mon, 29 Dec 2026 20:45:00 +0100
+Subject: [PATCH] sycl: 0745 - Xe2 INT8 DPAS IQ4_NL ESIMD GEMM for MUL_MAT and MUL_MAT_ID
+
+Extend the Xe2 INT8 DPAS (s8xs8) ESIMD GEMM of 0704 (dense-gemm-i8-xe2.cpp) to
+IQ4_NL, for the dense MUL_MAT and for the routed MUL_MAT_ID. The tile is 0704's:
+one ESIMD thread owns 16 weight rows x 32 tokens, the activations stay row-major
+int8 and are the DPAS A operand, the 16 weight rows are the VNNI-4 B operand. No
+FP16 weight staging and no table lookup anywhere: the weight nibbles are
+translated to the kvalues_iq4nl int8 codebook in registers and go straight into
+the XMX instruction.
+
+What differs from Q4_K, all in registers:
+
+- IQ4_NL has one 32-value block with one f16 scale and no minimum, so 0704's
+  per-256 int16 scale accumulation and its FP16 constant-term DPAS both
+  disappear. Each block's int32 product is converted once and scaled by
+  (d * dx) in f32.
+- The 32 codes of a block are indices into a non-linear 16-entry codebook, not
+  nibbles. They are decoded with the SWAR bit logic of 0707 (upstream PR
+  #35201), written here over a whole 16-row group at once instead of per lane:
+  no table load, no SLM.
+- The codebook values reach -127..113 against activations of -127..127, so one
+  32-term product reaches 32 * 127 * 127 = 516,128 and the int32 accumulator is
+  used directly (0704's centered nibbles keep the Q4_K product inside int16).
+
+MUL_MAT_ID runs on the device-built route schedule the FP16 grouped GEMM already
+uses (ggml_sycl_build_mmid_schedule, 32 routed rows a tile): work-group
+(row block, tile) is 16 rows of the tile's expert against the tile's routed
+rows, which the activation quantizer has gathered into the int8 surface; the
+store maps each routed row back to its slot and token. A schedule tile's rows
+start at tile.n0 while its surface columns start at tile * 32, so the two are
+kept apart (reading the route map at the surface column walks off the map, which
+is a device fault, not a wrong number). IQ4_NL expert weights are never
+reordered for MoE, so the grouped path is always the canonical layout; a
+reordered dense weight is read with one transposed 2D block load.
+
+Dispatch gates, all falling back to the existing path when they decline:
+GGML_SYCL_DENSE_IQ4NL_I8_DPAS (default 1), GGML_SYCL_DENSE_IQ4NL_I8_MAX_COLS
+(default 1024), GGML_SYCL_DENSE_IQ4NL_I8_MIN_WEIGHTS (default 4M values). A
+dense product needs N > MMVQ_MAX_BATCH_SIZE, M a multiple of 16, K a multiple
+of 32, f32 activations and destination, contiguous operands, and the Xe2 INT8
+XMX combination on the device. ggml-ftrace tags the two launches
+sycl_mm_dense_iq4nl_i8_dpas and sycl_mmid_iq4nl_i8_dpas;
+ggml_sycl_mul_mat_id_needs_sync mirrors the grouped gate so graph recording
+stays enabled.
+
+Measured on Arc Pro B60 (8086:e211, measured-here 2026-12-29, test-backend-ops
+sha256 39b78357): MUL_MAT type_a=iq4_nl 140/140, MUL_MAT_ID type_a=iq4_nl
+135/135, no new FAIL. The red case of the same battery with the SWAR bit3
+argument order of this kernel's first draft (sha256 a82e4f38) fails 2/140 with
+ERR 0.0049 against the 5e-4 bound, so the battery does see this kernel.
+
+Co-Authored-By: Antigravity <noreply@google.com>
+---
+diff --git a/ggml/src/ggml-sycl/common.hpp b/ggml/src/ggml-sycl/common.hpp
+index 76f8bcd..5a5d585 100644
+--- a/ggml/src/ggml-sycl/common.hpp
++++ b/ggml/src/ggml-sycl/common.hpp
+@@ -81,6 +81,9 @@ extern int g_ggml_sycl_dense_esimd_kranges;
+ extern int g_ggml_sycl_dense_i8_dpas;
+ extern int g_ggml_sycl_dense_i8_max_cols;
+ extern int64_t g_ggml_sycl_dense_i8_min_weights;
++extern int g_ggml_sycl_dense_iq4nl_i8_dpas;
++extern int g_ggml_sycl_dense_iq4nl_i8_max_cols;
++extern int64_t g_ggml_sycl_dense_iq4nl_i8_min_weights;
+ 
+ // ARC-LAB 0705: record a backend downgrade (logged once per distinct key, counted for /props).
+ void ggml_sycl_downgrade(const char * fmt, ...) GGML_ATTRIBUTE_FORMAT(1, 2);
+diff --git a/ggml/src/ggml-sycl/dense-gemm-i8.hpp b/ggml/src/ggml-sycl/dense-gemm-i8.hpp
+index 6035e49..23a5cf6 100644
+--- a/ggml/src/ggml-sycl/dense-gemm-i8.hpp
++++ b/ggml/src/ggml-sycl/dense-gemm-i8.hpp
+@@ -3,6 +3,7 @@
+ 
+ #include "common.hpp"
+ #include "dpct/helper.hpp"
++#include "fused-gemm.hpp"
+ #include "pool.hpp"
+ 
+ // Dense Xe2 INT8 DPAS (u8 x s8 -> int32) online-dequant ESIMD GEMM for Q4_K and Q5_K.
+@@ -14,4 +15,31 @@ bool ggml_sycl_dense_gemm_i8_xe2(ggml_type src0_type, const void * src0, const f
+                                  float * dst, int64_t M, int64_t N, int64_t K, bool reordered,
+                                  ggml_sycl_pool & pool, dpct::queue_ptr stream);
+ 
++
++// Dense Xe2 INT8 DPAS (s8 x s8 -> int32) online-dequant ESIMD GEMM for IQ4_NL, on the same tile as the Q4_K
++// kernel above. The 32 codes of a block are translated to kvalues_iq4nl int8 in registers with the SWAR bit
++// logic of patch 0707 (no table load, no SLM), the activations are q8_1-quantized per 32-value block, and
++// each block's int32 product is scaled by (d * dx) in f32.
++// Returns false when the device, layout, or shape is not covered so callers fall back.
++bool ggml_sycl_dense_gemm_iq4nl_i8_xe2(ggml_type src0_type, const void * src0, const float * src1,
++                                       float * dst, int64_t M, int64_t N, int64_t K, bool reordered,
++                                       ggml_sycl_pool & pool, dpct::queue_ptr stream);
++
++
++// MUL_MAT_ID on the same tile over the device-built route schedule (ggml_sycl_build_mmid_schedule, 32 routed
++// rows a tile): one launch for every expert. Returns false before queuing work when the type, shape, layout
++// or device is not covered, so the caller falls back to the FP16 grouped GEMM.
++bool ggml_sycl_grouped_gemm_iq4nl_i8_xe2(ggml_type src0_type, const void * src0_base, size_t expert_stride,
++                                         const ggml_sycl_grouped_gemm_rows & src1,
++                                         const ggml_sycl_grouped_gemm_rows & dst,
++                                         const int32_t * ids_dev, size_t ids_token_stride, int64_t n_as,
++                                         int64_t n_ids, int64_t n_tokens, int64_t M, int64_t K, bool reordered,
++                                         ggml_sycl_pool & pool, dpct::queue_ptr stream);
++
++
++// Everything ggml_sycl_grouped_gemm_iq4nl_i8_xe2 checks before it queues work; queues nothing.
++bool ggml_sycl_grouped_gemm_iq4nl_i8_xe2_supported(ggml_type src0_type, int64_t n_as, int64_t n_ids,
++                                                   int64_t n_tokens, int64_t M, int64_t K, bool reordered,
++                                                   dpct::queue_ptr stream);
++
+ #endif // GGML_SYCL_DENSE_GEMM_I8_HPP
+diff --git a/ggml/src/ggml-sycl/dense-gemm-iq4nl-i8-xe2.cpp b/ggml/src/ggml-sycl/dense-gemm-iq4nl-i8-xe2.cpp
+new file mode 100644
+index 0000000..7eec23d
+--- /dev/null
++++ b/ggml/src/ggml-sycl/dense-gemm-iq4nl-i8-xe2.cpp
+@@ -0,0 +1,570 @@
++#include "dense-gemm-i8.hpp"
++
++#include "fused-gemm-esimd.hpp"
++#include "grouped-gemm-core.hpp"
++
++#include <sycl/ext/intel/esimd.hpp>
++#include <sycl/ext/intel/esimd/xmx/dpas.hpp>
++#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
++
++#include <algorithm>
++#include <climits>
++#include <cstdint>
++#include <mutex>
++#include <unordered_map>
++
++// IQ4_NL on the Xe2 INT8 DPAS of 0704 (dense-gemm-i8-xe2.cpp), for MUL_MAT and MUL_MAT_ID.
++//
++// The 0704 tile is kept: one ESIMD thread owns 16 weight rows x 32 tokens, the activations stay row-major
++// int8 [N][K] and are the DPAS A operand ([8 tokens][32 k] a repeat), the 16 weight rows are the B operand
++// (VNNI-4, [8 k groups][16 rows] a repeat). IQ4_NL differs from Q4_K in three places, all in registers:
++//
++//   - one 32-value block with one f16 scale and no minimum: 0704's per-256 int16 scale accumulation and its
++//     FP16 constant-term DPAS both disappear. Each block's int32 product is converted once and scaled by
++//     (d * dx) in f32.
++//   - the 32 codes of a block are indices into a non-linear 16-entry codebook (kvalues_iq4nl), not nibbles.
++//     They are translated with the SWAR bit logic of 0707 (iq4nl_codes_to_int8, upstream PR #35201), written
++//     here over a whole 16-row group at once: no table load, no SLM, no per-lane scalar loop.
++//   - the codebook values reach -127..113 and the activations -127..127, so one 32-term product reaches
++//     32 * 127 * 127 = 516,128: the int32 accumulator is used directly (0704's centered nibbles keep the
++//     Q4_K product inside int16; the codebook values do not).
++//
++// The weight layout is the canonical block_iq4_nl [d 2][qs 16] (18 bytes, qs at 2 mod 4) or the reorder
++// (SoA) one ([qs][d] streams). The reorder form is read with one transposed 2D block load; the canonical
++// form with the slice's unaligned dword gather. MoE expert weights are never reordered for IQ4_NL
++// (opt_for_reorder_id), so MUL_MAT_ID always runs the canonical form.
++//
++// MUL_MAT_ID takes the device-built route schedule of the FP16 grouped GEMM (ggml_sycl_build_mmid_schedule,
++// GGML_SYCL_FG_BN = 32 routed rows a tile): work-group (row block, tile) is 16 rows of the tile's expert
++// against the tile's routed rows, which the activation quantizer has already gathered into the surface.
++
++#if defined(GGML_SYCL_SUPPORT_XMX) && (!defined(GGML_SYCL_XMX_AOT_SG) || GGML_SYCL_XMX_AOT_SG == 16)
++
++namespace {
++
++namespace syclexp = sycl::ext::oneapi::experimental;
++
++constexpr int NL_NW  = 16;      // Xe2 DPAS width: 16 weight rows per thread
++constexpr int NL_RC  = 8;       // 8 tokens per DPAS repeat
++constexpr int NL_TMM = 32;      // 32 tokens per thread / work-group
++constexpr int NL_NGM = NL_TMM / NL_RC;  // 4 groups of 8 tokens
++constexpr int NL_WG  = 16;      // 16 threads (256 weight rows) per work-group sharing L1 activations
++constexpr int NL_QK  = QK4_NL;  // 32 values a block, one DPAS repeat depth
++constexpr int NL_BLK = (int) sizeof(block_iq4_nl);  // 18 bytes
++
++// GGML_SYCL_FG_BN (32) routed rows a schedule tile, the surface column count of one tile
++static_assert(NL_TMM == GGML_SYCL_FG_BN, "the grouped kernel's tile is the schedule's tile");
++
++static bool device_supports_xe2_i8_dpas(dpct::queue_ptr stream) {
++    static std::mutex                             mtx;
++    static std::unordered_map<sycl::device, bool> cache;
++    const sycl::device dev = stream->get_device();
++    std::lock_guard<std::mutex> lock(mtx);
++    auto it = cache.find(dev);
++    if (it != cache.end()) {
++        return it->second;
++    }
++    bool ok = false;
++    try {
++        const auto combs = dev.get_info<syclexp::info::device::matrix_combinations>();
++        for (const auto & c : combs) {
++            const bool m_ok = (c.max_msize >= 8 || c.msize == 8);
++            const bool n_ok = (c.max_nsize >= 16 || c.nsize == 16);
++            const bool k_ok = (c.max_ksize >= 32 || c.ksize == 32);
++            const bool a_ok = (c.atype == syclexp::matrix::matrix_type::uint8 || c.atype == syclexp::matrix::matrix_type::sint8);
++            const bool b_ok = (c.btype == syclexp::matrix::matrix_type::sint8 || c.btype == syclexp::matrix::matrix_type::uint8);
++            if (m_ok && n_ok && k_ok && a_ok && b_ok) {
++                ok = true;
++                break;
++            }
++        }
++        GGML_LOG_INFO("dense_gemm_iq4nl_i8_xe2: Xe2 INT8 DPAS supported=%d (combinations=%zu)\n", (int) ok, combs.size());
++    } catch (...) {
++        ok = false;
++    }
++    cache[dev] = ok;
++    return ok;
++}
++
++// 8 nibbles of q4 -> kvalues_iq4nl int8, the low nibbles in val1 and the high nibbles in val2: the SWAR
++// bit logic of 0707 (upstream PR #35201) over a whole row group. Every step is an elementwise 32-bit
++// bitwise op, so the scalar decode vectorizes over the 16 rows of a DPAS B operand.
++template <int N>
++static ESIMD_INLINE void iq4nl_codes_to_int8(const sycl::ext::intel::esimd::simd<uint32_t, N> & q4,
++                                             sycl::ext::intel::esimd::simd<uint32_t, N> & val1,
++                                             sycl::ext::intel::esimd::simd<uint32_t, N> & val2) {
++    using namespace sycl::ext::intel::esimd;
++    const simd<uint32_t, N> l1 = q4 << 1;
++    const simd<uint32_t, N> l2 = q4 << 2;
++    const simd<uint32_t, N> l3 = q4 << 3;
++    const simd<uint32_t, N> r1 = q4 >> 1;
++    const simd<uint32_t, N> r2 = q4 >> 2;
++    const simd<uint32_t, N> r3 = q4 >> 3;
++
++    // 0707's four bit functions with their arguments in its order:
++    //   bit0(q4, r1, r2, r3), bit1(l1, q4, r1, r2), bit2(l2, l1, q4, r1), bit3(l3, l2, l1, q4)
++    const simd<uint32_t, N> bit0 = ~(r2 ^ ((q4 | r2) & ~(r1 ^ (r3 & (r1 | ~r2)))));
++    const simd<uint32_t, N> bit1 = l1 ^ ((l1 & ~q4) | (r1 & ~(l1 ^ r2)));
++    const simd<uint32_t, N> bit2 = (l2 & (q4 ^ r1)) | (l1 ^ (q4 | (l1 & r1)));
++    const simd<uint32_t, N> bit3 = ~((q4 | ~(l2 ^ l1)) & ~(l3 ^ (l2 | (l3 & l1))));
++
++    const simd<uint32_t, N> b01 = (bit0 & 0x55555555u) | (bit1 & 0xaaaaaaaau);
++    const simd<uint32_t, N> b23 = (bit2 & 0x55555555u) | (bit3 & 0xaaaaaaaau);
++    const simd<uint32_t, N> lo  = (b01 & 0x33333333u) | (b23 & 0xccccccccu);
++
++    const simd<uint32_t, N> c9_14 = r3 & ((q4 ^ r1) | (q4 ^ r2)) & 0x11111111u;
++    const simd<uint32_t, N> hi    = (q4 - c9_14) ^ 0x88888888u;  // remove the +128 offset
++
++    val1 = (lo & 0x0f0f0f0fu) | ((hi << 4) & 0xf0f0f0f0u);
++    val2 = ((lo >> 4) & 0x0f0f0f0fu) | (hi & 0xf0f0f0f0u);
++}
++
++// Activation quantizer on q8_1's grid (ggml quantize_row_q8_1_ref): one scale a 32-value block, code =
++// round(x / d) clamped to [-127, 127]. The surface is row-major [Npad][K] int8 (the DPAS A operand, a
++// zero-transpose coalesced write) and [K/32][Npad] f32 scales, so a token tile's scales of one block are
++// contiguous.
++//
++// Dense: column c is src1 row c (c < N), the padded columns read row 0 and are never stored.
++// MUL_MAT_ID: column c is route row tiles[c / 32].n0 + c % 32 of the schedule, gathered through the route
++// map; a column past the tile's last row reads the tile's first row and is never stored.
++static void quant_i8_32(const char * src1, size_t nb1, size_t nb2, int64_t ne1,
++                        const mmid_row_mapping * map, const ggml_sycl_grouped_gemm_tile * tiles,
++                        int8_t * xq, float * xd, int N, int Npad, int K, dpct::queue_ptr stream) {
++    const int        nb       = K / NL_QK;
++    const size_t     total_sg = (size_t) Npad * nb;
++    constexpr size_t sg_per_wg = 16;
++    constexpr size_t wg_size   = sg_per_wg * 16;
++    const size_t     n_wg      = (total_sg + sg_per_wg - 1) / sg_per_wg;
++
++    stream->parallel_for(
++        sycl::nd_range<1>(sycl::range<1>(n_wg * wg_size), sycl::range<1>(wg_size)),
++        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
++            auto         sg    = it.get_sub_group();
++            const int    lane  = (int) sg.get_local_linear_id();
++            const size_t sg_id = (size_t) it.get_group(0) * sg.get_group_linear_range() + sg.get_group_linear_id();
++            if (sg_id >= total_sg) {
++                return;
++            }
++            const int col = (int) (sg_id / nb);
++            const int ib  = (int) (sg_id - (size_t) col * nb);
++
++            const float * base;
++            if (map) {
++                const ggml_sycl_grouped_gemm_tile tile = tiles[col / NL_TMM];
++                int row = tile.n0 + col % NL_TMM;
++                if (row >= tile.n1) {
++                    row = tile.n0;
++                }
++                const mmid_row_mapping m = map[row];
++                base = (const float *) (src1 + (size_t) (m.i1 % ne1) * nb1 + (size_t) m.i2 * nb2) + (size_t) ib * NL_QK;
++            } else {
++                base = (const float *) src1 + (size_t) (col < N ? col : 0) * K + (size_t) ib * NL_QK;
++            }
++
++            // 16 lanes a 32-value block, two floats a lane
++            const float * p    = base + lane * 2;
++            const float   v0   = p[0];
++            const float   v1   = p[1];
++            float         amax = sycl::fmax(sycl::fabs(v0), sycl::fabs(v1));
++            amax = sycl::reduce_over_group(sg, amax, sycl::maximum<float>());
++
++            const float d     = amax / 127.0f;
++            const float inv_d = amax > 0.0f ? 127.0f / amax : 0.0f;
++            auto qint = [&](float x) -> int {
++                const int q = (int) sycl::rint(x * inv_d);
++                return q < -127 ? -127 : (q > 127 ? 127 : q);
++            };
++
++            int8_t * xq_row = xq + (size_t) col * K + (size_t) ib * NL_QK;
++            xq_row[2 * lane]     = (int8_t) qint(v0);
++            xq_row[2 * lane + 1] = (int8_t) qint(v1);
++            if (lane == 0) {
++                xd[(size_t) ib * Npad + col] = d;
++            }
++        });
++}
++
++// 16 weight rows x 32 activation rows of one weight matrix, over the whole K. AOS: the canonical layout.
++template <bool AOS>
++struct dense_gemm_iq4nl_i8_xe2_kernel {
++    using HW = ggml_sycl_xmx::xe2;
++    using L  = ggml_sycl_layout<block_iq4_nl>;
++    static constexpr grouped_gemm_esimd::field QS = grouped_gemm_esimd::field_of<block_iq4_nl, L::QS>();
++    static constexpr grouped_gemm_esimd::field D  = grouped_gemm_esimd::field_of<block_iq4_nl, L::D>();
++
++    const char *                    weights;
++    const uint32_t *                xq;
++    const float *                   xd;
++    float *                         dst;       // MUL_MAT: [N][M] f32
++    const mmid_row_mapping *        map;       // MUL_MAT_ID: route row -> (slot, token)
++    ggml_sycl_grouped_gemm_rows     dst_rows;  // MUL_MAT_ID: where a route row's dst is
++    const ggml_sycl_grouped_gemm_tile * tiles;  // MUL_MAT_ID: the schedule
++    int                             M;
++    int                             N;     // activation rows of the surface
++    int                             Npad;  // surface columns, a multiple of NL_TMM
++    int                             K;
++
++    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
++        run_at(it, (int) it.get_group(0), (int) it.get_group(1));
++    }
++
++    // The 16 rows' 4 qs dwords of block ib as [dword][row], the order the VNNI-4 B operand wants
++    ESIMD_INLINE sycl::ext::intel::esimd::simd<uint32_t, 4 * NL_NW> load_qs(
++        const grouped_gemm_esimd::slice<NL_NW, HW> & sl, const uint32_t * qs_soa, int ib, int r0) const {
++        using namespace sycl::ext::intel::esimd;
++        namespace xmx = ggml_sycl_xmx::esimd;
++        if constexpr (!AOS) {
++            // reorder (SoA): the qs stream is [row][K/2] bytes of 4-bit codes, one transposed 2D block load
++            const unsigned pitch = (unsigned) (K / 2);
++            return xmx::load_2d<HW, uint32_t, 4, NL_NW, 1, /*Transposed=*/true>(
++                qs_soa, pitch - 1, (unsigned) M - 1, pitch - 1, ib * 4, r0);
++        }
++        // canonical: the 16 qs bytes of a block start 2 mod 4, so the slice gathers them dword-wise with a
++        // 16-bit shift and returns [row][dword]; the B operand wants [dword][row]
++        simd<uint32_t, 4 * NL_NW> rw = sl.template rows<4>(QS, ib, 0);
++        simd<uint32_t, 4 * NL_NW>       w;
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            w.template select<NL_NW, 1>(j * NL_NW) = rw.template select<NL_NW, 4>(j);
++        }
++        return w;
++    }
++
++    // wg_m: the weight row block of the work-group (dim 0), tile: its token tile (dim 1), as 0704
++    ESIMD_INLINE void run_at(sycl::nd_item<2> it, int wg_m, int tile) const {
++        using namespace sycl::ext::intel::esimd;
++        namespace xmx = ggml_sycl_xmx::esimd;
++
++        const int sg = (int) it.get_local_id(1);
++        const int t0 = tile * NL_TMM;  // the surface column of the tile
++        const int r0 = (wg_m * NL_WG + sg) * NL_NW;
++
++        // MUL_MAT: the tile's rows are t0 ..; MUL_MAT_ID: they are the schedule's rows tile.n0 .., which the
++        // quantizer gathered into the surface columns t0 .. — the two differ, so the row base is kept apart
++        int n0 = t0;
++        int ncols = N - t0 < NL_TMM ? N - t0 : NL_TMM;
++        if (tiles) {
++            const ggml_sycl_grouped_gemm_tile t = tiles[tile];
++            if (t.n1 <= t.n0) {
++                return;
++            }
++            n0    = t.n0;
++            ncols = t.n1 - t.n0;
++        }
++        const bool active = r0 < M;
++        const int r0_safe = active ? r0 : (M - NL_NW);
++
++        const int nb      = K / NL_QK;
++        const int nblocks = M * nb;
++        const uint32_t * qs_soa = (const uint32_t *) (weights + (size_t) nblocks * QS.pre);
++        const grouped_gemm_esimd::slice<NL_NW, HW> sl = {
++            (const uint8_t *) weights, M, nb, nblocks, r0_safe, AOS, NL_BLK
++        };
++
++        const unsigned xq_pitch = (unsigned) K;
++
++        simd<float, NL_RC * NL_NW> acc[NL_NGM];
++#pragma unroll
++        for (int g = 0; g < NL_NGM; ++g) {
++            acc[g] = 0.0f;
++        }
++
++        simd<uint32_t, NL_TMM * 8> acur =
++            xmx::load_2d<HW, uint32_t, 8, NL_TMM>(xq, xq_pitch - 1, (unsigned) Npad - 1, xq_pitch - 1, 0, t0);
++        simd<uint32_t, 4 * NL_NW> qn = load_qs(sl, qs_soa, 0, r0_safe);
++
++        for (int ib = 0; ib < nb; ++ib) {
++            const int kn = (ib + 1 < nb) ? (ib + 1) : (nb - 1);
++            simd<uint32_t, 4 * NL_NW> qw = qn;
++            qn = load_qs(sl, qs_soa, kn, r0_safe);
++
++            // the block's f16 scale of each of the 16 rows
++            simd<uint16_t, NL_NW> dh = sl.u16(D, ib, 0);
++            const simd<float, NL_NW> d = simd<sycl::half, NL_NW>(dh.template bit_cast_view<sycl::half>());
++
++            // the tile's per-32 scales, [K/32][Npad] as the quantizer wrote them
++            simd<float, NL_RC> xv[NL_NGM];
++#pragma unroll
++            for (int g = 0; g < NL_NGM; ++g) {
++                xv[g] = block_load<float, NL_RC>(xd + (size_t) ib * Npad + t0 + NL_RC * g);
++            }
++
++            // the 16 rows x 32 codes as int8 in the VNNI-4 order of B: stored dword j holds k = 4j..4j+3 in
++            // its low nibbles and k = 16+4j..16+4j+3 in its high ones, so k group j is the low decode of
++            // dword j and k group j + 4 the high one
++            simd<uint32_t, 8 * NL_NW> codes = 0;
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                simd<uint32_t, NL_NW> c1, c2;
++                iq4nl_codes_to_int8<NL_NW>(qw.template select<NL_NW, 1>(j * NL_NW), c1, c2);
++                codes.template select<NL_NW, 1>(j * NL_NW)       = c1;
++                codes.template select<NL_NW, 1>((j + 4) * NL_NW) = c2;
++            }
++            simd<int8_t, 32 * NL_NW> b_s8 = codes.template bit_cast_view<int8_t>();
++
++            simd<int32_t, NL_RC * NL_NW> ir[NL_NGM];
++#pragma unroll
++            for (int u = 0; u < NL_NGM; ++u) {
++                simd<int8_t, NL_RC * 32> a_s8 =
++                    acur.template select<NL_RC * 8, 1>(u * NL_RC * 8).template bit_cast_view<int8_t>();
++                ir[u] = xmx::dpas<8, NL_RC, int32_t>(b_s8, a_s8);
++            }
++#pragma unroll
++            for (int u = 0; u < NL_NGM; ++u) {
++#pragma unroll
++                for (int rr = 0; rr < NL_RC; ++rr) {
++                    const simd<float, NL_NW> fai = simd<float, NL_NW>(ir[u].template select<NL_NW, 1>(rr * NL_NW));
++                    const float               xvr = xv[u][rr];
++                    acc[u].template select<NL_NW, 1>(rr * NL_NW) += (d * fai) * xvr;
++                }
++            }
++
++            // the next block's activations, issued while this block's DPAS runs
++            acur = xmx::load_2d<HW, uint32_t, 8, NL_TMM>(
++                xq, xq_pitch - 1, (unsigned) Npad - 1, xq_pitch - 1, kn * 8, t0);
++        }
++
++        if (!active) {
++            return;
++        }
++
++        if (map) {
++            // the tile's dst rows, gathered once: a 64-bit modulo per column is emulated, so it is done as
++            // one 32-bit vector op (as the FP16 grouped kernel does)
++            const int32_t *              mp = (const int32_t *) (map + n0);
++            const simd<uint32_t, NL_TMM> mo(0, sizeof(mmid_row_mapping));
++            const simd<int32_t, NL_TMM>  i1 = gather<int32_t, NL_TMM>(mp, mo);
++            const simd<int32_t, NL_TMM>  i2 = gather<int32_t, NL_TMM>(mp + 1, mo);
++            const simd<int32_t, NL_TMM>  r1 = i1 % simd<int32_t, NL_TMM>((int32_t) dst_rows.ne1);
++#pragma unroll
++            for (int c = 0; c < NL_TMM; ++c) {
++                if (c >= ncols) {
++                    continue;
++                }
++                float * out = (float *) (dst_rows.base + (size_t) r1[c] * dst_rows.nb1 + (size_t) i2[c] * dst_rows.nb2) + r0;
++                const simd<float, NL_NW> col = acc[c / NL_RC].template select<NL_NW, 1>((c % NL_RC) * NL_NW);
++                block_store<float, NL_NW>(out, col, element_aligned_tag{});
++            }
++        } else {
++#pragma unroll
++            for (int g = 0; g < NL_NGM; ++g) {
++#pragma unroll
++                for (int rr = 0; rr < NL_RC; ++rr) {
++                    const int tok = t0 + NL_RC * g + rr;
++                    if (tok < N) {
++                        block_store<float, NL_NW>(
++                            dst + (size_t) tok * M + r0, acc[g].template select<NL_NW, 1>(rr * NL_NW),
++                            element_aligned_tag{});
++                    }
++                }
++            }
++        }
++    }
++
++    auto get(syclexp::properties_tag) const {
++        return syclexp::properties{ sycl::ext::intel::experimental::grf_size<256> };
++    }
++};
++
++// MUL_MAT_ID: one launch over the schedule. Work-group (row block, tile) is 16 rows of the tile's expert
++// against the tile's routed rows.
++template <bool AOS>
++struct grouped_gemm_iq4nl_i8_xe2_kernel {
++    using K_ = dense_gemm_iq4nl_i8_xe2_kernel<AOS>;
++
++    const char *                     src0_dd;
++    size_t                           expert_stride;
++    const ggml_sycl_grouped_gemm_tile * tiles;
++    const uint32_t *                 xq;
++    const float *                    xd;
++    const mmid_row_mapping *         map;
++    ggml_sycl_grouped_gemm_rows      dst_rows;
++    int                              M;
++    int                              N;
++    int                              Npad;
++    int                              K;
++
++    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
++        const int t    = (int) it.get_group(1);
++        const int wg_m = (int) it.get_group(0);
++        const ggml_sycl_grouped_gemm_tile tile = tiles[t];
++        if (tile.n1 <= tile.n0) {
++            return;
++        }
++        K_ k = { src0_dd + (size_t) tile.expert * expert_stride, xq, xd, nullptr, map, dst_rows, tiles, M, N, Npad, K };
++        // the surface column t * 32 .. holds the tile's routed rows tile.n0 .., so the body's tile index is t
++        k.run_at(it, wg_m, t);
++    }
++
++    auto get(syclexp::properties_tag) const {
++        return syclexp::properties{ sycl::ext::intel::experimental::grf_size<256> };
++    }
++};
++
++// shape and layout gate, shared by MUL_MAT and MUL_MAT_ID
++static bool iq4nl_i8_shape_ok(int64_t M, int64_t K, bool reordered) {
++    if (M <= 0 || K < NL_QK || K % NL_QK != 0 || M % NL_NW != 0) {
++        return false;
++    }
++    if (reordered) {
++        // the transposed 2D load wants a 64-byte aligned surface and a pitch of whole 16-byte blocks
++        const int64_t qs_pitch = K / 2;
++        if (qs_pitch < 64 || qs_pitch % 16 != 0) {
++            return false;
++        }
++    }
++    return true;
++}
++
++// the activation surface and its scales, then the launch
++static bool launch_iq4nl_i8(const char * weights, size_t expert_stride, const char * src1, size_t nb1, size_t nb2,
++                            int64_t ne1, const mmid_row_mapping * map, const ggml_sycl_grouped_gemm_tile * tiles,
++                            const ggml_sycl_grouped_gemm_rows * dst_rows, int64_t n_tiles, int N,
++                            int M, int K, bool reordered, ggml_sycl_pool & pool, dpct::queue_ptr stream) {
++    if (!iq4nl_i8_shape_ok(M, K, reordered)) {
++        return false;
++    }
++    const size_t align = reordered ? 64 : 4;
++    if ((uintptr_t) weights % align != 0) {
++        return false;
++    }
++    if (N > INT_MAX / K || n_tiles > INT_MAX / NL_TMM) {
++        return false;
++    }
++
++    const int Npad = (int) (n_tiles * NL_TMM);
++
++    ggml_sycl_pool_alloc<int8_t> xq(pool, (size_t) Npad * K);
++    ggml_sycl_pool_alloc<float>  xd(pool, (size_t) (K / NL_QK) * Npad);
++
++    if (((uintptr_t) xq.get() % 64) != 0 || ((uintptr_t) xd.get() % 64) != 0) {
++        return false;
++    }
++
++    quant_i8_32(src1, nb1, nb2, ne1, map, tiles, xq.get(), xd.get(), N, Npad, K, stream);
++
++    const size_t n_wg_m = (size_t) ((M + NL_WG * NL_NW - 1) / (NL_WG * NL_NW));
++    const sycl::nd_range<2> range(sycl::range<2>(n_wg_m, n_tiles * NL_WG), sycl::range<2>(1, NL_WG));
++
++    if (tiles) {
++        if (reordered) {
++            stream->parallel_for(range, grouped_gemm_iq4nl_i8_xe2_kernel<false>{
++                                          weights, expert_stride, tiles, (const uint32_t *) xq.get(), xd.get(), map,
++                                          *dst_rows, M, N, Npad, K });
++        } else {
++            stream->parallel_for(range, grouped_gemm_iq4nl_i8_xe2_kernel<true>{
++                                          weights, expert_stride, tiles, (const uint32_t *) xq.get(), xd.get(), map,
++                                          *dst_rows, M, N, Npad, K });
++        }
++    } else if (reordered) {
++        stream->parallel_for(range, dense_gemm_iq4nl_i8_xe2_kernel<false>{
++                                      weights, (const uint32_t *) xq.get(), xd.get(), (float *) dst_rows->base,
++                                      nullptr, ggml_sycl_grouped_gemm_rows{}, nullptr, M, N, Npad, K });
++    } else {
++        stream->parallel_for(range, dense_gemm_iq4nl_i8_xe2_kernel<true>{
++                                      weights, (const uint32_t *) xq.get(), xd.get(), (float *) dst_rows->base,
++                                      nullptr, ggml_sycl_grouped_gemm_rows{}, nullptr, M, N, Npad, K });
++    }
++    return true;
++}
++
++}  // namespace
++
++bool ggml_sycl_dense_gemm_iq4nl_i8_xe2(ggml_type src0_type, const void * src0, const float * src1,
++                                       float * dst, int64_t M, int64_t N, int64_t K, bool reordered,
++                                       ggml_sycl_pool & pool, dpct::queue_ptr stream) {
++    if (src0_type != GGML_TYPE_IQ4_NL || g_ggml_sycl_dense_iq4nl_i8_dpas == 0 ||
++        g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 ||
++        !ggml_sycl_grouped_gemm_esimd_enabled() ||
++        !device_supports_xe2_i8_dpas(stream)) {
++        return false;
++    }
++    if (M <= 0 || N <= 0 || K <= 0 || M > INT_MAX || N > INT_MAX || K > INT_MAX) {
++        return false;
++    }
++    const int64_t n_tiles = (N + NL_TMM - 1) / NL_TMM;
++    // the dense launch has no tiles and no route map: dst_rows carries the plain [N][M] destination
++    const ggml_sycl_grouped_gemm_rows dense_dst = { (char *) dst, nullptr, N, (size_t) M * sizeof(float), 0 };
++    return launch_iq4nl_i8((const char *) src0, 0, (const char *) src1, 0, 0, 1, nullptr, nullptr, &dense_dst,
++                           n_tiles, (int) N, (int) M, (int) K, reordered, pool, stream);
++}
++
++// Everything the grouped launch checks before it queues work, as one predicate the graph recorder can
++// ask (ggml_sycl_mul_mat_id_needs_sync mirrors the launch with it). It queues nothing.
++bool ggml_sycl_grouped_gemm_iq4nl_i8_xe2_supported(ggml_type src0_type, int64_t n_as, int64_t n_ids,
++                                                   int64_t n_tokens, int64_t M, int64_t K, bool reordered,
++                                                   dpct::queue_ptr stream) {
++    if (src0_type != GGML_TYPE_IQ4_NL || g_ggml_sycl_dense_iq4nl_i8_dpas == 0 ||
++        g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 ||
++        !ggml_sycl_grouped_gemm_esimd_enabled() ||
++        !device_supports_xe2_i8_dpas(stream)) {
++        return false;
++    }
++    if (n_as <= 0 || n_as > GGML_SYCL_MMID_SCHED_MAX_EXPERTS || n_ids <= 0 || n_tokens <= 0 ||
++        n_ids > INT32_MAX / n_tokens || M <= 0 || K <= 0 || M > INT_MAX || K > INT_MAX) {
++        return false;
++    }
++    if (!iq4nl_i8_shape_ok(M, K, reordered)) {
++        return false;
++    }
++    const sycl::device device = stream->get_device();
++    if (device.get_info<sycl::info::device::max_work_group_size>() < 256 ||
++        device.get_info<sycl::info::device::local_mem_size>() < 3 * (n_as + 1) * sizeof(uint32_t)) {
++        return false;
++    }
++    const int64_t total_rows = n_ids * n_tokens;
++    const int64_t max_tiles  = total_rows <= n_as ? total_rows : n_as + (total_rows - n_as) / NL_TMM;
++    return max_tiles > 0 && max_tiles <= INT_MAX / NL_TMM && max_tiles * NL_TMM <= INT_MAX / K;
++}
++
++bool ggml_sycl_grouped_gemm_iq4nl_i8_xe2(ggml_type src0_type, const void * src0_base, size_t expert_stride,
++                                         const ggml_sycl_grouped_gemm_rows & src1,
++                                         const ggml_sycl_grouped_gemm_rows & dst,
++                                         const int32_t * ids_dev, size_t ids_token_stride, int64_t n_as,
++                                         int64_t n_ids, int64_t n_tokens, int64_t M, int64_t K, bool reordered,
++                                         ggml_sycl_pool & pool, dpct::queue_ptr stream) {
++    if (src1.ne1 <= 0 || dst.ne1 <= 0 ||
++        !ggml_sycl_grouped_gemm_iq4nl_i8_xe2_supported(src0_type, n_as, n_ids, n_tokens, M, K, reordered, stream)) {
++        return false;
++    }
++    if (expert_stride != 0 && expert_stride % (reordered ? 64 : 4) != 0) {
++        return false;
++    }
++
++    const int64_t total_rows = n_ids * n_tokens;
++    const int64_t max_tiles  = total_rows <= n_as ? total_rows : n_as + (total_rows - n_as) / NL_TMM;
++
++    ggml_sycl_pool_alloc<mmid_row_mapping>            rows(pool, total_rows);
++    ggml_sycl_pool_alloc<ggml_sycl_grouped_gemm_tile> tiles(pool, max_tiles);
++    ggml_sycl_pool_alloc<uint32_t>                    offsets(pool, n_as + 1);
++    if (!ggml_sycl_build_mmid_schedule(ids_dev, ids_token_stride, n_as, n_ids, n_tokens, max_tiles, rows.get(),
++                                       tiles.get(), offsets.get(), stream)) {
++        return false;
++    }
++
++    return launch_iq4nl_i8((const char *) src0_base, expert_stride, src1.base, src1.nb1, src1.nb2, src1.ne1,
++                           rows.get(), tiles.get(), &dst, max_tiles, (int) total_rows, (int) M, (int) K, reordered,
++                           pool, stream);
++}
++
++#else
++
++bool ggml_sycl_dense_gemm_iq4nl_i8_xe2(ggml_type, const void *, const float *, float *,
++                                       int64_t, int64_t, int64_t, bool,
++                                       ggml_sycl_pool &, dpct::queue_ptr) {
++    return false;
++}
++
++bool ggml_sycl_grouped_gemm_iq4nl_i8_xe2_supported(ggml_type, int64_t, int64_t, int64_t, int64_t, int64_t, bool,
++                                                   dpct::queue_ptr) {
++    return false;
++}
++
++bool ggml_sycl_grouped_gemm_iq4nl_i8_xe2(ggml_type, const void *, size_t, const ggml_sycl_grouped_gemm_rows &,
++                                         const ggml_sycl_grouped_gemm_rows &, const int32_t *, size_t, int64_t,
++                                         int64_t, int64_t, int64_t, int64_t, bool, ggml_sycl_pool &,
++                                         dpct::queue_ptr) {
++    return false;
++}
++
++#endif
+diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
+index 32adf35..601d408 100644
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -168,6 +168,9 @@ int g_ggml_sycl_dense_esimd_kranges = -1;
+ int g_ggml_sycl_dense_i8_dpas = 1;
+ int g_ggml_sycl_dense_i8_max_cols = 1024;
+ int64_t g_ggml_sycl_dense_i8_min_weights = 4 * 1024 * 1024;
++int g_ggml_sycl_dense_iq4nl_i8_dpas = 1;
++int g_ggml_sycl_dense_iq4nl_i8_max_cols = 1024;
++int64_t g_ggml_sycl_dense_iq4nl_i8_min_weights = 4 * 1024 * 1024;
+ int g_ggml_sycl_mmvq_wide = 1;
+ int g_ggml_sycl_enable_xmx_esimd = 1;
+ int g_ggml_sycl_xmx_max_cols = GGML_SYCL_XMX_MAX_COLS_DEFAULT;
+@@ -513,6 +516,9 @@ static void ggml_check_sycl() try {
+         g_ggml_sycl_dense_i8_dpas = ggml_sycl_get_env("GGML_SYCL_DENSE_I8_DPAS", 1);
+         g_ggml_sycl_dense_i8_max_cols = ggml_sycl_get_env("GGML_SYCL_DENSE_I8_MAX_COLS", 1024);
+         g_ggml_sycl_dense_i8_min_weights = ggml_sycl_get_env("GGML_SYCL_DENSE_I8_MIN_WEIGHTS", 4 * 1024 * 1024);
++        g_ggml_sycl_dense_iq4nl_i8_dpas = ggml_sycl_get_env("GGML_SYCL_DENSE_IQ4NL_I8_DPAS", 1);
++        g_ggml_sycl_dense_iq4nl_i8_max_cols = ggml_sycl_get_env("GGML_SYCL_DENSE_IQ4NL_I8_MAX_COLS", 1024);
++        g_ggml_sycl_dense_iq4nl_i8_min_weights = ggml_sycl_get_env("GGML_SYCL_DENSE_IQ4NL_I8_MIN_WEIGHTS", 4 * 1024 * 1024);
+         g_ggml_sycl_mmvq_wide = ggml_sycl_get_env("GGML_SYCL_MMVQ_WIDE", 1);
+         g_ggml_sycl_enable_xmx_esimd = ggml_sycl_get_env("GGML_SYCL_ENABLE_XMX_ESIMD", 1);
+         g_ggml_sycl_xmx_max_cols = std::max(0, ggml_sycl_get_env("GGML_SYCL_XMX_MAX_COLS", GGML_SYCL_XMX_MAX_COLS_DEFAULT));
+@@ -670,6 +676,9 @@ static void ggml_check_sycl() try {
+         GGML_LOG_INFO("  GGML_SYCL_DENSE_ESIMD_MIN_WEIGHTS: %lld\n", (long long) g_ggml_sycl_dense_esimd_min_weights);
+         GGML_LOG_INFO("  GGML_SYCL_DENSE_I8_DPAS: %d (max_cols=%d, min_weights=%lld)\n",
+                       g_ggml_sycl_dense_i8_dpas, g_ggml_sycl_dense_i8_max_cols, (long long) g_ggml_sycl_dense_i8_min_weights);
++        GGML_LOG_INFO("  GGML_SYCL_DENSE_IQ4NL_I8_DPAS: %d (max_cols=%d, min_weights=%lld)\n",
++                      g_ggml_sycl_dense_iq4nl_i8_dpas, g_ggml_sycl_dense_iq4nl_i8_max_cols,
++                      (long long) g_ggml_sycl_dense_iq4nl_i8_min_weights);
+         GGML_LOG_INFO("  GGML_SYCL_XMX_GATHER_SHAPES: %d\n", g_ggml_sycl_xmx_gather_shapes);
+         GGML_LOG_INFO("  GGML_SYCL_XMX_EMULATED_HW: %d\n", g_ggml_sycl_xmx_emulated_hw);
+         GGML_LOG_INFO("  GGML_SYCL_DYNAMIC_PRECISION: %s\n",
+@@ -5474,6 +5483,22 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
+                             ggml_type_name(src0->type), (int) src0->ne[0],
+                             dense_n <= 80 ? "9-80" : dense_n <= 512 ? "81-512" : "513+");
+     }
++    if (g_ggml_sycl_dense_iq4nl_i8_dpas != 0 && g_ggml_sycl_enable_esimd && !split && dst->op == GGML_OP_MUL_MAT &&
++        src0->type == GGML_TYPE_IQ4_NL &&
++        src0->ne[2] == 1 && src0->ne[3] == 1 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
++        dense_n > MMVQ_MAX_BATCH_SIZE && dense_n <= g_ggml_sycl_dense_iq4nl_i8_max_cols &&
++        src0->ne[0] * src0->ne[1] >= g_ggml_sycl_dense_iq4nl_i8_min_weights && src1->ne[2] == 1 && src1->ne[3] == 1 &&
++        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
++        !can_use_xmx_batch(ctx.device, src0, src1)) {
++        const auto * extra     = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
++        const bool   reordered = extra && extra->optimized_feature.reorder;
++        if (ggml_sycl_dense_gemm_iq4nl_i8_xe2(src0->type, src0->data, (const float *) src1->data,
++                                              (float *) dst->data, src0->ne[1], src1->ne[1], src0->ne[0],
++                                              reordered, ctx.pool(), ctx.stream())) {
++            g_sycl_ftrace_kernel = "sycl_mm_dense_iq4nl_i8_dpas";
++            return;
++        }
++    }
+     if (g_ggml_sycl_dense_esimd_max_cols != 0 && g_ggml_sycl_enable_esimd && !split && dst->op == GGML_OP_MUL_MAT &&
+         ggml_is_quantized(src0->type) && src0->ne[2] == 1 && src0->ne[3] == 1 && src1->type == GGML_TYPE_F32 &&
+         dst->type == GGML_TYPE_F32 && dense_n > MMVQ_MAX_BATCH_SIZE &&
+@@ -6111,6 +6136,39 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
+         opt_for_reorder_id(&ctx, src0);
+     }
+ 
++    // 0745: IQ4_NL on the Xe2 INT8 DPAS, over the same device schedule as the FP16 grouped GEMM. IQ4_NL
++    // experts are never reordered for MoE (opt_for_reorder_id), so this is the canonical layout.
++    if (g_ggml_sycl_dense_iq4nl_i8_dpas != 0 && g_ggml_sycl_enable_esimd &&
++        src0->type == GGML_TYPE_IQ4_NL && ggml_sycl_mul_mat_id_device_sched_eligible(dst)) {
++        const bool reordered = src0->extra && ((const ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder;
++        const ggml_sycl_grouped_gemm_rows src1_rows = { (char *) src1->data, nullptr, ne11, nb11, nb12 };
++        const ggml_sycl_grouped_gemm_rows dst_rows = { (char *) dst->data, nullptr, ne1, nb1, nb2 };
++        if (ggml_sycl_grouped_gemm_iq4nl_i8_xe2(src0->type, src0->data, nb02, src1_rows, dst_rows,
++                (const int32_t *) ids->data, ids->nb[1], n_as, n_ids, ids->ne[1], ne01, ne10, reordered,
++                ctx.pool(), stream)) {
++            g_sycl_ftrace_kernel = "sycl_mmid_iq4nl_i8_dpas";
++            // the schedule drops skipped slots (id == -1), so their dst rows are zeroed here
++            const char * ids_data = (const char *) ids->data;
++            const size_t ids_nb1  = ids->nb[1];
++            char *       dst_data = (char *) dst->data;
++            const int    nth      = (int) std::min<int64_t>(ne0, 256);
++            stream->parallel_for(
++                sycl::nd_range<2>(sycl::range<2>(ids->ne[1], n_ids * nth), sycl::range<2>(1, nth)),
++                [=](sycl::nd_item<2> item) {
++                    const int64_t iid1 = item.get_group(0);
++                    const int64_t id   = item.get_group(1);
++                    if (*(const int32_t *) (ids_data + iid1*ids_nb1 + id*sizeof(int32_t)) != -1) {
++                        return;
++                    }
++                    float * row = (float *) (dst_data + id*nb1 + iid1*nb2);
++                    for (int64_t j = item.get_local_id(1); j < ne0; j += nth) {
++                        row[j] = 0.0f;
++                    }
++                });
++            return;
++        }
++    }
++
+     if (ggml_sycl_mul_mat_id_device_sched_eligible(dst)) {
+         if (g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F32 &&
+             ggml_sycl_xmx_gather_type_enabled(src0->type)) {
+@@ -7914,6 +7972,12 @@ static bool ggml_sycl_mul_mat_id_needs_sync(ggml_backend_sycl_context * ctx, con
+         return reordered ? !ggml_sycl_mul_mat_vec_q_id_reorder_supports_type(src0->type) :
+                            !ggml_sycl_mul_mat_vec_q_id_supports_type(src0->type);
+     }
++    if (src0->type == GGML_TYPE_IQ4_NL && ggml_sycl_mul_mat_id_device_sched_eligible(dst) &&
++        ggml_sycl_grouped_gemm_iq4nl_i8_xe2_supported(src0->type, src0->ne[2], ids->ne[0], ids->ne[1],
++                                                      src0->ne[1], src0->ne[0], reordered, ctx->stream())) {
++        // 0745 runs on the device schedule and never reorders: no host wait
++        return false;
++    }
+     return !ggml_sycl_mul_mat_id_device_sched_eligible(dst) ||
+            !ggml_sycl_grouped_dequant_gemm_device_supported(src0->type, reordered, ggml_sycl_src1_prec(dst),
+                src0->ne[2], ids->ne[0], ids->ne[1], src0->ne[1], src0->ne[0], ctx->stream());
