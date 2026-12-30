@@ -3663,3 +3663,262 @@ B70 alone); the card is named in the same line both times: `Intel(R) Arc(TM) Pro
   `ExecStart` and Environment untouched) and answers `{"loaded":true,"model":"qwen4-35b-a3b",…}` on
   :8092 with the load line `… OpenCL device 0:0, in 22.3 s; 1 lane x 332032 ctx`; the B60 unit
   `arcint-inkling.service` was not touched by this session and stayed `active` throughout.
+## 26. TQ #511 — Xe2 INT8 DPAS dense Q8_0 (`0746`): the full-ubatch trace overturns the premise, and the reordered-weight arm lands
+
+**Date 2026-12-30. Evidence class `measured-here` throughout unless marked. Card B60 `8086:e211`
+(DRM `card0`, 24480 MiB). Branch `feat/sycl-q8dense-i8-dpas`, rebased onto `movetosycl` `cf146d61`
+(the 462-patch tree: 0742, 0744, 0745, 0748, 0749, 0750 included). Patch
+`0746-sycl-xe2-q8-0-i8-dpas.patch` (5 files: `common.hpp`, `dense-gemm-i8.hpp`,
+`dense-gemm-q8-0-i8-xe2.cpp` new, `ggml-sycl.cpp`, `tests/test-backend-ops.cpp`), regenerated against
+the 462-patch tree; 463 in the series on this branch (462 + 0746, 0746 in byte order before 0748),
+zero-fuzz on a fresh `74e7f44` extract, 463/463 applied. **Provisional section number: §26** — the
+integrated tree carries §19 #507, §20 #504, §21 #506, §22 #503, §23 #512, §24 #515 and #513 takes §25.
+`EXPECTED_PATCHES` 462 → 463; four lints green (`test_patch_series_order` 4/4,
+`test_patch_attribution_lint` 20/20, `test_patches_parse` rc=0, `test_downgrade_check` 7/7).**
+
+**VERDICT: the arm ships, gated to the reorder (SoA) weight layout. The served throughput gate of
+§18.6 is unchanged — the q8_0 dense `MUL_MAT` is 2.2 % of a 1,024-row served prefill graph, not 85.5 %.**
+
+### 26.1 The diagnosis: what `sycl_mm_xmx_batch_q8_0` is, and where the 144 ms went (`code` + `measured-here`)
+
+`sycl_mm_xmx_batch_q8_0` is **not** the oneDNN path. `ggml-sycl.cpp:5643` (462-patch tree):
+`g_sycl_ftrace_kernel = (src1->ne[1] > 1) ? "sycl_mm_xmx_batch" : "sycl_mm_mmvq";` inside the
+`use_mul_mat_vec_q` branch, which calls `ggml_sycl_op_mul_mat<quantize_q8_1>(..., ggml_sycl_op_mul_mat_vec_q)`.
+At `N <= GGML_SYCL_XMX_MAX_COLS` (default 80) that is `ggml_sycl_mul_mat_vec_q_xmx` (mmvq.cpp:2128)
+running the reordered-weight XMX ESIMD mat-vec-batch kernel `xmx_traits_q8_0` (esimd.hpp:982) —
+int8 x int8 DPAS over up to 80 token columns. The `_q8_0` suffix is 0701's `kname += ggml_type_name(src0->type)`.
+The oneDNN FP16 dequant GEMM is the **fallback** name `sycl_mm_dequant_f16_dnnl_q8_0`
+(`ggml-sycl.cpp:3541`), reached when `use_mul_mat_vec_q` is false.
+
+**The #504 trace's 144.3 ms (leg `trace-504` on the card host) is 2 first-touch reorder
+copies, not compute.** The traced graph is a small-row graph (max token cols 12; the knob records the
+first graphs a phase after `skip=2`):
+
+| traced prefill graph | total | `sycl_mm_xmx_batch_q8_0` | launches | N (token cols) |
+|---|---:|---:|---:|---:|
+| step 2 | 168.76 ms | 144.33 ms (85.5 %) | 352 | 3 |
+| step 3 | 116.06 ms | 60.10 ms (51.8 %) | 352 | 12 |
+
+Of the 144.33 ms, **`node_22` (`blk.0.attn_k.weight`, 2304x1024) is 78.54 ms and `node_7744`
+(`blk.18.attn_k.weight`) is 26.18 ms — 104.7 ms (72.6 %) in two nodes**; the other 350 launches are
+39.6 ms total (p50 58.9 µs, p99 807 µs). Those two nodes are the one-time **reorder** cost:
+`opt_for_reorder` → `reorder_qw` (`reorder_qw_q8_0`, `ggml-sycl.cpp:4796`) installs the SoA layout
+the first time a q8_0 weight takes MMVQ at `ne[1] <= 8`; 0730's `device_us` attributes that one-time
+copy to the MUL_MAT node it happens under. The 1,292 M q8_0 weight values per graph are 1,372.8 MB
+of q8_0 (2,584 MB as f16 staging); at 3 token columns that is 9.5 GB/s effective over the weight
+bytes — a mat-vec, not a GEMM.
+
+### 26.2 The full-ubatch trace (measured-here): the premise does not hold at the served row count
+
+The #504 window never traced a 1,024-row ubatch. This one did — leg
+`trace-ub1024-multi` on the card host (baseline binary `arcint-504-green4` `ba1e2d83`,
+`GGML_SYCL_FUSIONATOR_STEPS=8 GGML_SYCL_FUSIONATOR_SKIP=0`, prompt 14,336 chars → 4,554 tokens in
+1,024-row ubatches):
+
+| prefill step | rows | graph ms | q8_0 dense `MUL_MAT` | `MUL_MAT_f32` | `MUL_MAT_ID` | `mmid_iq4nl_i8_dpas` |
+|---|---:|---:|---:|---:|---:|---:|
+| 0 (cold first) | 12 | 5,970.6 | **5,625.9 (94.2 %)** `sycl_mm_dequant_f16_dnnl_q8_0` | 54.6 | 170.8 | 7.5 |
+| 1 | 1024 | 1,518.4 | **81.7 (5.4 %)** | **1,353.3 (89.1 %)** | — | 8.7 |
+| 2 | 1024 | 1,523.7 | **34.0 (2.2 %)** | **1,407.5 (92.4 %)** | — | 8.6 |
+| 3 | 1024 | 1,514.6 | **33.5 (2.2 %)** | **1,398.9 (92.4 %)** | — | 8.8 |
+| 5 | 1024 | 1,509.1 | **33.8 (2.2 %)** | **1,392.2 (92.3 %)** | — | 8.7 |
+| 6 | 3 | 112.2 | **86.7 (77.3 %)** `sycl_mm_xmx_batch_q8_0` | 5.2 | — | 2.7 |
+
+**At the served 1,024-row ubatch the q8_0 dense `MUL_MAT` is 2.2 % (34 ms of 1,524 ms), and 92.4 % is
+`sycl_MUL_MAT_f32`** — 48 nodes of shape `ne = [1025, 24, 1024, 1]` (src0 = `PAD([16, 1025])` of
+`blk.N.attn_rel_bias.weight` f32; src1 = `MUL(NORM_CLIP(blk.N.attn_rel.weight), blk.N.attn_rel_clip.weight)`),
+the Inkling-2 attention **relative-position-bias matmul**: a batched K=16 f32 GEMM `[16 x 1025] x [16 x 24]`
+per head, 24 heads x 1,024 tokens, 48 launches a graph (2 per layer x 24 layers), 1,384.9 ms of the
+1,392.2 ms at ~28.9 ms each. That is the next lever for the §18.6 prefill gate, not q8_0 dense.
+
+The q8_0 dense `MUL_MAT` at N = 1024 is the two-pass FP16 oneDNN path for every shape except two:
+`ggml_sycl_dense_esimd_max_cols(Q8_0)` is 256 and `g_ggml_sycl_dense_esimd_min_weights` is 16 M
+values, so M=1024 x K=2304 = 2.36 M is below it and falls to `to_fp16_sycl` + oneDNN; and the two
+7.08 M-value weights (M=3072 K=2304, M=2304 K=3072) meet the dense ESIMD gate.
+
+### 26.3 What was built (`code`): `0746`, Xe2 INT8 DPAS dense Q8_0 on the 0704 tile
+
+`dense-gemm-q8-0-i8-xe2.cpp` — the 0704 tile (one ESIMD thread owns 16 weight rows x 32 tokens; the
+activations are the row-major int8 DPAS A operand, the 16 weight rows the VNNI-4 B operand; int32
+accumulator), extended to Q8_0, which is the simplest format on it: one 32-value block with one f16
+scale and no minimum (like IQ4_NL, so 0704's per-256 int16 scale accumulation and its FP16
+constant-term DPAS both disappear), the 32 codes signed int8 in k order (no codebook, no nibble
+decode), each block's int32 product converted once and scaled by `(d * dx)` in f32. Codes reach
+-127..127 against activations of -127..127, so one 32-term product reaches 516,128 and the int32
+accumulator is used directly. The activations are q8_1-quantized per 32-value block in registers
+(one scale a block, `round(x / d)` clamped to [-127, 127]) into a row-major `[Npad][K]` int8 surface
+and `[K/32][Npad]` f32 scales; no FP16 weight staging.
+
+- **The reorder (SoA) weight layout only.** The qs stream is `[row][K]` bytes, read with one
+  transposed 2D block load per block and row group; d is one f16 scale a block. The canonical
+  `block_q8_0` (`[d 2][qs 32]`, 34 bytes, qs at 2 mod 4) is declined: measured on B60 its shifted
+  dword gather is **1.01-1.31x** the FP16 oneDNN dequant GEMM, while the reorder layout is
+  **1.70-1.74x** it (the perf table below). The dispatch admits reordered weights only.
+- **Two token tile widths, picked by N**: 32 tokens (0704's tile) below N = 512, 64 tokens (two
+  32-row activation block loads — the 2D block load caps at 32 rows — halves the weight re-read per
+  token tile) from N = 512. The 64-token tile measured 0.92-1.10x the 32-token one at N >= 512 and
+  1.3x slower below N = 16, which is why both are built.
+- Dispatch gate mirrors 0704/0745: `GGML_SYCL_DENSE_Q8_0_I8_DPAS` (default 1),
+  `_MAX_COLS` (1024), `_MIN_WEIGHTS` (4 M values); a dense product, N > `MMVQ_MAX_BATCH_SIZE`,
+  f32 activations and destination, contiguous operands, the reorder layout, the Xe2 INT8 XMX
+  combination on the device, `!can_use_xmx_batch`; anything else falls back to the existing path.
+  ggml-ftrace tags the launch `sycl_mm_dense_q8_0_i8_dpas`.
+- `docs/switches.md` (Tuning section): rows for `GGML_SYCL_DENSE_Q8_0_I8_DPAS`,
+  `GGML_SYCL_DENSE_Q8_0_I8_MAX_COLS`, `GGML_SYCL_DENSE_Q8_0_I8_MIN_WEIGHTS` (patch 0746, default
+  on, the fire count 144 launches a 1,024-row graph, 1.70x/1.74x on the two weights above the gate,
+  the neutral end-to-end A/B, the reordered-only scope). Note the pre-existing gap: the 0704
+  `GGML_SYCL_DENSE_I8_*` knobs have no rows either; not fixed here.
+- `tests/test-backend-ops.cpp`: q8_0 joins the reorder-then-big-batch cases (a small-batch mul_mat
+  installs the reorder, the wide one reads it) plus one case wide enough for the arm's gate
+  (n=256, m=16384), so the reordered path is covered at the shipped defaults. No `needs_sync`
+  change: this is a dense `MUL_MAT` on the reorder layout, not a device-schedule path.
+
+### 26.4 Ops battery and perf (`measured-here`)
+
+`test-backend-ops` (binary `e1c539a3`, the final 457-patch build of the pre-rebase branch — the measurements below are that build; the patch is regenerated against the 462-patch tree with the kernel source byte-identical; the intermediate `a77018fb` is the
+same reorder-only kernel without the new `n=256,m=16384` test case), shipped defaults unless the row
+says so, B60, 2/2 backends:
+
+| leg | result |
+|---|---|
+| `MUL_MAT type_a=q8_0` | **326/328**, the 2 pre-existing `big=1` NaN (`m=3072,n=1024` and `m=24,n=1025`, the FP16 oneDNN overflow of §11.5) |
+| `MUL_MAT type_a=q8_0` with the arm off (`_DPAS=0`) | **326/328**, the same two FAILs |
+| `MUL_MAT type_a=q8_0` with `_MIN_WEIGHTS=0` (arm forced over every shape, 32-token canonical draft) | 327/328 on the pre-reorder-only build (`1a268fc0`), 326/328 on the shipped reorder-only build |
+| `ADD type=q8_0` (the reorder-then-big-batch cases, `-o ADD -p type=q8_0`) | **3/3 OK** (`n=256,m=16,r=4`, the pre-existing `n=64,m=64` q8_0 case, and the new `n=256,m=16384` q8_0 case the patch adds at the 4M default gate) |
+
+No new FAIL: the shipped reorder-only build matches the arm-off count exactly (the one extra pass
+of the pre-reorder-only build was `m=3072,n=1024,big=1` — the kernel replaced a NaN with a number
+— and it is gone now that canonical weights stay with the existing path).
+
+`test-backend-ops perf -o MUL_MAT -p type_a=q8_0` times **canonical** weights (the battery does
+not install the reorder), so the arm-on table of `perf-q8-tmm` vs `perf-q8-off` is the canonical
+measurement: the arm is 1.01-1.31x slower there (`m=4096 n=512 k=14336` 1.31x, `m=3072 n=512` 1.12x,
+`m=3072 n=1024` 1.15x), which is why the dispatch is reordered-only. The reordered-weight
+measurement is the served trace (`trace-ub1024-cand2` vs `trace-ub1024-multi`, arm on with the
+tile-switched kernel): `M=3072 K=2304 N=1024` **9.19 ms → 5.39 ms (1.70x)** and `M=2304 K=3072 N=1024`
+**4.41 ms → 2.53 ms (1.74x)** over the 96 and 48 launches; the other q8_0 shapes are unchanged
+(`M=1024 K=2304` 8.77 → 8.69, `M=384` 4.84 → 4.63, `M=24` 5.04 → 5.04, `M=32` 1.51 → 1.52; they are
+below the 4 M-value gate and stay on the oneDNN path).
+
+### 26.5 The served gate: paired Inkling-2-Mini (`measured-here`)
+
+Served config of §18.6, B60, `bench.py` (warmup / pp693 / pp4k / tg d0 / pp32k / tg32k), 2 s
+port-anchored sampler, 4 GiB watchdog, same window, one process a leg. Arms: OpenCL `2.0.1-1`
+`/usr/bin/arcint` (`9dae38d8`); SYCL `arcint-510` (`706d8d3c`, shipped defaults, arm on); the same
+binary with the arm off (`_DPAS=0`).
+
+| metric | OpenCL | SYCL arm on | SYCL arm off | on vs off |
+|---|---:|---:|---:|---:|
+| pp693 (828 tok) | 994.3 t/s | 402.5 | 383.7 | +4.9 % |
+| pp4k (4,554 tok) | 1,226.3 t/s | 337.0 | 338.3 | −0.4 % |
+| pp32k (36,519 tok) | 1,034.2 t/s | 153.6 | 153.1 | +0.3 % |
+| tg d0 (128 tok) | 37.3 t/s | 22.0 | 21.8 | +0.9 % |
+| tg32k (128 tok @ 36.5k) | 33.1 t/s | 14.2 | 15.0 | −5.3 % |
+| peak `vram0` | 24,188 MiB | 24,032 | 24,032 | — |
+| peak `gtt` | 278 MiB | 1,927 | 1,927 | — |
+| `/props` downgrades after the bench | `[]` | 1 key `FLASH_ATTN_EXT … path=tile reason=onednn-declined` | same | — |
+
+**End to end the arm is neutral today**: on-vs-off is inside the run-to-run spread on all five
+served metrics. The shipping rationale is the kernel-level 1.70x/1.74x on the two weights above
+the 4M gate plus keeping q8_0-dense models on the DPAS path.
+
+SYCL / OpenCL with the arm on: **0.405x pp693, 0.275x pp4k, 0.149x pp32k, 0.590x tg d0, 0.429x tg32k**.
+Against §18.6 (0.358 / 0.271 / 0.144 / 0.582 / 0.491) the prefill ratios move within the window's
+run-to-run spread, and on-vs-off is inside the spread on every metric — exactly what the 2.2 % share
+of §26.2 predicts. **The §18.6 throughput gate stays FAILED and this patch does not change it.**
+
+The candidate trace (`legs/trace-ub1024-cand2`, the arm-on binary `d13cd21f`, the same reorder-layout
+kernel as the shipped `706d8d3c` with the tile switch already in) confirms the kernel fires on the
+served path and is 1.7x faster on the two weights above the gate: `sycl_mm_dense_q8_0_i8_dpas_q8_0`
+144 launches (M=3072 K=2304 x96, M=2304 K=3072 x48), 7.3 ms per 1,024-row prefill graph against
+13.6 ms for the same 144 nodes on the baseline (`sycl_mm_dequant_f16_dnnl_q8_0`), and the total q8_0
+dense `MUL_MAT` share falls 33.8 ms → 27.8 ms of 1,510 ms (2.2 % → 1.8 %).
+
+### 26.6 Correctness at the answer: KL gate (`measured-here`)
+
+`llama-perplexity` (`7342024f`, the final 457-patch build), §18.3's invocation (`-c 4096 -b 512
+--chunks 4 -ngl 99 -ctk q8_0 -ctv q4_0 --kl-divergence-base`, corpus `02bb47e3`, CPU f32 reference
+`inkling-ref.kld` `1d772ce3`), three captures (two baseline twin runs, one candidate):
+
+| baseline twin (arm off, two runs) | candidate (arm on) | difference | bar |
+|---|---|---|---|
+| mean KL 0.0103 (0.0105 / 0.0100, the tool's spread 0.0004 — the rounded runs differ by 0.0005), argmax 0.9695 (spread 0.0015) | mean KL 0.0103, argmax 0.9712 | KL **+0.0001** (within the twin's spread), argmax **+0.0017** | **pass** (<= +0.03 nats, <= 1 pt) |
+
+Report `kl-final-on-vs-off.txt` (leg root `arcint-sycl-510/` on the card host); captures
+`legs/kl-final-{on,on-b,off,off-b}/capture.kld` (3,276,280,868 B each). An earlier pair on the
+pre-reorder-only build (`eb9e3f0e`) measured +0.0008 nats / −0.0010 argmax, also inside the bar;
+the final build is the one reported.
+
+### 26.7 Qwen3.8-27B MTP 5 + 262144 (§15.7 config) before/after (`measured-here`)
+
+On the 456-patch branch the measurements were taken on (0742 absent) the §15.7 config does not boot as-is: the 0742 staging cap is not in the
+series, so the oneDNN FA staging over-fills the card (`cannot allocate 1372 MiB: 24256 MiB already
+allocated`). With `GGML_SYCL_FA_ONEDNN=0` (the §15.7 A/B leg's switch) it fits and serves, guard
+24212 MiB class, 0 spill. Three legs, same window: SYCL arm on (`arcint-510` `706d8d3c`),
+SYCL arm off (`_DPAS=0`), OpenCL `2.0.1-1`:
+
+| metric | OpenCL | SYCL arm on | SYCL arm off |
+|---|---:|---:|---:|
+| pp693 | 544.5 t/s | 384.7 | 443.9 |
+| pp4k | 790.7 t/s | 712.5 | 731.9 |
+| pp32k | 716.4 t/s | 703.0 | 703.6 |
+| tg d0 | 40.6 t/s | 42.6 | 43.1 |
+| tg32k | 24.7 t/s | 14.1 | 12.5 |
+| peak `vram0` | 24,009 MiB | 23,951 | 24,045 |
+| peak `gtt` | 84 MiB | 841 | 841 |
+
+This model's dense weights are Q4_K (0704's INT8 DPAS arm, already on) and its q8_0 tensors are
+attention K/V (not dense `MUL_MAT`), so the 0746 arm does not fire here: on vs off is inside the
+run-to-run spread (pp4k −2.7 %, pp32k −0.1 %, pp693 −13 % is the warmup-order spread of this
+window). Reported for completeness, as the task asked; no effect is claimed.
+
+The test hunk lands in the same `make_test_cases_eval()` region as before: the 462 tree's
+`test_mul_mat_reorder_then_big_batch` list is at `tests/test-backend-ops.cpp:17669` / `:17678`
+(unchanged from the 456 tree), and the new `n=256,m=16384` case lands at `:17683`.
+
+### 26.8 Dispositions (evidence class on every row)
+
+| Finding | Evidence class |
+|---|---|
+| `sycl_mm_xmx_batch_q8_0` is the XMX ESIMD mat-vec-batch kernel (`xmx_traits_q8_0`) at N <= 80, not oneDNN; the oneDNN FP16 dequant GEMM is `sycl_mm_dequant_f16_dnnl_q8_0` | `code` (`ggml-sycl.cpp:5643`, `mmvq.cpp:2128`, `esimd.hpp:982`) |
+| The 144.3 ms of #504's trace is 104.7 ms (72.6 %) in two first-touch reorder copies (`node_22` 78.54 ms, `node_7744` 26.18 ms) + 39.6 ms over 350 launches at N = 3 | `measured-here` (`trace-504.jsonl`) |
+| At the served 1,024-row ubatch the q8_0 dense `MUL_MAT` is 2.2 % (34 ms of 1,524 ms) and `sycl_MUL_MAT_f32` (the f32 rel-bias matmul, 48 nodes `[1025,24,1024]`) is 92.4 % | `measured-here` (`trace-ub1024-multi`, 5 steps) |
+| The cold first graph (12 rows) is `sycl_mm_dequant_f16_dnnl_q8_0` 5,625.9 ms (94.2 %); a 3-row graph is `sycl_mm_xmx_batch_q8_0` 86.7 ms (77.3 %) | `measured-here` (`trace-ub1024-multi` steps 0 and 6) |
+| `0746` is 326/328 on `MUL_MAT type_a=q8_0` at the shipped defaults, the same 2 pre-existing `big=1` NaNs as the arm-off binary, no new FAIL; `ADD type=q8_0` reorder cases 2/2 OK | `measured-here` (`green-mulmat-q8-r`, `green-mulmat-q8-off`, `green-reorder-q8`) |
+| On the reorder (SoA) weights the arm is 1.70x / 1.74x the FP16 oneDNN path on the served shapes; on canonical weights it is 1.01-1.31x slower, so the dispatch is reordered-only | `measured-here` (`trace-ub1024-cand2` vs `trace-ub1024-multi`, `perf-q8-tmm` vs `perf-q8-off`) |
+| Paired Inkling served: on-vs-off inside the run-to-run spread on all five metrics; SYCL/OpenCL 0.405/0.275/0.149/0.590/0.429; the §18.6 gate stays FAILED | `measured-here` (`bench-sycl-510-on3`, `bench-sycl-510-off3`, `bench-ocl-510`) |
+| KL gate passes: +0.0001 nats (inside the twin's 0.0004 spread), argmax +0.0017 | `measured-here` (`reports/kl-final-on-vs-off.txt`) |
+| Qwen3.8 MTP 5 + 262144: fits and serves with `GGML_SYCL_FA_ONEDNN=0` (0 spill, 23,951 MiB); the 0746 arm does not fire (its dense weights are Q4_K), on-vs-off inside the spread | `measured-here` (`qwen38-sycl-on2`, `qwen38-sycl-off2`, `qwen38-ocl2`) |
+
+### 26.9 Legs, binaries, and what is left (`measured-here`)
+
+Leg root `arcint-sycl-510/` on the card host. Binaries: `arcint-510` `706d8d3c15c147ba5358cb97097149fe20e45a73e475858b12d7743e796ffb6f`
+(457 patches on the pre-rebase branch, AOT `bmg-g21`, static); `test-backend-ops-511-final`
+`e1c539a3d58bc615e3217b5a69702b342a30e3fd7d888c4113b022705b33bae3`; `llama-perplexity-511-final`
+`7342024f46244e75323ae5d8b685f5f32f39eaf51bc5af3179bb86a25694d08d`; the intermediate reorder-only
+`test-backend-ops-511-r` `a77018fb…`; the baseline `arcint-504-green4` `ba1e2d83…`; OpenCL
+`/usr/bin/arcint` `9dae38d8…`. Legs: traces
+`trace-ub1024-{base,multi,cand,cand2}`, ops `green-mulmat-q8{,-off,-r,-tmm,-forced,-t64}` +
+`green-reorder-q8`, perf `perf-q8-{on,off,t64,tmm}` + `perf-q4k-on`, Inkling benches
+`bench-sycl-510-{on,on3,off,off3}` + `bench-ocl-510`, KL `kl-final-{on,on-b,off,off-b}` (and the earlier `kl-{off,on}-{a,b}`), Qwen3.8
+`qwen38-{sycl-on2,sycl-off2,ocl2}`. Sampler before every leg, 4 GiB watchdog, hard `timeout -s KILL`,
+card by PCI id, port-anchored sweeps, one process a leg, `arcint-inkling.service` restored by every
+leg's exit trap. `arcint-qwen4.service` (:8092, B70) was not started this session (the B70 is in the
+operator's dedicated window until 08:00 CET, per the #512 brief); the `:8092` health line is
+therefore empty in every leg. **Blockers: none for the patch.** One leg refused for card memory
+(`qwen38-sycl-on` at the pre-rebase 456-patch defaults, before the `GGML_SYCL_FA_ONEDNN=0` wrapper): the
+0742 staging cap is not in this branch, which is §15.7's known A/B. One build (`build-511-ops5`,
+the first reorder-only draft) was a stale-binary build until the source timestamp advanced, caught
+by the perf table reading the canonical numbers — the shipped binary is `e1c539a3`.
+
+**What is left:**
+
+- **The prefill lever is `sycl_MUL_MAT_f32`, not q8_0 dense**: 92.4 % of the served 1,024-row
+  prefill graph is the f32 relative-position-bias batched matmul (48 nodes `[1025,24,1024]`, K=16
+  per head). A batched f32 GEMM (or a fused rel-bias kernel) for that shape is the next lever for
+  the §18.6 throughput gate. The q8_0 dense arm is correct and 1.7x on the two weights above the
+  gate, and worth keeping for models whose dense weights are q8_0.
+- The canonical-layout q8_0 path (1.01-1.31x under the arm) is left to the existing oneDNN path;
+  if a model with canonical q8_0 dense weights needs the arm, the canonical loader needs a
+  faster shifted dword gather.
+- The `-b 1024` KL shape was not captured (the 1d shape is `-b 512`), as in §18.3.
