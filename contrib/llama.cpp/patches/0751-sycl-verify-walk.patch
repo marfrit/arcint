@@ -1,0 +1,442 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Thu, 31 Dec 2026 12:00:00 +0100
+Subject: [PATCH] sycl: 0751 - ggml_backend_sycl_verify_walk: the greedy verify's reduction on the device
+
+The greedy verify's reduction on the device (llama_set_verify_walk_dev, patch 0606) resolves its
+kernel through the backend registry's get_proc_address as "ggml_backend_opencl_verify_walk" - an
+OpenCL-only name. On a SYCL backend the pointer is null and the round silently falls back to the
+full (1 + K) * n_vocab row pull and the host sampler walk: the lever ARCINT_VERIFY_WALK_DEV is
+structurally dead on SYCL, not merely unproven.
+
+ggml-sycl gains the twin. verify-walk.cpp carries the two kernels 0606's verify_walk.cl owns, in
+SYCL: one work-group a row of the verify logits, 256 work-items folding the row in contiguous
+slices (each slice from its first element, the strict comparison, a tie keeping the lower index;
+item 0 folding the group's slices in order) for the per-row first-index argmax, and a single
+work-item taking the first row where the argmax differs from the draft - the accepted count, the
+bonus id (the draw at that row) and the needs-host flag, three int32 after the row ids in one
+scratch buffer. ggml_backend_sycl_verify_walk refuses what the OpenCL proc refuses (a shape the
+tensor cannot answer, a draft length that is not the rows minus one) and copies back the same
+(n_rows + 3) int32: the rows stay on the card. The registry serves it as
+"ggml_backend_sycl_verify_walk"; llama-context.cpp's verify dispatch resolves the SYCL proc when
+the OpenCL one is null, so a round reads the same compact answer on either card.
+
+tests/test-sycl-verify-walk.cpp mirrors test-opencl-verify-walk: the accepted prefix, the bonus,
+a tie's lowest index and the refusals, against the host rule on synthetic rows. It skips without
+a card.
+
+Evidence class: code. The kernels transpose 0606's verify_walk.cl rule to SYCL - the same slices,
+the same strict comparison, the same first-mismatch reduction - and the proc's contract and
+refusals are the OpenCL proc's at ggml-opencl.cpp. The kernels compile in the static arcint build.
+The standalone test-sycl-verify-walk binary does not link in the shared-ggml SYCL configuration that
+builds the llama.cpp test targets - that configuration's libggml.so link line carries
+-fsycl-targets without -fsycl, which icpx rejects - so the test is added as a source and deliberately
+NOT registered as a ctest target here; registering a target that fails to link would break that
+build. It is registered once its binary links in the configuration that builds it. Card correctness
+was therefore taken from the serving verify-walk CHECK arm at tolerance 0, not from this test. One
+stated assumption: the copy-back's queue::memcpy reads the compact answer from host std::vector
+storage that is not USM-allocated - SYCL requires USM memory for memcpy, and this relies on the
+host's system-USM (the buffer is host-allocated and device-accessible), which the OpenCL proc's
+cl::Buffer copy does not carry.
+
+Co-Authored-By: pi qwen4-35b-a3b <noreply@example.invalid>
+---
+diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
+index cdc1ed4..dcea139 100644
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -104,6 +104,7 @@ thread_local const char * g_sycl_ftrace_kernel = nullptr;
+ #include "ggml-sycl/xmx-compat.hpp"
+ #include "ggml-sycl/cross_entropy_loss.hpp"
+ #include "ggml-sycl/inkling2-ops.hpp"
++#include "ggml-sycl/verify-walk.hpp"
+ 
+ #define MEM_SIZE_2M	0x00200000
+ #define MEM_SIZE_1G	0x40000000
+@@ -9561,6 +9562,16 @@ static void *ggml_backend_sycl_reg_get_proc_address(ggml_backend_reg_t reg, cons
+         return (void *) &declares_cs;
+     }
+ 
++    // 0751: the greedy verify's reduction on the device - the SYCL twin of the OpenCL proc
++    // (ggml_backend_opencl_verify_walk, patch 0606). A verify round's 1 + K logits rows answer one
++    // question - which prefix the target accepts and what the bonus id is - for a greedy target
++    // every row's draw is its first-index argmax; the per-row ids, the accepted count, the bonus id
++    // and a needs-host flag come back as the round's one compact read, the rows stay on the card.
++    // Resolved through the backend registry's get_proc_address as "ggml_backend_sycl_verify_walk".
++    if (strcmp(name, "ggml_backend_sycl_verify_walk") == 0) {
++        return (void *)ggml_backend_sycl_verify_walk;
++    }
++
+     // SYCL doesn't support registering host memory, left here for reference
+     // "ggml_backend_register_host_buffer"
+     // "ggml_backend_unregister_host_buffer"
+diff --git a/ggml/src/ggml-sycl/verify-walk.cpp b/ggml/src/ggml-sycl/verify-walk.cpp
+new file mode 100644
+index 0000000..f339d39
+--- /dev/null
++++ b/ggml/src/ggml-sycl/verify-walk.cpp
+@@ -0,0 +1,153 @@
++// The greedy verify's reduction on the device (0751), the SYCL twin of the OpenCL kernels in
++// ggml-opencl/kernels/verify_walk.cl (patch 0606): one work-group a row of the verify logits, 256
++// work-items folding the row in contiguous slices. Every item folds its slice from the slice's
++// first element with the strict comparison (a tie keeps the lower index, the serial loop's rule),
++// item 0 folds the group's slices in order, and the group's first index of the largest logit is the
++// row's argmax - kernel_argmax_first_f32's rule, one row at a time. The second kernel takes the
++// first row where the argmax differs from the draft: the accepted count, the bonus id (the draw at
++// that row, the target's own token) and the needs-host flag, three int32 after the row ids in the
++// same buffer. Only the row ids and the three decision words cross back; the rows stay on the card.
++#include "verify-walk.hpp"
++
++#include "common.hpp"
++#include "ggml-backend-impl.h"   // the complete ggml_backend: the proc reads backend->context
++
++#include <cstdint>
++
++namespace {
++
++// The row's first-index argmax over the SLM: one work-item a contiguous slice, folded from the
++// slice's first element with the strict comparison so a tie keeps the lower index; item 0 then
++// folds the group's slices in order (again strict, so the lowest slice holding the largest logit
++// wins, and within it the lowest index). The group's first index of the largest logit is written to
++// out_ids[col]. This is kernel_verify_walk_argmax's rule (0606), kernel_argmax_first_f32's tie rule.
++void verify_walk_argmax_row(const float * x, const int64_t n_vocab, int32_t * out_ids, const int col,
++                            float * ltop, uint32_t * lidx, const uint32_t lid, const uint32_t block_size,
++                            const sycl::nd_item<1> & item) {
++    const uint64_t chunk = ((uint64_t) n_vocab + block_size - 1) / block_size;
++    const uint64_t b     = (uint64_t) lid * chunk;
++    const uint64_t e     = (b + chunk < (uint64_t) n_vocab) ? (b + chunk) : (uint64_t) n_vocab;
++    float          top   = x[0];
++    uint32_t       idx   = 0;
++    if (b < e) {
++        top = x[b];
++        idx = (uint32_t) b;
++        for (uint64_t i = b + 1; i < e; ++i) {
++            const float v = x[i];
++            if (v > top) {
++                top = v;
++                idx = (uint32_t) i;
++            }
++        }
++    }
++    ltop[lid] = top;
++    lidx[lid] = idx;
++    item.barrier(sycl::access::fence_space::local_space);
++    if (lid == 0) {
++        float    t    = ltop[0];
++        uint32_t best = lidx[0];
++        for (uint32_t k = 1; k < block_size; ++k) {
++            if (ltop[k] > t) {
++                t    = ltop[k];
++                best = lidx[k];
++            }
++        }
++        out_ids[col] = (int32_t) best;
++    }
++}
++
++} // namespace
++
++// The per-row first-index argmax of the verify logits' columns: one work-group a column, 256
++// work-items. The ids land in out_ids[0..n_rows); the rows stay on the card.
++static void verify_walk_argmax_sycl(const float *   logits,
++                                    const int64_t   n_vocab,
++                                    const int       n_rows,
++                                    int32_t *       out_ids,
++                                    queue_ptr       stream) {
++    const int          block_size = 256;
++    const sycl::range<1> block_dims((size_t) block_size);
++    const sycl::range<1> grid_dims((size_t) n_rows);
++
++    stream->submit([&](sycl::handler & cgh) {
++        sycl::local_accessor<float, 1>    ltop(sycl::range<1>((size_t) block_size), cgh);
++        sycl::local_accessor<uint32_t, 1> lidx(sycl::range<1>((size_t) block_size), cgh);
++        cgh.parallel_for(sycl::nd_range<1>(grid_dims * block_dims, block_dims),
++                         [=](sycl::nd_item<1> item) {
++                             float *    ltop_p = ltop.get_multi_ptr<sycl::access::decorated::no>().get();
++                             uint32_t * lidx_p = lidx.get_multi_ptr<sycl::access::decorated::no>().get();
++                             const int col = (int) item.get_group(0);
++                             verify_walk_argmax_row(logits + (int64_t) col * n_vocab, n_vocab, out_ids, col,
++                                                    ltop_p, lidx_p, item.get_local_id(0), (uint32_t) block_size, item);
++                         });
++    });
++}
++
++// The first row where the argmax differs from the draft: everything before it is accepted, and the
++// draw at that row is the bonus - the target's own token, not a draft. One work-item (0606's
++// kernel_verify_walk_reduce): the accepted count, the bonus id and the needs-host flag (0: the
++// device answered), three int32 after the row ids in the same buffer.
++static void verify_walk_reduce_sycl(const int32_t * ids, const int32_t * draft, const int n_rows, const int n_draft,
++                                    int32_t * outs, queue_ptr stream) {
++    stream->single_task([=]() {
++        int accepted = n_draft;
++        int bonus    = -1;
++        for (int g = 0; g < n_draft; ++g) {
++            if (ids[g] != draft[g]) {
++                accepted = g;
++                break;
++            }
++        }
++        if (accepted < n_rows) {
++            bonus = ids[accepted];
++        }
++        outs[n_rows]     = accepted;
++        outs[n_rows + 1] = bonus;
++        outs[n_rows + 2] = 0;   // needs_host: the device answered
++    });
++}
++
++// The greedy verify's reduction on the device: the first-index argmax of every column of the verify
++// logits, the first column where the argmax differs from the draft, and the compact answer the
++// caller's walk reads - the per-row ids, the accepted count, the bonus id and a needs-host flag -
++// copied back (n_rows + 3 int32). The rows stay on the card. Returns false where the shape or a
++// precondition fails, and the caller keeps its full-row read. The SYCL twin of
++// ggml_backend_opencl_verify_walk (0606), same contract and same refusals.
++bool ggml_backend_sycl_verify_walk(ggml_backend_t backend, const ggml_tensor * logits, int n_rows,
++                                   const int32_t * draft, int n_draft, int32_t * out) {
++    if (backend == nullptr || backend->context == nullptr || logits == nullptr || draft == nullptr || out == nullptr) {
++        return false;
++    }
++    ggml_backend_sycl_context * ctx = (ggml_backend_sycl_context *) backend->context;
++    if (logits->type != GGML_TYPE_F32 || logits->ne[0] <= 0 || logits->ne[1] <= 0 || logits->ne[2] != 1 ||
++        logits->ne[3] != 1 || logits->nb[1] != (size_t) logits->ne[0] * sizeof(float)) {
++        return false;
++    }
++    // the verify shape: the batch's rows are the anchor plus the drafts, one draft short of the rows,
++    // and the tensor carries exactly those columns
++    if (n_rows <= 1 || n_rows > 64 || n_draft != n_rows - 1 || (int64_t) n_rows != logits->ne[1]) {
++        return false;
++    }
++    // SYCL tensors carry their device pointer in ->data (views included: ggml sets it to
++    // view_src->data + view_offs), so the logits are read where they lie; the verify logits are the
++    // graph's whole output tensor, [n_vocab, n_rows] F32, contiguous
++    const float * logits_dev = static_cast<const float *>(logits->data);
++    if (logits_dev == nullptr) {
++        return false;
++    }
++
++    queue_ptr stream = ctx->stream();
++    // one scratch: the draft ids (host -> device) and the answer (the row ids the argmax kernel
++    // writes, then the decision the reduce kernel appends; device -> host). The pool is the
++    // established temporary-scratch allocation (ggml_sycl_pool_alloc), freed on scope exit - after
++    // the answer's copy back has waited.
++    ggml_sycl_pool_alloc<int32_t> scratch(ctx->pool(), (size_t) n_draft + (size_t) n_rows + 3);
++    int32_t * draft_dev = scratch.ptr;
++    int32_t * out_dev   = scratch.ptr + n_draft;
++
++    SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(draft_dev, draft, (size_t) n_draft * sizeof(int32_t)).wait()));
++    verify_walk_argmax_sycl(logits_dev, logits->ne[0], n_rows, out_dev, stream);
++    verify_walk_reduce_sycl(out_dev, draft_dev, n_rows, n_draft, out_dev, stream);
++    SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(out, out_dev, ((size_t) n_rows + 3) * sizeof(int32_t)).wait()));
++    return true;
++}
+\ No newline at end of file
+diff --git a/ggml/src/ggml-sycl/verify-walk.hpp b/ggml/src/ggml-sycl/verify-walk.hpp
+new file mode 100644
+index 0000000..ee11b21
+--- /dev/null
++++ b/ggml/src/ggml-sycl/verify-walk.hpp
+@@ -0,0 +1,16 @@
++#pragma once
++
++#include "common.hpp"
++
++// 0751: the greedy verify's reduction on the device, the SYCL twin of the OpenCL proc
++// (ggml_backend_opencl_verify_walk, patch 0606). A verify round's 1 + K logits rows answer one
++// question - which prefix the target accepts and what the bonus id is - for a greedy target every
++// row's draw is its first-index argmax. This proc takes the per-row first-index argmax ids, the
++// first row where an argmax differs from the draft, the accepted count, the bonus id and a
++// needs-host flag on the device, and leaves the rows there; the compact answer (n_rows + 3 int32)
++// is the round's one read. llama_set_verify_walk_dev arms it (llama-ext.h); the pointer is resolved
++// through the backend registry's get_proc_address as "ggml_backend_sycl_verify_walk".
++//
++// Returns false where the shape or a precondition fails, and the caller keeps its full-row read.
++bool ggml_backend_sycl_verify_walk(ggml_backend_t backend, const ggml_tensor * logits, int n_rows,
++                                   const int32_t * draft, int n_draft, int32_t * out);
+\ No newline at end of file
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 87d8aa4..a9b7c1a 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -3761,6 +3761,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+                         ? (bool (*)(ggml_backend_t, const ggml_tensor *, int, const int32_t *, int, int32_t *))
+                               ggml_backend_reg_get_proc_address(vw_reg, "ggml_backend_opencl_verify_walk")
+                         : nullptr;
++                    // 0751: the SYCL twin. The name above is the OpenCL proc's; on a SYCL backend it is
++                    // null and the verify walk was structurally dead (the round fell back to the full
++                    // rows). Resolve the SYCL proc when there is no OpenCL one - same contract, same
++                    // refusals, so the round reads the same compact answer on either card.
++                    if (vw == nullptr && vw_reg != nullptr) {
++                        vw = (bool (*)(ggml_backend_t, const ggml_tensor *, int, const int32_t *, int, int32_t *))
++                            ggml_backend_reg_get_proc_address(vw_reg, "ggml_backend_sycl_verify_walk");
++                    }
+                     verify_walk_out_.assign((size_t) n_outputs + 3, -1);
+                     if (vw != nullptr && vw(backend_res, t_logits, n_outputs, verify_walk_draft_.data(),
+                                             static_cast<int32_t>(verify_walk_draft_.size()), verify_walk_out_.data())) {
+diff --git a/tests/test-sycl-verify-walk.cpp b/tests/test-sycl-verify-walk.cpp
+new file mode 100644
+index 0000000..ede376d
+--- /dev/null
++++ b/tests/test-sycl-verify-walk.cpp
+@@ -0,0 +1,162 @@
++// The SYCL verify walk (patch 0751): the backend's proc over a device-resident logits tensor
++// against the host rule on synthetic rows - the accepted prefix, the bonus id, a tie's lowest
++// index, and the refusals (a draft length that is not the rows minus one, a row count the tensor
++// cannot answer). The SYCL twin of test-opencl-verify-walk (0606); skips without a card.
++#include "ggml.h"
++#include "ggml-backend.h"
++
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <vector>
++
++typedef bool (*vw_fn)(ggml_backend_t, const ggml_tensor *, int, const int32_t *, int, int32_t *);
++
++// the host rule: the first-index argmax of every column (the serial loop's, a tie keeps the lower
++// index), then the first column where the argmax differs from the draft; the accepted count and
++// the bonus id are the draw at that column
++static void reduce_ref(const float * logits, int n_vocab, int n_rows, const int32_t * draft, int n_draft,
++                       std::vector<int32_t> & ids, int32_t & accepted, int32_t & bonus) {
++    ids.assign(n_rows, -7);
++    accepted = n_draft;
++    bonus    = -7;
++    for (int g = 0; g < n_rows; ++g) {
++        const float * col = logits + (size_t) g * n_vocab;
++        int best = 0;
++        float top = col[0];
++        for (int v = 1; v < n_vocab; ++v) {
++            if (col[v] > top) {
++                top = col[v];
++                best = v;
++            }
++        }
++        ids[g] = best;
++    }
++    for (int g = 0; g < n_draft; ++g) {
++        if (ids[g] != draft[g]) {
++            accepted = g;
++            break;
++        }
++    }
++    if (accepted < n_rows) {
++        bonus = ids[accepted];
++    }
++}
++
++// a row per argmax token: a ramp (no accidental ties) with the argmax token raised; the tie form
++// raises one more index beside the argmax of column 1, so the max sits at two indices
++static std::vector<float> make_rows(int n_vocab, int n_rows, const std::vector<int> & argmax, bool tie) {
++    std::vector<float> data((size_t) n_vocab * n_rows, 0.0f);
++    for (int g = 0; g < n_rows; ++g) {
++        float * col = data.data() + (size_t) g * n_vocab;
++        for (int v = 0; v < n_vocab; ++v) col[v] = 0.5f + 0.001f * static_cast<float>(v % 7);
++        col[argmax[g]] = 9.0f;
++        if (tie && g == 1) {
++            col[(argmax[g] + 1) % n_vocab] = 9.0f;
++        }
++    }
++    return data;
++}
++
++int main(void) {
++    ggml_backend_dev_t dev = nullptr;
++    ggml_backend_reg_t reg = nullptr;
++    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
++        ggml_backend_dev_t d = ggml_backend_dev_get(i);
++        ggml_backend_reg_t r = ggml_backend_dev_backend_reg(d);
++        if (r != nullptr && ggml_backend_reg_name(r) != nullptr && std::strcmp(ggml_backend_reg_name(r), "SYCL") == 0) {
++            dev = d;
++            reg = r;
++            break;
++        }
++    }
++    if (dev == nullptr || reg == nullptr) {
++        printf("verify-walk: no SYCL device, skipped\n");
++        return 0;
++    }
++    vw_fn fn = (vw_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_sycl_verify_walk");
++    if (fn == nullptr) {
++        printf("verify-walk: no SYCL walk proc, skipped\n");
++        return 0;
++    }
++
++    const int n_vocab = 64, n_rows = 4, n_draft = n_rows - 1;
++    ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
++    if (backend == nullptr) {
++        printf("verify-walk: backend init failed\n");
++        return 1;
++    }
++    ggml_init_params params = { ggml_tensor_overhead(), nullptr, true };
++    ggml_context * gctx = ggml_init(params);
++    ggml_tensor * logits = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, n_vocab, n_rows);
++    ggml_set_name(logits, "logits");
++    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(gctx, ggml_backend_dev_buffer_type(dev));
++    if (buf == nullptr) {
++        printf("verify-walk: allocation failed\n");
++        return 1;
++    }
++
++    int   failures = 0;
++    int   checks   = 0;
++    auto  check = [&](const char * name, const std::vector<int> & argmax, const std::vector<int32_t> & draft,
++                      bool tie) {
++        const std::vector<float> lat = make_rows(n_vocab, n_rows, argmax, tie);
++        ggml_backend_tensor_set(logits, lat.data(), 0, lat.size() * sizeof(float));
++        std::vector<int32_t> out((size_t) n_rows + 3, -7);
++        ++checks;
++        if (!fn(backend, logits, n_rows, draft.data(), n_draft, out.data())) {
++            printf("verify-walk %s: the reduction was refused\n", name);
++            ++failures;
++            return;
++        }
++        std::vector<int32_t> ids;
++        int32_t accepted = -7, bonus = -7;
++        reduce_ref(lat.data(), n_vocab, n_rows, draft.data(), n_draft, ids, accepted, bonus);
++        for (int g = 0; g < n_rows; ++g) {
++            if (out[g] != ids[g]) {
++                printf("verify-walk %s: id %d = %d, expected %d\n", name, g, out[g], ids[g]);
++                ++failures;
++                return;
++            }
++        }
++        if (out[n_rows] != accepted || out[n_rows + 1] != bonus) {
++            printf("verify-walk %s: accepted %d bonus %d, expected %d %d\n", name, out[n_rows], out[n_rows + 1],
++                   accepted, bonus);
++            ++failures;
++        }
++    };
++
++    // all accepted: the draft is the rows' argmaxes; the bonus is the last row's draw
++    check("all accepted", { 5, 11, 7, 13 }, { 5, 11, 7 }, false);
++    // a mismatch at row 1: the prefix of row 0 is kept, the bonus is row 1's draw
++    check("mismatch", { 5, 11, 7, 13 }, { 5, 12, 7 }, false);
++    // all rejected: the draft is wrong at row 0, the bonus is row 0's draw
++    check("all rejected", { 5, 11, 7, 13 }, { 60, 11, 7 }, false);
++    // a tie at the maximum: the first index keeps it, on the device as in the serial loop
++    check("ties", { 5, 11, 7, 13 }, { 5, 11, 7 }, true);
++
++    // refusals: a draft length that is not the rows minus one, and a row count the tensor cannot
++    // answer (the tensor carries n_rows columns)
++    {
++        const std::vector<float> lat = make_rows(n_vocab, n_rows, { 5, 11, 7, 13 }, false);
++        ggml_backend_tensor_set(logits, lat.data(), 0, lat.size() * sizeof(float));
++        std::vector<int32_t> out((size_t) n_rows + 3, -7);
++        const std::vector<int32_t> draft(n_draft, 1);
++        ++checks;
++        if (fn(backend, logits, n_rows, draft.data(), n_draft - 1, out.data())) {
++            printf("verify-walk draft length: expected a refusal\n");
++            ++failures;
++        }
++        ++checks;
++        if (fn(backend, logits, n_rows - 1, draft.data(), n_draft - 1, out.data())) {
++            printf("verify-walk row count: expected a refusal\n");
++            ++failures;
++        }
++    }
++
++    ggml_backend_buffer_free(buf);
++    ggml_free(gctx);
++    ggml_backend_free(backend);
++    printf("verify-walk: %d checks, %d failed\n", checks, failures);
++    return failures == 0 ? 0 : 1;
++}
+\ No newline at end of file

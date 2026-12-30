@@ -570,8 +570,10 @@ static bool spec_topk_check() {
     return on;
 }
 
-// ARCINT_VERIFY_WALK_DEV: a greedy verify round's decision from the device (off until the card's CHECK
-// arm passes; an explicit 0 keeps the full rows). One compact answer a round - the row ids, the
+// ARCINT_VERIFY_WALK_DEV: a greedy verify round's decision from the device (default-ON since TQ #516's
+// B60 card row — it fires and is exact: 383 rounds answered on the card, 0 fell back, the CHECK arm's
+// 0 differences at tolerance 0 and a byte-identical greedy capture; an explicit 0 keeps the full rows).
+// One compact answer a round - the row ids, the
 // accepted count, the bonus id, a needs-host flag - instead of the 1 + K rows. The reduction answers
 // a round only when the decode is exactly that round's verify batch: a step combined with another
 // lane's rows refuses (the draft is the round's own) and reads the rows, and the request's line says
@@ -579,7 +581,7 @@ static bool spec_topk_check() {
 // ARCINT_VERIFY_WALK_DEV_CHECK: also read the full rows and compare the device's ids and decision
 // against the host's, tolerance 0.
 static bool verify_walk_dev_on() {
-    static const bool on = [] { const char * e = std::getenv("ARCINT_VERIFY_WALK_DEV"); return e != nullptr ? std::atoi(e) != 0 : false; }();
+    static const bool on = [] { const char * e = std::getenv("ARCINT_VERIFY_WALK_DEV"); return e != nullptr ? std::atoi(e) != 0 : true; }();
     return on;
 }
 static bool verify_walk_dev_check() {
@@ -3610,13 +3612,17 @@ private:
         prepare_think_mask(in, sampler);
         prepare_loop_guard(in, sampler);
         const auto tool_grammar = prepare_tool_grammar(in, prompt, sampler);
-        // the verify logits top-k on the device: a clean sampler on one DFlash lane, k pairs a row
+        // the verify logits top-k on the device: a clean sampler on one speculative lane, k pairs a row.
+        // The gate is the request's, not the drafter's: 0588's graph op (the target verify's rows) and
+        // walk_verify_k are backend- and drafter-neutral, so the dflash_ conjunct 71b49586 shipped it
+        // with was policy, not a limit - MTP verifies take the same path (TQ #516). DFlash2, DSpark and
+        // EAGLE-3 v2 already passed it (they all set dflash_); this widens it to MTP.
         bool use_topk = false;
         int  topk_k   = 0;
         const bool topk_on    = spec_topk_on();
         const bool topk_check = spec_topk_check();
         std::string topk_reason = "env off";
-        if (topk_on && spec_ && dflash_) {
+        if (topk_on && spec_) {
             if (lanes_ != 1) topk_reason = "multi-lane";
             else if (!sampler.topk_request_eligible()) topk_reason = "sampler not eligible";
             else { use_topk = true; topk_k = sampler.topk_request_k(); topk_reason = "on"; }
@@ -3625,8 +3631,8 @@ private:
             llama_set_logits_topk(ctx_, use_topk ? topk_k : 0);
             llama_set_logits_topk_check(ctx_, use_topk && topk_check);
         }
-        // ARCINT_VERIFY_WALK_DEV: a greedy verify round's decision from the device (off until the
-        // card's CHECK arm passes). A round asks for it only for one lane, no top-k pairs this round
+        // ARCINT_VERIFY_WALK_DEV: a greedy verify round's decision from the device (default-ON since
+        // TQ #516's B60 card row; an explicit 0 keeps the full rows). A round asks for it only for one lane, no top-k pairs this round
         // and a real verify (n > 1); the sampler's own hint rule is the per-round eligibility, asked
         // when the step is posted. The device's answer is one compact read a round; the rows stay on
         // the card, and a round the device does not answer reads them and says so once.
@@ -4027,23 +4033,31 @@ private:
         }
         {
             std::lock_guard<std::mutex> lk(mu_);
-            const uint64_t cr = verify_topk_rows_, cd = verify_topk_diffs_, ct = verify_topk_ties_, fr = verify_full_rows_;
-            verify_topk_rows_ = verify_topk_diffs_ = verify_topk_ties_ = verify_full_rows_ = 0;
+            const uint64_t cr = verify_topk_rows_, cd = verify_topk_diffs_, ct = verify_topk_ties_, fr = verify_full_rows_,
+                           tr = verify_topk_rounds_;
+            verify_topk_rows_ = verify_topk_diffs_ = verify_topk_ties_ = verify_full_rows_ = verify_topk_rounds_ = 0;
             if (cr > 0)
                 log::warn("spec", "lane %d: verify top-k CHECK: %llu rows compared against the host top-k, "
                           "%llu differences (tolerance 0), %llu rows with a tie at the cut", seq,
                           static_cast<unsigned long long>(cr), static_cast<unsigned long long>(cd),
                           static_cast<unsigned long long>(ct));
-            if (topk_on && fr > 0)
-                log::warn("spec", "lane %d: verify logits fallback: %llu full rows read off the host (top-k off: %s)", seq,
-                          static_cast<unsigned long long>(fr), topk_reason.c_str());
+            // the lever's fires count: printed for every request it is armed for that ran a verify (a
+            // draft was proposed and verified), whatever the counts. A measurement that served 0 rounds
+            // is invalid on its face, so the line says so in the 0-fires case it exists to expose,
+            // instead of staying silent in exactly that case.
+            if (topk_on && stats.draft_proposed > 0)
+                log::warn("spec", "lane %d: verify top-k: %llu rounds served by the device's k pairs, "
+                          "%llu rows fell back to the full rows (top-k off: %s)", seq,
+                          static_cast<unsigned long long>(tr), static_cast<unsigned long long>(fr), topk_reason.c_str());
         }
         if (vwalk_on) {
             std::lock_guard<std::mutex> lk(mu_);
             const uint64_t vr = verify_walk_rows_, vd = verify_walk_diffs_, vf = verify_walk_fallbacks_,
                            vrr = verify_walk_row_reads_;
             verify_walk_rows_ = verify_walk_diffs_ = verify_walk_fallbacks_ = verify_walk_row_reads_ = 0;
-            if (vr > 0 || vd > 0 || vf > 0 || vrr > 0)
+            // printed for every request the lever is armed for that ran a verify, whatever the counts:
+            // 0 rounds answered on the card is the measurement the rule invalidates, and the line says so
+            if (stats.draft_proposed > 0)
                 log::warn("spec", "lane %d: verify walk on the device: %llu rounds answered on the card, "
                                   "%llu needed the rows mid-walk, %llu fell back to the full rows, "
                                   "%llu differences in the CHECK arm (tolerance 0)",
@@ -4619,6 +4633,7 @@ private:
                     for (StepReq* q : qs) {
                         const size_t n = q->batch->size();
                         if (q->topk) {
+                            ++verify_topk_rounds_;   // the lever's fires: one a round the k pairs served (TQ #516)
                             const int k = q->topk_k;
                             q->kval.resize(n * k);
                             q->kids.resize(n * k);
@@ -4837,7 +4852,8 @@ private:
 
     long greedy_device_rows_ = 0;   // ARCINT_GREEDY_DEVICE: draws that needed the row after all
     long mask_dev_draws_ = 0, mask_dev_rows_ = 0, mask_dev_mismatch_ = 0;   // ARCINT_MASK_DEV: the masked argmax draws
-    uint64_t verify_topk_rows_ = 0, verify_topk_diffs_ = 0, verify_topk_ties_ = 0, verify_full_rows_ = 0;
+    uint64_t verify_topk_rows_ = 0, verify_topk_diffs_ = 0, verify_topk_ties_ = 0, verify_full_rows_ = 0,
+             verify_topk_rounds_ = 0;   // TQ #516: the rounds the device's k pairs served (the lever's fires)
     uint64_t verify_walk_rows_ = 0, verify_walk_diffs_ = 0, verify_walk_fallbacks_ = 0, verify_walk_row_reads_ = 0;
     long greedy_device_draws_ = 0, greedy_device_mismatch_ = 0;
 

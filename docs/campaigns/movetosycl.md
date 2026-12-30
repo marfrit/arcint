@@ -4179,3 +4179,124 @@ by the perf table reading the canonical numbers — the shipped binary is `e1c53
   if a model with canonical q8_0 dense weights needs the arm, the canonical loader needs a
   faster shifted dword gather.
 - The `-b 1024` KL shape was not captured (the 1d shape is `-b 512`), as in §18.3.
+
+## 25. TQ #516 — the speculative verify fast-path on SYCL: `0751` the verify walk's SYCL twin, the `SPEC_TOPK` gate's widening, and the parked switches' settle (provisional §25 — the task branch cut at 462 patches had §25 as its next free number, but the integrated tree took §25 (`#513`) and §26 (`#511`) while this task ran; this section becomes §27 on integration and `#514` takes §28; the coordinator renumbers)
+
+*Evidence classes per AGENTS.md mandate #4; `measured-here` numbers name their leg logs.*
+
+### 25.1 The seam the audit found, verified before building on it
+
+The forensic audit (MiniMax-M4, read-only) labelled `ARCINT_VERIFY_WALK_DEV` and `ARCINT_DFLASH_WALK`
+structurally dead on SYCL: both resolve their kernel through
+`ggml_backend_reg_get_proc_address("ggml_backend_opencl_verify_walk" / "..._dflash_walk")` —
+OpenCL-only names, null on a SYCL registry, so every verify round silently fell back to the full
+`(1 + K) * n_vocab` row pull and the host sampler walk. Re-verified here before building on it
+(mandate #5): the caller's dispatch at `src/llama-context.cpp` resolves exactly that one name, and
+`ggml_backend_sycl_reg_get_proc_address` serves no verify-walk entry (the 0700-0750 series has no
+SYCL twin). The label holds; the fix is a twin proc, not a new mechanism.
+
+The audit's DSpark row did not hold: it called `--llama-dflash-shortlist` "NO default", but the
+default is applied at load — `dspark_shortlist_resolve` (`src/exec/dspark_ring.h`) gives a DSpark
+drafter 512 and a DFlash2 one 0 when the flag is absent (`src/exec/backend_llama.cpp`'s load site
+names the measurement: +27.9 % at 32k and +15.8 % at 77k against DSpark off, the K512 card leg on
+the build host at 165 W width 3; K = 256 met 0241's gate at +16.9 / +21.4 / +13.6 % at d0 / 32k /
+77k; the reference's coding profile serves 256). Evidence class: `code` for the resolve, the
+campaign record's for the percentages. **Disposition: keep as is** — a sane measured default already
+exists; nothing to promote, nothing to delete.
+
+### 25.2 `0751` — `ggml_backend_sycl_verify_walk`, the verify walk's SYCL twin
+
+`ggml-sycl/verify-walk.{hpp,cpp}` carries 0606's two kernels transposed to SYCL, rule for rule:
+one work-group a verify-logits row, 256 work-items folding the row in contiguous slices (each slice
+from its first element, the strict comparison, a tie keeping the lower index; item 0 folding the
+group's slices in order) for the per-row first-index argmax — `kernel_argmax_first_f32`'s rule —
+and a single work-item taking the first row where the argmax differs from the draft: the accepted
+count, the bonus id and the needs-host flag, three int32 after the row ids in one pool scratch
+(`ggml_sycl_pool_alloc`), `(n_rows + 3)` int32 copied back, the rows staying on the card. The proc
+refuses what the OpenCL proc refuses (a shape the tensor cannot answer, a draft length that is not
+the rows minus one, `n_rows` outside `(1, 64]`); the registry serves it as
+`"ggml_backend_sycl_verify_walk"`; the caller's verify dispatch resolves the SYCL name when the
+OpenCL one is null, so a round reads the same compact answer on either card. `tests/test-sycl-verify-walk`
+mirrors `test-opencl-verify-walk` (the accepted prefix, the bonus, a tie's lowest index, the two
+refusals, against the host rule; skips without a card).
+
+Compile-verified on the build host (`measured-here`, toolchain `icpx` 2026.1, target `bmg-g21`):
+the whole `arcint` build — libllama with `GGML_SYCL=ON` over the 465-patch tree (the 464-patch integrated tree plus this `0751`) plus `arcint_core` —
+completes `CORE_RC=0` with `verify-walk.cpp.o`, `ggml-sycl.cpp.o`, `llama-context.cpp.o` and
+`backend_llama.cpp.o` all built; the first attempt failed on one incomplete-type access
+(`backend->context` needs `ggml-backend-impl.h`) and the fix is in the shipped patch.
+
+**The card leg found a real bug, and the fix is measured.** The first B60 leg (`ARCINT_VERIFY_WALK_DEV=1`,
+the served Inkling-2-Mini + DSpark K=3 config, greedy T=0) crashed the server on the first verify round:
+`local_accessor::get_multi_ptr cannot be called on host!` — the kernel had called `get_multi_ptr()` on its
+two `local_accessor`s in the *host* submit lambda (the kernel-description phase) instead of inside the
+kernel lambda, where local-memory access is legal. The fix moves both calls into the `parallel_for` kernel
+body (the accessors are captured by value); it is in the shipped patch. Evidence
+class: `measured-here`, the build-host leg log (`local_accessor::get_multi_ptr cannot be called on host!`).
+
+After the fix the same leg verifies the lever end to end (`measured-here`, B60 `8086:e211`, served config,
+greedy T=0, `ARCINT_VERIFY_WALK_DEV_CHECK=1`): the verify walk **fires** — 383 verify rounds answered on
+the card across the leg's requests (per-request lines of 3 to 73 rounds), **0 fell back to the full rows**,
+and the CHECK arm reports **0 differences against the host argmax at tolerance 0**; the greedy capture is
+**byte-identical** to the verify-walk-off arm's (12 fixed prompts, `diff` clean), so the device's decision
+is exact, not merely close. Decode throughput is flat against the off arm (tg0k 30.6 t/s vs 30.8, within
+noise) — on B60's
+unified memory the compact read does not move t/s; the lever's payoff is the readback
+elision, which a discrete-PCIe card would price differently, and that row is not this card's. One caveat
+recorded honestly: the decode line's `rows pulled … (0 from the card)` counter is identical between the
+arms and does not reflect the verify walk's compact answering — the authoritative fires count is the spec
+line's `rounds answered on the card`, which is where the 383 and the 0-differences come from.
+
+The standalone `test-sycl-verify-walk` binary could not be linked on the build host: that tree configures
+ggml as a *shared* lib, and its link line carries `-fsycl-targets` without `-fsycl` (icpx rejects it);
+the working `arcint` build links ggml *static* (`ar`, no SYCL link step), which is why the proc compiles
+there. Forcing a static reconfigure would recompile every ggml-sycl template instance for one unit test, so the
+test ships as source and is deliberately not registered as a ctest target (a target that fails to link
+would break that build). There is therefore no unit-test coverage of this proc on a card; the card
+correctness was taken from the serving CHECK arm instead — the same proc, the same host rule, the same
+tolerance 0, on the same card (`measured-here` / `code` for the link quirk).
+
+### 25.3 `ARCINT_SPEC_TOPK`: the gate is the request's, not the drafter's
+
+The `dflash_` conjunct 71b49586 shipped the lever with is policy, not a limit: 0588's graph op
+(`ggml_top_k_ordered` on the target verify's rows) and `walk_verify_k` are backend- and
+drafter-neutral, and DFlash2, DSpark and EAGLE-3 v2 all set `dflash_` already — the conjunct only
+kept MTP out. The gate is now `topk_on && spec_` with the lane and eligibility checks unchanged
+(`src/exec/backend_llama.cpp`). Evidence class: `code`.
+
+The eligibility gate's breadth was checked against the audit's list (repetition / presence /
+frequency / think mask / loop guard / grammar / forced token): `Sampler::topk_request_eligible`
+(`src/core/sampler.cpp`) excludes exactly the conditions that rewrite a row before the top-k or
+force a token — repetition penalty, think EOG mask, loop guard (and its nudge/slap/context pendings),
+grammar constraint, presence/frequency penalties in either row, `top_k` outside 1..1024 — and
+admits `min_p` / `top_p` / temperature, which `sample_k` consumes against the k pairs. It is
+maximally broad under correctness; widening further would change draws. Evidence class: `code`.
+
+The host `std::stable_sort` of the k pairs stays on the host: 0750's ordered kernel writes the ids
+ascending (the CPU reference's total order, ties to the higher index), `sample_k` consumes value-
+descending pairs, and the sort is `k log k` over at most 16 rows — the saving 0588 bought is the
+`(1 + K) * n_vocab` read, not the sort. A card-side sort would be a new kernel and op contract for
+nanoseconds. Evidence class: `code`. **Disposition: settled by `code`; the card settle is deferred to
+an MTP-serving rig (the MTP lane is inert on this one — §25.4).**
+
+The fires count the operator rule demands now exists: `verify_topk_rounds_` counts the rounds the
+device's k pairs served, and the request-end line reads `verify top-k: <rounds> rounds served by the
+device's k pairs, <rows> fell back to the full rows (top-k off: <why>)` — a measurement with 0
+rounds served is invalid on its face and says so. Evidence class: `code`.
+
+### 25.4 The settle table (after the B60 window — what fired, what is inert on this rig)
+
+The operator rule settles a switch only on a regime-matched A/B with `fires > 0`. This task's rig is one
+B60 (`8086:e211`, SYCL) serving Inkling-2-Mini + DSpark; that model carries **no MTP tensors** (the gguf's
+704 tensors have none — `measured-here`, a tensor-name scan of `Inkling-2-Mini-IQ4_NL.gguf`), so the MTP
+lane cannot be served here at all, and the served config has no DFlash2 lane. The table records what that
+rig can and cannot settle; a switch inert on this rig carries its code disposition and the rig it needs,
+not a parked default.
+
+| switch | regime it must fire in | disposition |
+| --- | --- | --- |
+| `ARCINT_VERIFY_WALK_DEV` | greedy (T = 0) verify, one lane, SYCL via `0751` | **PROMOTED to default-ON** (`0` turns it off). The B60 card row fired it (383 rounds answered on the card, 0 fell back) and proved it exact (CHECK arm 0 differences at tolerance 0, byte-identical greedy capture); t/s is flat on B60's unified memory, so the win is the readback elision (§25.2). Evidence: `measured-here`. |
+| `ARCINT_SPEC_TOPK` | T > 0 verify; the widening's point is the MTP lane | Gate widened past `dflash_` (`code`, §25.3); the eligibility gate is maximally broad under correctness (`code`). The widening's MTP lane is **inert on this rig** — the model has no MTP tensors, so no MTP verify exists to fire it; on the served DFlash lane the lever fires under both the old and the new gate, so a DFlash-lane A/B would price the lever but not the widening. Card pricing on the served DFlash lane (T > 0) is a runnable follow-up; the widening itself is settled by `code` until a rig with MTP weights exists. |
+| `ARCINT_DFLASH_WALK` | a DFlash2 drafter on OpenCL | **Kept for OpenCL; inert on this rig.** On SYCL it has the same structural dead seam verify-walk had (an OpenCL-only proc name, null pointer, every round falls back), and this task's slot carried no DFlash-walk SYCL twin; the served Inkling-2 config has no DFlash2 lane to fire it on either. Deleting it would kill a working OpenCL lever this rig cannot exercise; promoting it on SYCL is a no-op (the proc is null). The SYCL twin is future-slot work. Evidence: `code`. |
+| `ARCINT_DRAFT_HEAD_ARGMAX_DEV`, `ARCINT_MTP_MIN_P_DEV`, `ARCINT_DFLASH_DEFER_INJECT` | MTP draft legs | **Inert on this rig** — all three need the MTP lane, and the model carries no MTP tensors (`measured-here`); no MTP verify can fire them on the only card this task has. Their host cells pass (`tests/test_draft_stop.cpp`, 6/6) and the code is sound (`code`), but a regime-matched A/B needs a rig that serves an MTP model. Not parked: the disposition is "cannot fire here; card settle deferred to an MTP-serving rig", stated rather than guessed. |
+| `--llama-dflash-shortlist` | DSpark drafter | **Settled: keep, default 512** — the audit's "NO default" did not hold; `dspark_shortlist_resolve` applies 512 at load and the K512 card leg measured it (§25.1). Evidence: `code` + the campaign record's `measured-here`. |
