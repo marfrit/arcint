@@ -1195,6 +1195,225 @@ OpenCL load log shows the same guard live on that arm: 24248 MiB = 99.1 %, "star
   `--port <LEG_PORT>` with the full binary path (mneme 1091819); both served units verified
   `loaded:true` at the end (:8079 inkling, :8092 qwen4).
 
+### 15.7 The 0720 re-test and `0742`: MTP 5 + 262144 fits the B60 after all (measured-here)
+
+TQ #495b, the operator's follow-up to §15.5/§15.6 on the integrated tree
+(`movetosycl`, 456 patches at test time, incl. `0720`/`0740`/`0741`). Seven legs on the
+B60 (`8086:e211`, 24480 MiB), inkling stopped per leg window, port-anchored sweeps, one
+process per leg; every leg directory is under the campaign's leg directory on the card
+host. Red cases first, then the diagnosis, then the fix and its verification.
+
+**Red cases (recorded negatives, all reproduced):**
+
+- `agent-mtp-red-recheck` (`0741` binary, default env): §15.5's BMG refusal reproduces
+  verbatim — `ggml_sycl_free_mem_enough: SYCL0: cannot allocate 1372 MiB: 24256 MiB
+  already allocated, 175 MiB usable (1494 MiB free of 24480 MiB)`.
+- `agent-mtp-sycl-0720` (`0720` binary, default env): the **same** BMG refusal, verbatim —
+  the `0720` compute-buffer fix does not rescue this config (below: why).
+- `agent-mtp-sycl-0720-nocheck` (`0720` + `GGML_SYCL_BMG_VRAM_CHECK=0`): the guard
+  refuses — `weights 15622 + context 6826 + compute 1392 + draft/head 1952 + other 40 +
+  margin 422 = 26254 MiB (107.2 %)`, `start refused`, with §15.5's `--n-ctx 193792 would
+  fit` suggestion. Identical to the `0741` nocheck leg.
+- `agent-mtp-sycl-0720-spill` (`0720` + `--llama-allow-spill 2` + check off): the clean
+  version of §15.5's contaminated spill attempt. The guard allows the start (`the spill
+  it needs 1.7 GiB is inside the budget`), the unit serves — and decodes at **0.2 t/s**
+  (tg d0, 68 tok in 443.66 s; GTT peak **17599 MiB**, VRAM peak 24439 MiB; pp32k 74.2
+  t/s against OpenCL's 700.6). MTP accept is unaffected (45.7 %, 48/105 — the same
+  acceptance count as the OpenCL leg): the spill is a capacity artifact, not a
+  correctness one. The bench was externally terminated mid-tg32k; every number above
+  predates that.
+
+**The diagnosis (`code`, read against the built tree; the numbers `measured-here`):**
+`ggml_sycl_fattn_get_extra` asks `ggml_sycl_flash_attn_ext_onednn_supported` with
+`use_shape_limit=false` and, when the answer is yes and the cache is not bound in place
+(every non-F16 type), reserves a dense F16 copy of the whole cache. The launch, by
+contrast, declines oneDNN below `GGML_SYCL_FA_ONEDNN_MIN_Q` = 32 — so the MTP draft graph
+(Q ≤ 6) reserved **1048 MiB** for a kernel that can never run on it, and the main graph's
+prefill nodes reserved **994 MiB** with no byte cap (`GGML_SYCL_FA_ONEDNN_MAX_KV` is a
+length cap, default 0 = unlimited). The two reservations are exactly the config's excess:
+1048 + 994 = 2042 MiB = 26254 − 24212 (the A/B breakdown below differs from the 0720
+breakdown in those two buckets and nothing else). `0720` cut the TILE branch's own
+staging (DSpark@262144: 2901 → 1874 MiB), but this config's FA nodes take the oneDNN
+branch (no indexed bias), which reserved on its own terms — and the base compute (398 MiB,
+the A/B and OpenCL legs' figure) already matches the OpenCL reference to the MiB. The BMG
+refusal is the same over-reservation seen one gate earlier: at compute 1392 the 1372 MiB
+compute pp buffer cannot fit what is left after weights + context + draft (24256 MiB
+allocated, 175 usable); with the staging declined it fits, and both the BMG check and the
+guard pass — the A/B and `0742` legs below both ran with the check at its default 1.
+
+**The A/B (`measured-here`):** `agent-mtp-sycl-0720-onednn0` — the `0720` binary with
+`GGML_SYCL_FA_ONEDNN=0`, default BMG check, no spill flag: guard `weights 15622 + context
+6826 + compute 398 + draft/head 904 + other 40 + margin 422 = 24212 MiB (98.9 %)`,
+**start fits** — compute 1392 → 398 (−994) and draft/head 1952 → 904 (−1048), the
+operator's predicted deltas exactly. Bench: pp693 449.3, pp4k 723.7, pp32k 681.8, tg d0
+52.0 t/s, accept 43.6 % (48/110); load 56.9 s (first SYCL load of the window). Deviation
+recorded: this leg's sampler anchored on the leg's binary copy while the wrapper execs the
+campaign bin's canonical path, so VRAM/GTT peaks were not sampled (the watchdog and the
+guard's own accounting are unaffected).
+
+**The OpenCL pair (`measured-here`):** `agent-mtp-ocl-201` (`/usr/bin/arcint` 2.0.1-1,
+same flags, inkling stopped): `weights 15622 + context 6970 + compute 398 + draft/head
+904 + other 40 + margin 422 = 24356 MiB (99.5 %)`, start fits, zero spill (GTT peak
+120 MiB, VRAM peak 24176 MiB, RSS 2388 MiB); load 14.0 s; pp693 572.1, pp4k 784.1, tg d0
+48.6 t/s, pp32k 700.6, tg32k 29.0 t/s, accept 45.7 % (48/105). This answers §15.5's open
+question: the OpenCL unit fits because its compute (398 MiB) and draft/head (904 MiB)
+buckets carry no oneDNN staging — the same two deltas the A/B leg removes from SYCL.
+
+**`0742` (`code` + `measured-here`):** patch
+`0742-sycl-fattn-onednn-quant-kv-cap` — (a) the reservation declines oneDNN for graphs
+whose Q is below the shared `GGML_SYCL_FA_ONEDNN_MIN_Q` (the define moves to
+`fattn-onednn.hpp`; the oneDNN-only Q/out/scale scratch goes with it — the A/B leg is the
+proof that declining every graph that way still serves correct answers); (b)
+`ggml_sycl_flash_attn_ext_onednn_supported` declines a cache it cannot bind in place when
+the dense F16 staging copy would exceed `GGML_SYCL_FA_ONEDNN_MAX_STAGING_MB` (new, default
+512 MiB a node, 0 = unlimited), and a declined graph falls to the next kernel in the
+dispatch order — the MKL arm at prefill, TILE at decode (`0720`). **Review fix (B1):** the first revision evaluated the cap on the graph's K/V
+window; the reservation graph (`memory->init_full()`) spans the whole pool while a launch
+graph's K/V is the padded used-cell window, so reservation declined the pool (1024 MiB >
+512) but a pp32k launch accepted 138 MiB ≤ 512 and oneDNN staged past the reservation —
+`ggml_gallocr_node_needs_realloc` re-ran the SYCL alloc (which IS BMG-checked) and the
+guard's `start fits` went stale (the first revision's peak VRAM 24295 MiB = guard 24212 +
+83 MiB is its trace; its pp4k 798.2 / pp32k 723.3 against the A/B 723.7 / 681.8 is the
+oneDNN prefill margin the guard never counted). The fix evaluates the cap on the
+**backing cache** — the root of K's `view_src` chain (the whole-pool storage tensor), so
+reservation and launch reach the same verdict at every depth; `GGML_SCHED_DEBUG_REALLOC=1`
+is the detector (aborts on a same-size graph reallocation, the B1 signature; =2 aborts on
+any reallocation, size-changing included; it fired at pp693 on the first-revision binary,
+and 0 times on the fix). Cap derivation: staging =
+`(k_nelem + v_nelem) * sizeof(sycl::half) = 4 * n_kv * Hkv * d` bytes a node (K and V,
+each copied as F16; `Hkv = K->ne[2]` is the KV head count); at 262144 with Hkv × d = 1024
+that is 1024 MiB (`0720`'s measured per-node figure) → declined; the Cydonia 24B 98k q8_0
+shape `0702` keeps on oneDNN (667 us/layer, 1.67× faster than OpenCL dpas2) is 384 MiB a
+node → kept. 512 separates the two; the steer's suggested 256 would decline Cydonia too
+(recorded deviation; the Cydonia figure is arithmetic over `0702`'s measured numbers, not
+re-measured — no Cydonia model on the card host). The guard's 994 MiB (compute) / 1048 MiB
+(draft/head) deltas against the 1024 MiB staging need are the gallocr talloc `size_max`
+with reuse — the allocator's max over a node's lifetime with overlapping tensors (the
+mask, the K/V staging) — not a raw per-node sum.
+
+`agent-mtp-sycl-0742` — the first-revision binary (sha256
+`0cd98a398e2a1f2276c49749bcfcacab5d48297fcb94125054f77fd04d619845`; arcint tree
+`f124a982` + this patch in the build tree; build rc=0, 15.5 min, `-j4`, oneAPI env sourced
+— the first attempt died at configure because the build shell lacked `DNNLROOT` and the
+reconfigure dropped oneDNN's include dirs, recorded): **default env** (no
+`GGML_SYCL_FA_ONEDNN`, no spill flag, default BMG check) → the guard prints the identical
+24212 MiB (98.9 %) breakdown, **start fits**; load 8.3 s (warm); pp693 532.3, pp4k
+**798.2**, tg d0 **53.9**, pp32k **723.3**, tg32k 15.9 t/s; accept 45.7 % (**48/105 — the
+OpenCL leg's accept numbers exactly**); multiturn checkpoint resume passes
+(`content='4711'`); `/props` downgrades `[]`, checkpoints `on`; peak VRAM 24295 MiB, GTT
+919 MiB (the by-design host buffers, 978 MiB, not counted in the guard — not spill), RSS
+16546 MiB. **SUPERSEDED** by the backing-cache revision below (the review's B1: its
+runtime staging was outside the guard).
+
+**`0742` backing-cache revision (`measured-here`):** the fixed binary (sha256
+`8fea20d7bee90059db55c10b127398913f182a1e8c7770e57ef853358ebf7c56`, arcint tree
+`f124a982` + this patch; `test-backend-ops` rebuilt too, sha256
+`10e4461822434bfc827b3b180681b7e512086a161a5e26972d734fc84f84098b`). Legs on the B60
+(`8086:e211`), served config, **default env**, with `GGML_SCHED_DEBUG_REALLOC=1` as the
+detector (aborts on a same-size graph reallocation): `agent-mtp-sycl-0742-r3` — guard
+24212 MiB (98.9 %), **start fits**, 0 same-size reallocations; load 10.7 s (warm); pp693
+436.0, pp4k **718.4**, tg d0 **50.9**, pp32k **679.5**, tg32k 15.1 t/s; accept 43.6 %
+(48/110); multiturn checkpoint resume passes (`content='4711'`); `/props` downgrades `[]`,
+checkpoints `on`; peak VRAM 24285 MiB (+73 MiB over the guard total, within the 268 MiB
+headroom), GTT 919 MiB (by-design host buffers), RSS 16535 MiB. `agent-mtp-sycl-0742-deep`
+— the same binary at depths the first revision never ran: pp64k **567.8** t/s, tg64k 8.8,
+pp128k **399.7** t/s, tg128k 5.2 t/s; guard 24212 MiB (98.9 %), start fits, 0 same-size
+reallocations, peak VRAM 24285 MiB, GTT 919 MiB, `/props` downgrades `[]`; multiturn
+`content='4711'`. `agent-r3b-deep-v` — the same depths with the stronger detector
+(`GGML_SCHED_DEBUG_REALLOC=2`, aborts on **any** reallocation, size-changing included) and
+`-v`: 0 aborts; pp64k 567.9, pp128k 399.5 t/s, tg128k 5.2; peak VRAM 24285 MiB, GTT
+919 MiB; and the teardown line prints the **runtime** compute-buffer size after the
+deepest request: `~llama_context: SYCL0 compute buffer size is 398.0201 MiB, matches
+expectation of 398.0201 MiB` (llama-context.cpp — the buffer is still the load-time
+398.02 MiB, the graph reallocation never grew it; a mismatch would be a `does not match
+expectation` WARN). **A1 settlement (`agent-r3b-fadisp`):** the dispatch is not TILE-direct
+at prefill — `GGML_SYCL_MKL_FA_DEBUG=1` on this binary logs `[FA-DISP] #n <kernel>` per FA
+call: **1139 MKL calls** (D=256, n_kv 1280..30464 — the Q ≥ 32, n_kv ≥ 1024, gqa ≥ 2,
+mask, no sinks/bias shape of `fattn.cpp`'s MKL predicate; `GGML_SYCL_ENABLE_MKL_FA=1` is
+the default and is not gated by `GGML_SYCL_FA_ONEDNN`) and **2402 TILE calls** (decode,
+Q < 32). `/props` downgrades `[]` corroborates MKL (a TILE prefill with Q ≥ 32 would
+record the `path=tile reason=onednn-declined` key). The MKL arm stages per chunk
+(`MKL_FA_CHUNK_SIZE_KV` 8192, pool allocs `[chunk × D]`, reserves nothing), so the guard's
+398 MiB compute bucket and the 0-reallocation property stand. The unit-level FA battery
+(`test-backend-ops -b SYCL0 -o "FLASH_ATTN_EXT.*"`, rebuilt with `0742`) — the **same
+failure family** as the tree's recorded pre-existing FA failures (§13.4/§17.2): the
+`kv=245760 hsk=256 q8_0/q4_0` borderline cases (ERR ≈ 0.00051–0.00052 vs the 0.0005 bound,
+which flip bidirectionally between runs — §17.2's nb=4/5 ↔ nb=6/7 swap) and the
+`FA_DEC27 hkv=4,G=6,kv=131072,vfloor=1` nmse 0.635 case (byte-identical baseline↔post,
+§13.4). The count differs from the recorded 3-FA-FAIL baselines because the borderline
+`kv=245760` cases flip at the bound (this run: 4 of them + the FA_DEC27 one); no new
+failure family, so no 0742 unit-level FA regression; the declined shapes (1024 MiB at
+262144 > 512) run MKL at prefill / TILE at decode and pass at every depth in the served
+legs above. **Reconciliation with §18 (`measured-here`):** §18's formal exit gate for
+Inkling-2-Mini on this tree is **EXIT GATE FAILED** (answers 0/10, throughput 0.14–0.58×
+of OpenCL) — a different model and a different defect class; §15.7's "fits" is a capacity
+verdict for Qwen3.8-27B at 262144 + MTP 5, not a claim that the tree passes the exit gate.
+**N5 (`code`):** the 0708 "TILE small-list gather into the reserved FA scratch" path is
+dead for q8_0/q4_0 caches since 0720 (`ggml_sycl_fattn_tile_direct_kv_t` makes
+`need_f16_K/V` false, so `get_extra().end` no longer contains the K/V halves); 0742 extends
+that to oneDNN-declined graphs (pre-existing, not 0742's).
+
+**The paired table (same window, same card, same flags; the legs' own logs are the source
+of every cell):**
+
+| metric | OpenCL 2.0.1-1 | SYCL 0720 (262144) | SYCL 0720 + ONEDNN=0 | SYCL 0742 r1 (superseded) | SYCL 0742 backing-cache |
+|---|---|---|---|---|---|
+| guard / verdict | 24356 MiB, 99.5 %, fits | BMG refusal (check on); 26254 MiB, 107.2 %, refused (check off) | 24212 MiB, 98.9 %, fits | 24212 MiB, 98.9 %, fits | 24212 MiB, 98.9 %, fits |
+| load (s) | 14.0 | — | 56.9 (first of window) | 8.3 (warm) | 10.7 (warm) |
+| pp693 (t/s) | 572.1 | — | 449.3 | 532.3 | 436.0 |
+| pp4k (t/s) | 784.1 | — | 723.7 | 798.2 | 718.4 |
+| tg d0 (t/s) | 48.6 | — | 52.0 | 53.9 | 50.9 |
+| pp32k (t/s) | 700.6 | — | 681.8 | 723.3 | 679.5 |
+| tg32k (t/s) | 29.0 | — | 15.4 | 15.9 | 15.1 |
+| pp64k / pp128k (t/s) | not run | — | not run | not run | 567.8 / 399.7 |
+| tg64k / tg128k (t/s) | not run | — | not run | not run | 8.8 / 5.2 |
+| MTP accept (tg d0) | 45.7 % (48/105) | — | 43.6 % (48/110) | 45.7 % (48/105) | 43.6 % (48/110) |
+| peak VRAM (MiB) | 24176 | — | not sampled | 24295 | 24285 |
+| peak GTT (MiB) | 120 | — | not sampled | 919 | 919 |
+| reallocations (`GGML_SCHED_DEBUG_REALLOC=1`) | n/a | — | 0 | not measured (the detector fired at pp693 on the r1 binary) | 0 same-size (pp4k..pp128k); 0 at `=2` (pp64k..pp128k) |
+| runtime compute buffer after pp128k | — | — | — | — | 398.0201 MiB, matches expectation (`~llama_context`, `-v`) |
+| spill | none | — | none | none | none (GTT = by-design host buffers) |
+
+(`—` = the leg failed to boot. The spill leg is not in the table: that config ran only
+under `--llama-allow-spill`, at 0.2 t/s decode and a 17599 MiB GTT peak — see its bullet
+above. The r1 column is kept as the review's B1 evidence: the `+10 %/+6 %` prefill margin
+was oneDNN staging outside the guard.)
+
+**Verdict on MTP 5 + 262144 (§15.5's question, answered):** on the integrated tree the
+`0720` binary alone does **not** fit — with the default env the BMG check refuses at the
+compute pp buffer (1372 MiB, 175 usable), with the check off the guard refuses at 107.2 %,
+and with the spill override the unit serves at 0.2 t/s decode on a 17.2 GiB GTT thrash.
+With `0742` (backing-cache) it **fits**: 24212 MiB = 98.9 % of the card, zero spill,
+default env, no manual flag, and no runtime graph reallocation at any depth pp4k..pp128k
+(`GGML_SCHED_DEBUG_REALLOC=1`; 0 at `=2` on pp64k..pp128k, the runtime compute buffer still
+398.0201 MiB after the deepest request). Against the OpenCL reference the served config
+declines oneDNN and runs **MKL at prefill / TILE at decode** (the A1 dispatch leg: 1139
+MKL calls at n_kv 1280..30464, 2402 TILE calls at Q < 32), so its prefill is the A/B leg's
+numbers: pp4k 718.4 vs 784.1 and pp32k 679.5 vs 700.6 — **below** the OpenCL reference
+(the first revision's 798.2 / 723.3 was the oneDNN staging the guard never counted);
+depth-0 decode 50.9 vs 48.6 — above; MTP acceptance 43.6 % (48/110) vs 45.7 % (48/105);
+the short prompt (pp693 436.0 vs 572.1) below. The guard's `--n-ctx 193792 would fit`
+suggestion is moot: the full 262144 starts. The one real gap is deep-context decode
+(tg32k 15.1 vs 29.0 t/s, `measured-here`) — decode runs TILE (Q < 32), so it is a
+TILE-kernel property, not a capacity one; the follow-up is an Xe2 DPAS quantized-KV decode
+kernel (or chunked oneDNN staging under the cap), not a reservation change.
+
+**What is left (updates §15.6):** the op battery beyond the GDN family and the Fusionator
+trace pair remain owed (§15.6, unchanged). New: the tg32k decode kernel above; the
+unit-level FA battery ran on the rebuilt ops binary and shows the tree's recorded
+pre-existing FA failure family (§13.4/§17.2: the borderline `kv=245760 hsk=256 q8_0/q4_0`
+cases at the 0.0005 bound and the `FA_DEC27 kv=131072,vfloor=1` nmse 0.635 case), not the
+recorded 3-FA-FAIL count (the borderline cases flip bidirectionally between runs) — no
+new failure family, so no 0742 regression is outstanding; the Cydonia 98k keep
+is arithmetic until a Cydonia model is on the card host. The 193792-depth paired legs
+(§15.6's reduced-ctx question) were not run: the operator's plan superseded them once
+262144 began to fit. Recorded deviation: the leg scripts' `ARM_BIN` was never exec'd
+(`arcint-sycl-env.sh` hardcodes the campaign bin), so the first r3 legs actually ran the
+first-revision binary — fixed with a per-leg wrapper; the r3/deep legs above ran the real
+backing-cache binary. The teardown discipline held: every sweep anchored on the leg's own
+`--port` with the full binary path (mneme 1091819); both served units verified
+`loaded:true` at the end (:8079 inkling, :8092 qwen4).
+
 ## 16. TQ #490 part B (MVP 2c-B) — Inkling-2's dedicated ops in ggml-sycl (`0710`): SITU, NORM_CLIP, DEPTH_MIX, LOOP_CONTROL, DYN_CONV, CONV_STATE_STORE
 
 **Date 2026-12-28. Evidence class `measured-here` throughout unless marked. Card B60 `8086:e211`
