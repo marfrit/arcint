@@ -33,7 +33,7 @@ same window: pp693 384.7 -> 644.5 t/s (1.68x), pp4k 336.7 -> 728.0 t/s
 (2.16x), pp32k 153.8 -> 566.7 t/s (3.68x); tg d0 20.7 -> 22.0, tg32k
 25.6 -> 24.1 (DSpark acceptance spread; no decode change). OpenCL
 reference arm in the same window: pp693 1126.5, pp4k 1261.0, pp32k
-1069.8 t/s - the prefill ratio closes from 0.35x/0.27x/0.14x to
+1069.8 t/s - the prefill ratio closes from 0.34x/0.27x/0.14x to
 0.57x/0.58x/0.53x. Qwen3.8-27B MTP 5 + 262144 (this tree has no 0742, so
 both SYCL arms run with GGML_SYCL_FA_ONEDNN=0): pp693 435.2 -> 555.4 t/s
 (+28 %, the shallow prefill where MKL declines), pp4k 725.3 -> 771.8
@@ -41,18 +41,19 @@ both SYCL arms run with GGML_SYCL_FA_ONEDNN=0): pp693 435.2 -> 555.4 t/s
 GGML_SYCL_ENABLE_MKL_FA=0 the DPAS arm reads 579.6, so the default
 dispatch is the right one); guard 24256 MiB, fits, zero spill.
 
-Ops, same window (the pre-0747 binary is the 0744 r2 build): FLASH_ATTN_EXT
-all 5111/5111, 0 FAIL; -p hsk=128 940/940; -p hsk=128.*type_K=q8_0.*type_V=q4_0
-19/19; -p kv_rows= 56/56.
+Ops, same window (the pre-0747 binary is the 0744 r2 build; the post-review
+binary is a895d430): FLASH_ATTN_EXT all 5111/5111, 0 FAIL; -p hsk=128
+940/940; -p hsk=128.*type_K=q8_0.*type_V=q4_0 19/19; -p kv_rows= 56/56.
 
 GGML_SYCL_FA_DPAS_PREFILL_BREAK=1 is a test instrument, not a tuning knob:
-it halves the Q scale on the prefill rows (Q > 31) and logs a warning once,
-which must make every prefill-row case FAIL while the decode rows keep
+it halves the Q scale on the prefill rows (Q > 31) host-side (p.scale), so the
+default path carries no extra multiply in the kernel's staging loop, and logs a
+warning once; every prefill-row case must then FAIL while the decode rows keep
 passing. GGML_SYCL_FA_DPAS_LOG=1 logs a counted prefill-row launch
 (fires=... q=... n_kv=... hsk=...) so a served leg can prove the prefill
 rows took the DPAS kernel and not TILE; both are off by default.
 
-Co-Authored-By: pi minimax-M4 <noreply@example.invalid>
+Co-Authored-By: pi ds41-flash <noreply@example.invalid>
 diff --git a/ggml/src/ggml-sycl/common.hpp b/ggml/src/ggml-sycl/common.hpp
 index 50ab3e1..37ad65e 100644
 --- a/ggml/src/ggml-sycl/common.hpp
@@ -66,7 +67,7 @@ index 50ab3e1..37ad65e 100644
  extern int g_ggml_sycl_memtrace_step;
  extern int g_ggml_sycl_graph_eviction_timeout;
 diff --git a/ggml/src/ggml-sycl/fattn-dpas.cpp b/ggml/src/ggml-sycl/fattn-dpas.cpp
-index 86d57a2..b45197e 100644
+index 86d57a2..d2e3d8c 100644
 --- a/ggml/src/ggml-sycl/fattn-dpas.cpp
 +++ b/ggml/src/ggml-sycl/fattn-dpas.cpp
 @@ -16,7 +16,8 @@
@@ -94,44 +95,10 @@ index 86d57a2..b45197e 100644
          return false;
      }
      if (K->ne[2] < 1 || V->ne[2] != K->ne[2] || Q->ne[2] % K->ne[2] != 0 || Q->ne[2] / K->ne[2] > FA_DPAS_MAX_G) {
-@@ -203,6 +210,9 @@ struct fa_dpas_params {
-     // as if V were q8_0. Every mixed-pair case must then FAIL, which proves the battery exercises
-     // the mixed-pair read. Off by default; never set by a served config.
-     float          v_break;
-+    // 0747 red-case instrument (GGML_SYCL_FA_DPAS_PREFILL_BREAK=1): the prefill rows (Q > 31) scale Q by
-+    // 1/2, so every prefill-row case must FAIL while the decode rows keep passing. Off by default.
-+    float          q_break;
-     // 0709: the indexed bias — the table at src[6] ([n_bins, n_head, rows], F32 contiguous) and
-     // the bins at src[7] ([n_keys, rows], I32); a null bias means the op carries none
-     const char *   bias;
-@@ -297,7 +307,7 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int
-                     float amax = 0.0f;
- #pragma unroll
-                     for (int i = 0; i < QK4_0; ++i) {
--                        x[i] = real ? qr[i] * p.scale : 0.0f;
-+                        x[i] = real ? qr[i] * p.scale * p.q_break : 0.0f;
-                         amax = sycl::fmax(amax, sycl::fabs(x[i]));
-                     }
-                     const float dq = amax / 127.0f;
-@@ -686,6 +696,34 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst)
+@@ -686,6 +693,19 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst)
      p.nb_bix1  = bix ? (int64_t) bix->nb[1] : 0;
      p.dst     = (float *) dst->data;
      p.v_break = 1.0f;
-+    p.q_break = 1.0f;
-+    {
-+        // 0747 red-case instrument: the prefill rows (Q > 31) halve the Q scale, so every prefill-row
-+        // case must FAIL while the decode rows still pass. A test instrument, never a served config.
-+        static const int prefill_break = ggml_sycl_get_env("GGML_SYCL_FA_DPAS_PREFILL_BREAK", 0);
-+        if (prefill_break == 1 && ne01 > FA_DPAS_MAX_Q) {
-+            static bool warned = false;
-+            if (!warned) {
-+                warned = true;
-+                GGML_LOG_WARN("fattn-dpas: GGML_SYCL_FA_DPAS_PREFILL_BREAK=1: the Q scale is halved on the prefill "
-+                              "rows (Q > %d) (a red-case instrument, every prefill-row case must FAIL)\n", FA_DPAS_MAX_Q);
-+            }
-+            p.q_break = 0.5f;
-+        }
-+    }
 +    {
 +        // 0747: a counted prefill-row launch, logged under GGML_SYCL_FA_DPAS_LOG=1 so a served leg can
 +        // prove the prefill rows took the DPAS kernel and not TILE
@@ -148,6 +115,28 @@ index 86d57a2..b45197e 100644
      {
          static const int mixed_break = ggml_sycl_get_env("GGML_SYCL_FA_DPAS_MIXED_BREAK", 0);
          if (mixed_break == 1 && K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q4_0) {
+@@ -699,6 +719,21 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst)
+         }
+     }
+     memcpy(&p.scale, (const float *) dst->op_params + 0, sizeof(float));
++    {
++        // 0747 red-case instrument: the prefill rows (Q > 31) halve the Q scale host-side, so every
++        // prefill-row case must FAIL while the decode rows still pass. A test instrument, never a
++        // served config; the default path carries no extra multiply in the kernel's staging loop.
++        static const int prefill_break = ggml_sycl_get_env("GGML_SYCL_FA_DPAS_PREFILL_BREAK", 0);
++        if (prefill_break == 1 && ne01 > FA_DPAS_MAX_Q) {
++            static bool warned = false;
++            if (!warned) {
++                warned = true;
++                GGML_LOG_WARN("fattn-dpas: GGML_SYCL_FA_DPAS_PREFILL_BREAK=1: the Q scale is halved on the prefill "
++                              "rows (Q > %d) (a red-case instrument, every prefill-row case must FAIL)\n", FA_DPAS_MAX_Q);
++            }
++            p.scale *= 0.5f;
++        }
++    }
+     p.G    = Q->ne[2] / K->ne[2];
+     p.nq   = std::max(1, std::min(ne01, 16 * NR16 / p.G));
+     p.nqc  = (ne01 + p.nq - 1) / p.nq;
 diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
 index ba14d3f..6efce8c 100644
 --- a/ggml/src/ggml-sycl/ggml-sycl.cpp
