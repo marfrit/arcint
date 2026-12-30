@@ -38,7 +38,7 @@ diff --git a/ggml/src/ggml-sycl/common.hpp b/ggml/src/ggml-sycl/common.hpp
 index 967dc3a..f951b88 100644
 --- a/ggml/src/ggml-sycl/common.hpp
 +++ b/ggml/src/ggml-sycl/common.hpp
-@@ -189,6 +189,32 @@ extern int g_ggml_sycl_fa_dpas_prefill;
+@@ -189,6 +189,36 @@ extern int g_ggml_sycl_fa_dpas_prefill;
  extern int g_ggml_sycl_memtrace;
  extern int g_ggml_sycl_memtrace_step;
  extern int g_ggml_sycl_graph_eviction_timeout;
@@ -48,6 +48,10 @@ index 967dc3a..f951b88 100644
 +// ggml-sycl.cpp; the log line is gated on GGML_SYCL_GRAPH_LOG (a call interval, 0 = off).
 +// The counter increments themselves are unconditional (a few ns a graph); only the log
 +// line and the two clock reads are behind the knob.
++// The counters are plain (non-atomic) process globals, the same pattern as the
++// g_ggml_sycl_* knobs above: a served process runs one SYCL context and one compute
++// thread, so the increments do not race, and a measurement lever does not pay for
++// atomics it does not need.
 +struct ggml_sycl_graph_stats {
 +    uint64_t calls         = 0;   // ggml_backend_sycl_graph_compute calls
 +    uint64_t graph_path    = 0;   // calls that entered the capture/replay path
@@ -103,10 +107,13 @@ index dcea139..eef3ad7 100644
          g_ggml_sycl_xmx_gather_types = ggml_sycl_get_env("GGML_SYCL_XMX_GATHER_TYPES", GGML_SYCL_XMX_GATHER_TYPES_DEFAULT);
          g_ggml_sycl_mmid_sched = ggml_sycl_get_env("GGML_SYCL_MMID_SCHED", GGML_SYCL_MMID_SCHED_DEVICE) & 3;
          g_ggml_sycl_xmx_gather_shapes = ggml_sycl_get_env("GGML_SYCL_XMX_GATHER_SHAPES", GGML_SYCL_XMX_GATHER_SHAPES_DEFAULT);
-@@ -682,6 +688,7 @@ static void ggml_check_sycl() try {
+@@ -682,6 +688,10 @@ static void ggml_check_sycl() try {
  #ifdef GGML_SYCL_GRAPH
          GGML_LOG_INFO("  GGML_SYCL_ENABLE_GRAPH: %d\n", g_ggml_sycl_enable_graph);
          GGML_LOG_INFO("  GGML_SYCL_GRAPH_EVICTION_TIMEOUT: %d\n", g_ggml_sycl_graph_eviction_timeout);
++        // 0752 note: the GRAPH_LOG boot line is graph-only (inside #ifdef GGML_SYCL_GRAPH,
++        // like EVICTION_TIMEOUT above); the env parse above is unconditional, but with
++        // graphs compiled out the knob has nothing to log.
 +        GGML_LOG_INFO("  GGML_SYCL_GRAPH_LOG: %d\n", g_ggml_sycl_graph_log);
  #else
          GGML_LOG_INFO("  GGML_SYCL_ENABLE_GRAPH: graph disabled by compile flag\n");

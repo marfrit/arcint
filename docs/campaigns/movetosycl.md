@@ -4308,7 +4308,10 @@ not a parked default.
 Rig: one B60 (`8086:e211`, SYCL, `ZE_AFFINITY_MASK=0000:06:00.0`) serving the served Inkling-2-Mini
 config (262144 ctx, swa-window, ub1024, q8_0:q4_0, tool-grammar, DSpark 3/512/6), the 466-patch tree
 (465 + `0752`), branch `feat/sycl-decode-hosttax-518` off `movetosycl` 7bf271a0. The card window is
-serialized on the card host's `arcint-sycl-518/LEG.lock` against every other `arcint-sycl-*` worker.
+serialized against every other B60 worker on the card host (§29.6 describes the lock).
+
+**The section number is provisional:** TQ #514 takes §28 on its own branch off the same base, so this
+lands as §29; the integrated tree carries §19-§27, and the coordinator renumbers on integration.
 
 ### 29.1 The question
 
@@ -4358,10 +4361,14 @@ The llama-context marks (tags 10-20) split every `llama_decode` into pre (10-15)
 The graph-off arm's p90 — **48.4 ms — is the verify graph's device time** (§29.3's 48.0 ms). The
 in-order SYCL queue backpressures the node loop: the host runs ahead until the command buffer fills,
 then the submit rate *is* the device drain rate. On a quiet host the decode step is therefore
-**device-bound, not host-submit-bound**: the graph-off wall clock (tg d0 22.6 t/s = 44.2 ms a step)
-sits at the device time, and the host's node-loop submit overlaps it. §19's host-bound regime is the
-contended host, where the submit rate collapses below the drain rate; it is not the quiet-host regime
-this rig measures.
+**device-bound, not host-submit-bound**, and the number that carries it is the submit p50: **1.30 ms a
+graph_compute call, an order of magnitude below the wall clock** — the host's node-loop submit overlaps
+the device's drain and is not the bottleneck. (Units, stated so the arithmetic closes rather than
+overclaims: tg d0 22.6 t/s is 44.2 ms a *token* of wall clock; the trace's 48.0 ms is the spec-decode
+*verify graph's* device time per *call* (v 2-16 accepted tokens a call), so the verify's per-token
+device time is 48/v ms. The 44.2 ms and the 48.0 ms are different units — per token vs per call — and
+are not set equal here; the submit p50 sits below both.) §19's host-bound regime is the contended host,
+where the submit rate collapses below the drain rate; it is not the quiet-host regime this rig measures.
 
 The graph-on arm does **not** actually replay the served graph. The `0752` counters say the graph
 path declines it: at 224 calls, `compatible=23` against `incompatible=95`, `replay=27`, and
@@ -4390,9 +4397,14 @@ oneDNN GEMM. The graph knob therefore cannot carry steady-state decode here; §2
 ### 29.4 The paired A/B: the graph knob off vs on (`measured-here`)
 
 Served config, the 3-interleaved-round protocol. **Round 1 is complete and clean under the fixed lock;
-rounds 2-3 are queued behind the TQ #514 answers leg on the shared `/tmp/b60-card.lock` (§29.6) — the
+rounds 2-3 are queued behind the TQ #514 answers leg on the shared B60 lock file (§29.6) — the
 lock fix working as designed (my leg blocks instead of colliding) — and finish in the background.** The
-settle does not depend on them: the direction is consistent across every clean measurement taken.
+settle does not depend on them: the root cause makes the sign structural — while oneDNN is < 3.12.3 the
+served graph is declined every call (zero replay coverage, §29.3), so the graph path only ever adds the
+compatibility-scan and capture churn and the graph-on arm cannot win at any round count. The two clean
+pairs taken (prof + round 1) agree in sign and size (−6.6 % to −7.6 % on tg d0); the single-round delta
+is consistent with that structural sign, not load-bearing on it. Rounds 2-3 fold in when the queued
+driver finishes.
 
 Decode (the lever's target), tg d0 / tg32k in t/s:
 
@@ -4412,9 +4424,8 @@ cannot cover the served graph (§29.3's root cause: oneDNN 3.11.4 < 3.12.3). §2
 
 ### 29.5 The PLE NVMe + host-RAM streaming cache: evaluation (`code` + `measured-here`) — not worth a follow-up TQ as framed
 
-**Which model.** The PLE table exists on **Qwen4-35B-A3B (qwen4exp)** only — the B70
-`arcint-qwen4.service` (:8092), whose shard 2 is the n-gram table
-(`/flash-model/gguf-qwen4-ista/ngram-Q8_0.gguf`, symlinked as the q8ngram shard 2):
+**Which model.** The PLE table exists on **Qwen4-35B-A3B (qwen4exp)** only — the served B70 qwen4
+unit, whose shard 2 is the n-gram table (the q8ngram shard, a symlink):
 `per_layer_token_embd.weight` [128, 160003584] Q8_0 = 21,760,487,616 B = **20.27 GiB**
 (`measured-here`, the GGUF header read on the card host; 16 heads = (ngram_size 3 - 1) x 8, 128 values
 a row, 136 B a row, ~2.2 KiB read a decode step). The 26.82 GiB figure of `AGENTS.md` and
@@ -4441,7 +4452,7 @@ card.
 **What it would cost anyway (`code`, the reference `~/src/FreeToken-ref`
 `models/qwen4_exp/ple_disk.py`, `ple_backend = "disk"` the reference default).** Per decode step the
 reference pays: a D2H readback of the sampled token (pinned + event), a host fill (io_uring random
-reads — ~2.2 KiB a step from NVMe, bandwidth trivial; `/flash-model` is nvme0n1p1, ext4), an H2D copy
+reads — ~2.2 KiB a step from NVMe, bandwidth trivial; the model store is a local ext4 NVMe volume), an H2D copy
 into pinned staging, and a **flag-sync or launch-gating point between the host fill and the graph
 replay** — the reference needs `probe_wait_sync` and a worker thread precisely because that sync sits
 on the decode critical path. That is a per-step host-device round trip inside the steady-state step —
@@ -4449,7 +4460,7 @@ the exact thing §29.3-29.4's graph replay removes. Prefill stages up to 8192 to
 ~= 17.8 MB a batch through double-buffered pinned memory.
 
 **What it would buy.** ~17.8 GiB of host RAM on a 96 GiB host that currently runs the unit with
-69 GiB available (`measured-here`, dirac `/proc/meminfo` at evaluation time), while the OS page cache
+69 GiB available (`measured-here`, the host's `/proc/meminfo` at evaluation time), while the OS page cache
 (59 GiB buff/cache) already absorbs the 20 GiB table for free. Not pressing.
 
 **Verdict: no follow-up TQ.** The card-VRAM premise is false on both models (`code`: lazy host
@@ -4469,14 +4480,17 @@ the node-loop submit overlaps it). That is the lever's card row: default-off, me
 to enabling. The path is a oneDNN >= 3.12.3 upgrade — a toolchain change, the operator's call, not this
 TQ's — after which the f32 projections would capture natively and the replay path could carry the verify
 graph; its contention-resilience benefit (§19's host-bound regime) is then measurable only under CPU
-contention, not on the quiet host this rig measures. No parked switch: the knob is default-off and this
-section is its row.
+contention, not on the quiet host this rig measures. The knob is kept default-off; not a candidate
+lever on this toolchain — the graph path cannot cover the served graphs while oneDNN is < 3.12.3; the
+enable path is the toolchain upgrade (the operator's call). `docs/switches.md` carries the row with the
+measured price.
 
 **The 22:15Z race and the fix.** Two workers (TQ #518 and #514) each polled their own
-`arcint-sycl-*/LEG.lock` and launched onto the B60 at once — the check-then-create lock was not atomic
+per-worker lock file and launched onto the B60 at once — the check-then-create lock was not atomic
 across worker directories. The collision drove the card to `UR_RESULT_ERROR_DEVICE_LOST` and spiked GTT
 to 25.9 GiB (normal ~1.9 GiB): it killed the ab-518-off-r1 leg mid-bench and #514's needle leg. Fixed
-cleanly: every B60 leg now serializes on a single atomic `flock /tmp/b60-card.lock` — #518 and #514 lock
-the same file — in addition to its own per-worker LEG.lock, and #518's ports moved to 19581-19589
-(disjoint from #514's 19551-19559). The flock is the serialization point and releases on leg exit. The
-race-corrupted legs are preserved at `legs-race-518/`; the A/B re-ran clean on the new lock (§29.4).
+cleanly: every B60 leg now serializes on a single atomic lock file — a `flock` this campaign and the
+parallel regate campaign (TQ #514) share — in addition to its own per-worker lock, and this campaign's
+ports moved to a disjoint range (19581-19589, disjoint from the regate campaign's 19551-19559). The
+flock is the serialization point and releases on leg exit. The race-corrupted legs are preserved aside;
+the A/B re-ran clean on the new lock (§29.4).
