@@ -3663,6 +3663,263 @@ B70 alone); the card is named in the same line both times: `Intel(R) Arc(TM) Pro
   `ExecStart` and Environment untouched) and answers `{"loaded":true,"model":"qwen4-35b-a3b",…}` on
   :8092 with the load line `… OpenCL device 0:0, in 22.3 s; 1 lane x 332032 ctx`; the B60 unit
   `arcint-inkling.service` was not touched by this session and stayed `active` throughout.
+## 25. TQ #513 — the XMX DPAS quantized-KV Flash Attention takes the prefill rows (`0747`) (B60, `measured-here`)
+
+**Date 2026-12-30. Evidence class `measured-here` throughout unless marked. Card B60 `8086:e211`
+(DRM `card0`, 24480 MiB). Branch `feat/sycl-fa-dpas-prefill` off `movetosycl` `6bf59394` (459
+patches); patch `contrib/llama.cpp/patches/0747-sycl-fa-dpas-prefill.patch` (167 lines, 3 files,
+zero-fuzz on a fresh `74e7f44` extract: 460/460 applied, 0 fuzz lines; `EXPECTED_PATCHES`
+459 → 460). Section number: written as §23 on the branch (a sibling #511 wrote its own §23 off the
+same base; #512's `0748`/`0749` were not on that tree), and on integration onto `movetosycl` this
+entry was renumbered §23 -> **§25** (#507 keeps §19, #504 §20, #506 §21, #503 §22, #512 §23, #515
+§24, #511 §26).**
+
+### 25.1 The gap this closes (`code`)
+
+`ggml_sycl_flash_attn_ext_dpas_supported` refused every call with `Q->ne[1] > FA_DPAS_MAX_Q`
+(`fattn-dpas.cpp:68`, base `31`), so the XMX DPAS quantized-KV kernel that 0744 gave the decode
+rows could never take a prefill call: every `Q >= 32` attention of the served `q8_0:q4_0` and
+`q8_0:q8_0` caches ran on the TILE kernel (or the MKL arm when `GGML_SYCL_ENABLE_MKL_FA=1` and the
+shape matched). The kernel itself is generic in the query rows — one work-group takes
+`nq = 16 * NR16 / G` rows of one KV head and the grid tiles the batch into `nqc` chunks — so the
+gate was the only thing keeping the prefill off it.
+
+### 25.2 `0747` — the gate, the switch, the two instruments (`code`)
+
+The gate now admits `Q > FA_DPAS_MAX_Q` up to a new `FA_DPAS_PREFILL_MAX_Q` (4096), behind its own
+switch `GGML_SYCL_FA_DPAS_PREFILL` (default `1`; `0` keeps TILE for every `Q > 31` call) and a
+batch past the cap still declines to TILE. Everything else in the gate is unchanged (head sizes,
+`G <= 32`, mask shape, sink stride, row alignment, `max_bias`/`logit_softcap` zero, the per-tensor
+block geometry of 0744), so the prefill rows run the same kernel paths the decode rows already
+did — including the 0709 indexed-bias form (`src[6]`/`src[7]`) and the 0708 `kv_rows` form. The
+patch also adds `GGML_SYCL_FA_DPAS_PREFILL_BREAK` (a red-case instrument: halves the Q scale on the
+prefill rows **host-side** (`p.scale *= 0.5f`), so the default path carries no extra multiply in
+the kernel's staging loop, logs a warning once, and every prefill-row case must FAIL while the
+decode rows keep passing) and `GGML_SYCL_FA_DPAS_LOG` (a counted prefill-row launch, `fattn-dpas: prefill fires=N
+q=… n_kv=… hsk=… kvh=…`, at the first and every hundredth fire, INFO level — the served arcint
+reaches it with `-v`), both off by default. `docs/switches.md` carries the three rows.
+
+### 25.3 The diagnosis, and a negative about the trace (`measured-here`)
+
+A SYCL Fusionator trace (`GGML_SYCL_FUSIONATOR_TRACE`, 0730) was taken of the served Inkling-2
+config (pp4k, 4 prefill graphs at ubatch 1024; legs `trace-pp4k-513b`, `trace-pp32k-513`) and of
+the Qwen3.8-27B agent config (pp4k, ubatch 512; leg `trace-agent-513`). **The trace's
+`FLASH_ATTN_EXT` node times are not usable as a share figure:** it reads 31–80 µs for a
+`[128, 24, 1024]` prefill node (25.8 GFLOP, ~320 TFLOPS on a card whose f16 TILE ceiling is 24.5
+TFLOPS), while `test-backend-ops perf` measures the same geometry at 13–38 ms; the 27B trace's
+MKL prefill node reads 45 ms at n_kv 1280 (358 GFLOPS), so the trace is only plausible for that
+one. The graph total is under-reported the same way. Recorded as a limitation of the 0730 exporter
+for the prefill attention, not as a defect fixed here. **Ground truth for this task is
+`test-backend-ops perf` and the served wall-clock A/B**, both below.
+
+What the perf battery showed before any code change (`measured-here`, the 0744 r2 binary
+`dc39ff22`): the served Inkling shape — hsk=128, nh=8, nr23=[3,1], **q8_0:q8_0 with the indexed
+bias**, nb=512, kv=1536 — runs TILE at **13029.83 µs/run, 741.66 GFLOPS** (leg
+`perf-base-hsk128`; the traced leg `perf-trace-fa-q8-bias2` reads 13023.83 / 742.00), against **23.7 TFLOPS**
+for the same kernel *without* bias at the same geometry: the indexed-bias path is 32× slower than
+TILE's own bias-free path. The 27B shape (hsk=256, nh=4, nr23=[6,1], q8_0:q4_0, nb=512,
+kv=8192/32768) runs at 23.94/25.43 TFLOPS (causal) and 23.69/25.18 (plain).
+
+### 25.4 Item 1 — `test-backend-ops` on B60 `SYCL0` (`measured-here`)
+
+Candidate ops binary `d7e64143…` (`test-backend-ops-513b`, llama tree `llama-513` = `6bf59394`
+source + 459 patches + `0747`, AOT `bmg-g21`, `BUILD_SHARED_LIBS=OFF`); base arm `dc39ff22…`
+(§22.3's r2 binary). Every leg sampler-first, anchored on the leg's own binary, `ZE_AFFINITY_MASK=0000:06:00.0`,
+`ONEAPI_DEVICE_SELECTOR=level_zero:0`, `SYCL_UR_USE_LEVEL_ZERO_V2=0`,
+`SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS=1`; leg root `arcint-sycl-513/legs/`.
+
+| Filter (`-o … [-p …]`) | **new arm (0747)** | leg |
+|---|---:|---|
+| `FLASH_ATTN_EXT` (all) | **5111/5111, 0 FAIL** | `b-fa-all` |
+| `FLASH_ATTN_EXT -p hsk=128` (served shape) | **940/940, 0 FAIL** | `b-hsk128-all` |
+| `-p hsk=128.*type_K=q8_0.*type_V=q4_0` | **19/19, 0 FAIL** | `b-q8q4-hsk128` |
+| `-p kv_rows=` | **56/56** | `b-kvrows` |
+| **red** `GGML_SYCL_FA_DPAS_PREFILL_BREAK=1`, `-p 'hsk=128.*nh=8,nr23=[3,1],kv=1536,nb=512.*type_K=q8_0'` | **0/2 FAIL**, warning line printed | `red-prefill-break` |
+
+No new FAIL; the 5111/5111 and 940/940 counts are the base arm's own (§22.3). The red case proves
+the battery exercises the prefill-row path: the same filter is 2/2 without the instrument, 0/2
+with it, and the kernel's warning line names the switch (`fattn-dpas:
+GGML_SYCL_FA_DPAS_PREFILL_BREAK=1: the Q scale is halved on the prefill rows (Q > 31)`). The 0709
+indexed-bias and 0708 kv_rows cases pass on the prefill rows (the `bias=1` cases of `b-hsk128-all`
+and the 56 `kv_rows` cases of `b-kvrows`).
+
+### 25.5 Item 2 — the kernel-time pair, and the 27B negative (`measured-here`)
+
+`test-backend-ops perf`, same window, same card, the moved shape (`hsk=128, nh=8, nr23=[3,1],
+kv=1536, nb=512, type_K=q8_0, type_V=q8_0, bias=1`, the model's layout):
+
+| case | base arm (`dc39ff22`) | new arm (0747) | speedup |
+|---|---:|---:|---:|
+| served Inkling shape | 13029.83 µs/run (741.66 GFLOPS) | **2264.83 µs/run (4.27 TFLOPS)** | **5.75×** |
+| same filter, `GGML_SYCL_FA_DPAS_PREFILL=0` | — | 13031.01 µs/run (741.59 GFLOPS) | 1.00× (= TILE) |
+
+(legs `perf-base-hsk128`, `perf-new-bias-ab`, `perf-off-prefill`; a `perf-base-bias-ab` leg was
+refused by a sibling's lock and never ran.) **The 27B shape is
+unchanged**: `hsk=256, nh=4, nr23=[6,1], nb=512, q8_0:q4_0, kv=8192/32768` reads 23.59/25.30
+TFLOPS on the new arm against the base's 23.94/25.43, inside the window's noise — because the
+MKL arm takes that shape first in the dispatch (`Q >= 32`, `n_kv >= 1024`, `gqa >= 2`, mask, no
+sinks/bias). With `GGML_SYCL_ENABLE_MKL_FA=0` the DPAS arm reads 23.70/25.40 TFLOPS, the same as
+MKL: **on the 27B shape the DPAS prefill arm is a tie with MKL, not a win**, and the default
+dispatch (MKL first) is the right one. (legs `perf-base-hsk256`, `perf-new-hsk256`,
+`perf-new-hsk256-nomkl`.)
+
+### 25.6 Item 2 (c) — the served Inkling-2 config, paired (`measured-here`)
+
+Served config (`--n-ctx 262144 --llama-swa-window --prefill-ubatch 1024 --llama-kv q8_0:q4_0
+--tool-grammar --llama-dflash 3 …`), `bench-503.py` (warmup / pp693 / pp4k / tg_d0 / pp32k /
+tg32k, `pp32k`=32000), 2 s sampler, 4 GiB watchdog, port-anchored sweeps, one process a leg, B60.
+Legs `bench-513-base` (0744), `bench-513-new2` (0747, `-v`, `GGML_SYCL_FA_DPAS_LOG=1`),
+`bench-513-ocl` (OpenCL 2.0.1-1 with §18.6's nine `GGML_OPENCL_*` switches).
+
+| metric | OpenCL 2.0.1-1 | SYCL base (0744) | **SYCL 0747** | 0747 vs base | 0747 / OpenCL |
+|---|---:|---:|---:|---:|---:|
+| pp693 | 1126.5 | 384.7 | **644.5** | **1.68×** | 0.57× |
+| pp4k | 1261.0 | 336.7 | **728.0** | **2.16×** | 0.58× |
+| pp32k | 1069.8 | 153.8 | **566.7** | **3.68×** | 0.53× |
+| tg d0 | 38.3 | 20.7 | 22.0 | +6 % | 0.57× |
+| tg32k | 33.6 | 25.6 | 24.1 | (accept spread) | 0.72× |
+| peak `vram0` | 24188 MiB | 24039 MiB | 24001 MiB | — | — |
+| peak `gtt` | 304 MiB | 1927 MiB | 1927 MiB | — | — |
+
+**The prefill ratio closes from 0.34×/0.27×/0.14× to 0.57×/0.58×/0.53× of OpenCL** — the prefill
+attention was a third of the remaining gap at pp693/pp4k and 3.7× at pp32k. Decode is unchanged
+(0747 is a prefill-row gate; tg d0 20.7 → 22.0 and tg32k 25.6 → 24.1 are single runs with
+different DSpark acceptance, 46.0 % vs 38.4 %). **The fires counter proves the kernel
+is the one that ran**: with `GGML_SYCL_FA_DPAS_LOG=1` and `-v`, the pp32k leg (`bench-513-new2`)
+logged 2000+ prefill fires — `fires=1 q=812 n_kv=1024 hsk=128 kvh=8`, `fires=100 q=1024 n_kv=2048`,
+`fires=1800 q=1024 n_kv=33024`, … — against 0 on the base arm (`bench-513-base`, the switch did
+not exist there). The pp693/pp4k legs (`bench-513-new`, `bench-513-new-log`) log the same line at
+`q=812..1024, n_kv=1024..2048` (`fires=1`, `100`, `200`). **The prefill rows are the DPAS kernel,
+not TILE.**
+
+### 25.7 Item 2 (d) — Qwen3.8-27B MTP 5 + 262144, paired (`measured-here`)
+
+Served agent config (`--n-ctx 262144 --llama-kv q8_0:q4_0 --llama-mtp 5 --llama-mtp-vocab …
+--loop-guard ladder --think-eog-mask --tool-grammar`, `--device B60`), `bench-503.py`. This tree
+carries no `0742`, so both SYCL arms run with `GGML_SYCL_FA_ONEDNN=0` (§22.4's setup); the third
+arm is the new binary with `GGML_SYCL_ENABLE_MKL_FA=0` (DPAS takes the whole prefill). Legs
+`bench-agent-513-base`, `bench-agent-513-new`, `bench-agent-513-nomkl`.
+
+| metric | SYCL base (0744, `ONEDNN=0`) | **SYCL 0747** (default dispatch) | SYCL 0747 + `MKL_FA=0` |
+|---|---:|---:|---:|
+| spill guard | 24277 MiB, fits | **24256 MiB, fits** | 24256 MiB, fits |
+| `GGML_SCHED_DEBUG_REALLOC=1` (new arm, leg `bench-agent-513-new-realloc`) | — | **0 reallocations**, guard 24212 MiB (98.9 %), start fits, pp693 545.8 / pp4k 772.1 / pp32k 682.6 t/s | — |
+| pp693 | 435.2 | **555.4 (+28 %)** | 510.4 |
+| pp4k | 725.3 | **771.8 (+6 %)** | 766.3 |
+| pp32k | 682.3 | 686.1 (=) | 579.6 (−15 %) |
+| tg d0 | 50.7 | 53.2 | 52.1 |
+| tg32k | 39.2 | 32.2 (accept spread) | 36.4 |
+
+**The 27B win is the shallow prefill only** — the `n_kv < 1024` case where MKL declines and the
+gate now hands the node to DPAS (pp693 +28 %, pp4k +6 %). At pp32k MKL still takes the node and
+the number is unchanged; forcing DPAS over MKL there **loses 15 %** (579.6 vs 686.1), so the
+default dispatch (MKL first for `n_kv >= 1024`) is the right one and no MKL-vs-DPAS retune is
+proposed. Guard 24256 MiB (vs the base arm's 24277), zero spill, `peak gtt` 919 MiB unchanged; with
+`GGML_SCHED_DEBUG_REALLOC=1` the new arm runs the whole bench with **0 reallocations** and the
+guard's 24212 MiB (98.9 %) start-fits breakdown (leg `bench-agent-513-new-realloc`).
+
+### 25.8 Item 4 — the KL pair per §18.3 (`measured-here`)
+
+`llama-perplexity` (`f13af4be…`, the `0747` tree; base arm `llama-perplexity-503`, the `0744`
+tree) at the §18.3 prefill shape: `-c 4096 -b 512 --chunks 4 -ngl 99 -ctk q8_0 -ctv q4_0
+--kl-divergence-base <out>` on the Inkling-2 corpus (`corpus.txt` sha `02bb47e3…`), scored against
+the CPU f32 reference `inkling-ref.kld` (`1d772ce3…`, PPL 2.6582) with `capture_vs_capture.py`
+(twin mode, `--window 0`). Two captures a configuration, so the floor is a real twin:
+`prefill-513-cand-a/b.kld` (0747, PPL 2.1538 / 2.1578) and `prefill-base-a/b.kld` (0744, PPL
+2.1592 / 2.1590), 3,276,280,868 B each; reports `reports-kl-prefill-513.txt`.
+
+| direction | twin (two runs) | candidate | diff (tool, unrounded) | bar |
+|---|---:|---:|---:|---|
+| base twin → 0747 (prefill shape) | mean KL 0.0100 (0.0102/0.0099, spread 0.0003), argmax 0.9668 (spread 0.0059) | **0.0100** (median 0.0006, max 1.159), argmax **0.9663** | KL **−0.0000**, argmax **−0.0005** (both inside the twin's spread) | ≤ +0.03 nats / ≤ 1 pt: **PASS** |
+| 0747 twin → base (reverse) | mean KL 0.0099 (0.0100/0.0098, spread 0.0002), argmax 0.9663 (spread 0.0000) | 0.0102 (median 0.0007, max 1.241), argmax 0.9638 | KL **+0.0003**, argmax **−0.0024** | ≤ +0.03 nats / ≤ 1 pt: **PASS** |
+
+**Both directions pass**; the prefill DPAS kernel's cost against the CPU reference is below 0.001
+nats (the candidate's mean KL is the twin's own to the tool's precision, +0.0003 nats in the
+reverse direction — 100× inside the bar). The greedy/answer sanity was not re-run (the §18.4
+answer-gate FAIL is a pre-existing finding; this task's kernel is a prefill-row change and the KL
+pair is the measurement that carries the verdict).
+
+### 25.9 Dispositions (evidence class on every row)
+
+| Finding | Evidence class |
+|---|---|
+| `ggml_sycl_flash_attn_ext_dpas_supported` refused `Q > 31` (`fattn-dpas.cpp:68`, base), so every prefill attention of a q8_0:q4_0 / q8_0:q8_0 cache ran on TILE | `code` (`fattn-dpas.cpp`, base) |
+| `0747` admits `Q > 31` up to `FA_DPAS_PREFILL_MAX_Q` (4096) behind `GGML_SYCL_FA_DPAS_PREFILL` (default 1); a batch past the cap declines to TILE; gate otherwise unchanged (head sizes, `G <= 32`, mask, sink stride, alignment, max_bias/softcap, per-tensor block geometry of 0744) | `code` (`0747-sycl-fa-dpas-prefill.patch`) |
+| `test-backend-ops -o FLASH_ATTN_EXT` 5111/5111, 0 FAIL; `hsk=128` 940/940; `q8_0:q4_0` 19/19; `kv_rows=` 56/56 | `measured-here` (`b-fa-all`, `b-hsk128-all`, `b-q8q4-hsk128`, `b-kvrows`) |
+| The red case (`GGML_SYCL_FA_DPAS_PREFILL_BREAK=1`) fails both prefill-row cases (0/2) with its warning line; the same filter is 2/2 without it — the battery exercises the prefill-row path | `measured-here` (`red-prefill-break`) |
+| The served Inkling FA shape (hsk=128, nh=8, nr23=[3,1], q8_0:q8_0, bias=1, nb=512, kv=1536): **13029.83 → 2264.83 µs/run (5.75×)**, 741.66 GFLOPS → 4.27 TFLOPS; with the switch off 13031.01 µs/run (741.59 GFLOPS, = TILE) | `measured-here` (`perf-base-hsk128`, `perf-new-bias-ab`, `perf-off-prefill`) |
+| The 27B shape (hsk=256, nh=4, nr23=[6,1], q8_0:q4_0, nb=512) is unchanged: MKL takes it first; with `MKL_FA=0` DPAS reads 23.70/25.40 TFLOPS, the same as MKL (a tie, not a win) | `measured-here` (`perf-base-hsk256`, `perf-new-hsk256`, `perf-new-hsk256-nomkl`) |
+| Served Inkling-2 prefill: pp693 384.7 → **644.5** (1.68×), pp4k 336.7 → **728.0** (2.16×), pp32k 153.8 → **566.7** (3.68×); vs OpenCL 1126.5/1261.0/1069.8 the ratio closes from 0.34×/0.27×/0.14× to 0.57×/0.58×/0.53×; decode unchanged (tg d0 20.7 → 22.0, tg32k 25.6 → 24.1, accept spread) | `measured-here` (`bench-513-base`, `bench-513-new2`, `bench-513-ocl`) |
+| The prefill rows take the DPAS kernel, not TILE: `GGML_SYCL_FA_DPAS_LOG=1` counted 2000+ prefill fires in the pp32k leg (`fires=1 q=812 n_kv=1024`, `fires=1800 q=1024 n_kv=33024`), 0 on the base arm | `measured-here` (`bench-513-new2` server.log, `bench-513-base`) |
+| Qwen3.8-27B MTP 5 + 262144: pp693 435.2 → **555.4 (+28 %)**, pp4k 725.3 → **771.8 (+6 %)**, pp32k 682.3 → 686.1 (=); `MKL_FA=0` loses 15 % at pp32k (579.6) — the default dispatch is right; guard 24256 MiB fits, zero spill, 0 reallocations at `GGML_SCHED_DEBUG_REALLOC=1` (24212 MiB, 98.9 %, start fits) | `measured-here` (`bench-agent-513-base`, `bench-agent-513-new`, `bench-agent-513-nomkl`, `bench-agent-513-new-realloc`) |
+| KL pair PASS both directions: base→0747 mean KL −0.0000 / argmax −0.0005; 0747→base +0.0003 / −0.0024 (bar +0.03 nats / 1 pt) | `measured-here` (`reports-kl-prefill-513.txt`) |
+| **The 0730 trace under-attributes the prefill FA node**: 31–80 µs for a 25.8 GFLOP node (~320 TFLOPS) against perf ground truth 13–38 ms for the same geometry; the 27B MKL prefill node reads 45 ms (plausible) — the trace's FA share is not a share figure; recorded, not fixed | `measured-here` (`trace-pp4k-513b`, `trace-pp32k-513`, `trace-agent-513`, vs `perf-base-hsk128`) |
+| The indexed-bias TILE path is 32× slower than TILE's own bias-free path (741.66 GFLOPS vs 23.7 TFLOPS at the same geometry) — the served shape's cost, which DPAS now avoids | `measured-here` (`perf-base-hsk128`) |
+
+### 25.10 What is left
+
+- **The prefill ratio is still 0.53–0.58× of OpenCL** (pp32k 566.7 vs 1069.8, pp4k 728.0 vs 1261.0,
+  pp693 644.5 vs 1126.5). The attention is no longer the dominant share: what remains is the q8_0
+  dense `MUL_MAT` (52–86 % of a warm prefill graph, §20.4) and the `MUL_MAT_ID` experts — the
+  siblings #511/#512 own those. A Fusionator trace share for the *remaining* prefill is not
+  available for the FA node (the 0730 exporter under-attributes it, §25.3); the 27B graph's MKL
+  FA node reads 45 ms a node at n_kv 1280, 97 % of that graph, which is why the 27B deep prefill
+  stays MKL.
+- **The 27B deep prefill is a tie with MKL** and the shallow prefill wins 28 %; a dispatch that
+  puts DPAS ahead of MKL only where MKL declines is what the tree already does. No retune proposed.
+- **The 4096 cap is structurally sound but unmeasured above q=1024**: every fire the counter
+  logged is `q <= 1024` (`fires=1800 q=1024 n_kv=33024`), the served ubatch, and the battery's
+  largest prefill-row cases are `nb=512/1024`. A `-b 2048` and a `-b 4096` leg (perf and KL)
+  is the gap to the cap; the gate's `Q <= 4096` bound is code-read only above `q=1024`.
+- **`-b 1024` / `-b 2048` KL captures** were not taken (the 1d shape is `-b 512`, §18.3); the
+  prefill pair was taken at `-b 512`, the shape the kernel moves.
+- **The greedy/answer battery was not re-run** (the §18.4 answer-gate FAIL is a separate finding);
+  the KL pair carries the correctness verdict.
+- **`GGML_SYCL_FA_DPAS_PREFILL` is default on**, and both the served Inkling and 27B legs are
+  paired against the 0744 base in the same window; the ops battery, the red case and the KL pair
+  all pass, so the arm ships on (the audited-lever record covers the OpenCL levers only).
+- **The 0730 exporter's prefill FA under-attribution** is recorded, not fixed: it needs a per-launch
+  stamp on the FA dispatch, which is a ggml-sycl-wide change (the 0730 header's own limitation).
+- The teardown discipline held: every sweep anchored on the leg's own binary path or its own
+  `--port`; `arcint-inkling.service` stopped for each leg and restored (verified `loaded:true`);
+  `arcint-qwen4.service` (:8092, the B70) was never touched by this task; both units' health is
+  recorded per leg.
+
+### 25.11 Review round 1 — the attribution, the host-side break, the cap note (`code`, re-measured `measured-here`)
+
+A read-only review of `998da8ac` (qwen4-35b-a3b) found the substance sound — the gate declines
+exactly when the switch is off (`Q > 31`) or past the cap (4096), the decode rows `Q <= 31` are
+identical, the indexed-bias and `kv_rows` paths are untouched and type-agnostic (56/56), the SLM is
+sized by `RMAX`/`TK*SW` not `Q`, the grid tiles the batch, and the Q-staging loop clamps every read
+with `real = r < R && c < p.ne01` (no OOB at Q=512/2048/4096); the instruments are off by default
+and the record's numerics are internally consistent. Three fixes on top of `998da8ac` (one new
+commit, `998da8ac` itself not rewritten):
+
+- **B1 — the attribution trailer.** The patch carried `Co-Authored-By: pi minimax-M4
+  <noreply@example.invalid>` (the worktree's git identity), while the implementer was
+  `ds41-flash`. The trailer now reads `Co-Authored-By: pi ds41-flash <noreply@example.invalid>` —
+  the series spelling, as 0720 carries it; the commit message's trailer is amended to match. The
+  patch body is unchanged by this.
+- **N1 — the red-case break moved host-side.** The first revision left a runtime multiply in the
+  production Q-staging loop (`x[i] = real ? qr[i] * p.scale * p.q_break : 0.0f`), a kernel arg the
+  compiler cannot fold when the instrument is off. The break now halves `p.scale` host-side
+  (`p.scale *= 0.5f` when `GGML_SYCL_FA_DPAS_PREFILL_BREAK=1` and `ne01 > 31`), the `q_break` field
+  is gone and the staging loop is back to the base form (`qr[i] * p.scale`): the default-path
+  codegen is bit-identical to the 0744 kernel's. The patch body was regenerated (167 lines, 3
+  files; 460/460 zero-fuzz on a fresh `74e7f44` extract).
+- **N2/N3/N4 — the record.** §25.10 now names the unmeasured range above `q=1024` (every counted
+  fire is `q <= 1024`; a `-b 2048` and a `-b 4096` leg is the gap to the 4096 cap, code-read
+  only there); the provisional-§25 note names the siblings (#511's §25 and `0746`, #512's
+  `0748`/`0749`); the base-arm prefill ratio is corrected to **0.34×** (`384.7 / 1126.5 = 0.342`;
+  the other two, 0.27 and 0.14, round correctly).
+
+Re-measured on the rebuilt binary (`test-backend-ops` `a895d430…`, the N1 body; legs `c-*`):
+`FLASH_ATTN_EXT` all **5111/5111, 0 FAIL** (`c-fa-all`), `hsk=128` **940/940** (`c-hsk128-all`),
+`q8_0:q4_0` **19/19** (`c-q8q4-hsk128`), `kv_rows=` **56/56** (`c-kvrows`); the red case
+`GGML_SYCL_FA_DPAS_PREFILL_BREAK=1` **0/2** with its warning line (`red-prefill-break-c`) and the
+same filter **2/2** without it (`green-prefill-break-c`). No other measurement re-run: the N1 hunk
+touches only the off-by-default instrument and the default staging loop is the base form again.
+
 ## 26. TQ #511 — Xe2 INT8 DPAS dense Q8_0 (`0746`): the full-ubatch trace overturns the premise, and the reordered-weight arm lands
 
 **Date 2026-12-30. Evidence class `measured-here` throughout unless marked. Card B60 `8086:e211`

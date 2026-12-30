@@ -1,0 +1,167 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Wed, 30 Dec 2026 17:00:00 +0100
+Subject: [PATCH] sycl: 0747 - the DPAS FA kernel takes the prefill rows too
+
+The XMX DPAS quantized-KV flash-attention kernel of 0744 is generic in the
+query rows: one work-group takes nq = 16*NR16/G rows of one KV head, and the
+grid tiles the query batch into nqc chunks. The gate above it
+(ggml_sycl_flash_attn_ext_dpas_supported) nevertheless refused every call
+with Q > 31 (FA_DPAS_MAX_Q), so every prefill attention of the served
+q8_0:q4_0 and q8_0:q8_0 caches ran on the TILE kernel.
+
+The gate now admits the prefill rows too, up to FA_DPAS_PREFILL_MAX_Q
+(4096); the arm has its own switch GGML_SYCL_FA_DPAS_PREFILL (default 1) so
+a config can keep the prefill on TILE, and a batch past the cap still
+declines to TILE. Everything else in the gate is unchanged: head sizes,
+G <= 32, mask shape, sink stride, row alignment, max_bias/logit_softcap
+zero, and the per-tensor block geometry of 0744 (q4_0:q4_0, q8_0:q8_0 and
+the served q8_0:q4_0). The 0709 indexed-bias form and the 0708 kv_rows form
+are the same kernel paths the decode rows already used.
+
+Measured on the B60 (8086:e211), SYCL0, same window, the served Inkling-2
+config (hsk=128, nh=8, nr23=[3,1], q8_0:q8_0, indexed bias, nb=512,
+kv=1536 - the model's own layout): test-backend-ops perf 13029.83 ->
+2264.83 us/run, 741.66 GFLOPS -> 4.27 TFLOPS (5.75x). The 27B shape
+(hsk=256, nh=4, nr23=[6,1], q8_0:q4_0, nb=512, kv=8192/32768) is unchanged
+(23.6/25.3 TFLOPS): the MKL arm takes that shape first in the dispatch, and
+with GGML_SYCL_ENABLE_MKL_FA=0 the DPAS arm reads 23.7/25.4 TFLOPS, the
+same as MKL.
+
+Served Inkling-2-Mini at the 262144 config (--llama-swa-window
+--prefill-ubatch 1024 --llama-kv q8_0:q4_0 --tool-grammar, DSpark), paired
+same window: pp693 384.7 -> 644.5 t/s (1.68x), pp4k 336.7 -> 728.0 t/s
+(2.16x), pp32k 153.8 -> 566.7 t/s (3.68x); tg d0 20.7 -> 22.0, tg32k
+25.6 -> 24.1 (DSpark acceptance spread; no decode change). OpenCL
+reference arm in the same window: pp693 1126.5, pp4k 1261.0, pp32k
+1069.8 t/s - the prefill ratio closes from 0.34x/0.27x/0.14x to
+0.57x/0.58x/0.53x. Qwen3.8-27B MTP 5 + 262144 (this tree has no 0742, so
+both SYCL arms run with GGML_SYCL_FA_ONEDNN=0): pp693 435.2 -> 555.4 t/s
+(+28 %, the shallow prefill where MKL declines), pp4k 725.3 -> 771.8
+(+6 %), pp32k 682.3 -> 686.1 (MKL keeps the deep prefill; with
+GGML_SYCL_ENABLE_MKL_FA=0 the DPAS arm reads 579.6, so the default
+dispatch is the right one); guard 24256 MiB, fits, zero spill.
+
+Ops, same window (the pre-0747 binary is the 0744 r2 build; the post-review
+binary is a895d430): FLASH_ATTN_EXT all 5111/5111, 0 FAIL; -p hsk=128
+940/940; -p hsk=128.*type_K=q8_0.*type_V=q4_0 19/19; -p kv_rows= 56/56.
+
+GGML_SYCL_FA_DPAS_PREFILL_BREAK=1 is a test instrument, not a tuning knob:
+it halves the Q scale on the prefill rows (Q > 31) host-side (p.scale), so the
+default path carries no extra multiply in the kernel's staging loop, and logs a
+warning once; every prefill-row case must then FAIL while the decode rows keep
+passing. GGML_SYCL_FA_DPAS_LOG=1 logs a counted prefill-row launch
+(fires=... q=... n_kv=... hsk=...) so a served leg can prove the prefill
+rows took the DPAS kernel and not TILE; both are off by default.
+
+Co-Authored-By: pi ds41-flash <noreply@example.invalid>
+diff --git a/ggml/src/ggml-sycl/common.hpp b/ggml/src/ggml-sycl/common.hpp
+index 50ab3e1..37ad65e 100644
+--- a/ggml/src/ggml-sycl/common.hpp
++++ b/ggml/src/ggml-sycl/common.hpp
+@@ -181,6 +181,7 @@ extern int g_ggml_sycl_fa_onednn_max_kv;
+ extern int g_ggml_sycl_fa_onednn_max_staging_mb;
+ extern int g_ggml_sycl_enable_mkl_fa;
+ extern int g_ggml_sycl_fa_dpas;
++extern int g_ggml_sycl_fa_dpas_prefill;
+ extern int g_ggml_sycl_memtrace;
+ extern int g_ggml_sycl_memtrace_step;
+ extern int g_ggml_sycl_graph_eviction_timeout;
+diff --git a/ggml/src/ggml-sycl/fattn-dpas.cpp b/ggml/src/ggml-sycl/fattn-dpas.cpp
+index 86d57a2..d2e3d8c 100644
+--- a/ggml/src/ggml-sycl/fattn-dpas.cpp
++++ b/ggml/src/ggml-sycl/fattn-dpas.cpp
+@@ -16,7 +16,8 @@
+ #if GGML_SYCL_FA_DPAS_BUILD
+ static constexpr int   FA_DPAS_WG    = 256;      // work-group size
+ static constexpr int   FA_DPAS_NSG   = 16;       // sub-groups of 16 lanes
+-static constexpr int   FA_DPAS_MAX_Q = 31;       // larger batches go to the prefill kernels
++static constexpr int   FA_DPAS_MAX_Q = 31;       // decode rows: larger batches go to the prefill kernels
++static constexpr int   FA_DPAS_PREFILL_MAX_Q = 4096; // 0747: the prefill rows the same kernel now takes
+ static constexpr int   FA_DPAS_MAX_G = 32;       // query heads per KV head
+ static constexpr float FA_DPAS_MINF  = -1.0e30f; // finite start value of the running max
+ 
+@@ -65,7 +66,13 @@ bool ggml_sycl_flash_attn_ext_dpas_supported(int device, const ggml_tensor * dst
+     if (!fattn_dpas_head_ok(K->ne[0]) || V->ne[0] != K->ne[0] || Q->ne[0] != K->ne[0]) {
+         return false;
+     }
+-    if (Q->ne[1] < 1 || Q->ne[1] > FA_DPAS_MAX_Q || K->ne[1] < 1 || n_kv < 1) {
++    if (Q->ne[1] < 1 || K->ne[1] < 1 || n_kv < 1) {
++        return false;
++    }
++    // 0747: the prefill rows (Q > FA_DPAS_MAX_Q) take the same XMX DPAS kernel; the switch
++    // GGML_SYCL_FA_DPAS_PREFILL (default 1) turns that arm off, and a batch past the cap declines to TILE
++    if (Q->ne[1] > FA_DPAS_MAX_Q &&
++        (!g_ggml_sycl_fa_dpas_prefill || Q->ne[1] > FA_DPAS_PREFILL_MAX_Q)) {
+         return false;
+     }
+     if (K->ne[2] < 1 || V->ne[2] != K->ne[2] || Q->ne[2] % K->ne[2] != 0 || Q->ne[2] / K->ne[2] > FA_DPAS_MAX_G) {
+@@ -686,6 +693,19 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst)
+     p.nb_bix1  = bix ? (int64_t) bix->nb[1] : 0;
+     p.dst     = (float *) dst->data;
+     p.v_break = 1.0f;
++    {
++        // 0747: a counted prefill-row launch, logged under GGML_SYCL_FA_DPAS_LOG=1 so a served leg can
++        // prove the prefill rows took the DPAS kernel and not TILE
++        static const int dpas_log = ggml_sycl_get_env("GGML_SYCL_FA_DPAS_LOG", 0);
++        if (dpas_log == 1 && ne01 > FA_DPAS_MAX_Q) {
++            static int prefill_fires = 0;
++            prefill_fires++;
++            if (prefill_fires == 1 || prefill_fires % 100 == 0) {
++                GGML_LOG_INFO("fattn-dpas: prefill fires=%d q=%d n_kv=%d hsk=%d kvh=%d\n",
++                              prefill_fires, ne01, ne11, (int) K->ne[0], nkvh);
++            }
++        }
++    }
+     {
+         static const int mixed_break = ggml_sycl_get_env("GGML_SYCL_FA_DPAS_MIXED_BREAK", 0);
+         if (mixed_break == 1 && K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q4_0) {
+@@ -699,6 +719,21 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst)
+         }
+     }
+     memcpy(&p.scale, (const float *) dst->op_params + 0, sizeof(float));
++    {
++        // 0747 red-case instrument: the prefill rows (Q > 31) halve the Q scale host-side, so every
++        // prefill-row case must FAIL while the decode rows still pass. A test instrument, never a
++        // served config; the default path carries no extra multiply in the kernel's staging loop.
++        static const int prefill_break = ggml_sycl_get_env("GGML_SYCL_FA_DPAS_PREFILL_BREAK", 0);
++        if (prefill_break == 1 && ne01 > FA_DPAS_MAX_Q) {
++            static bool warned = false;
++            if (!warned) {
++                warned = true;
++                GGML_LOG_WARN("fattn-dpas: GGML_SYCL_FA_DPAS_PREFILL_BREAK=1: the Q scale is halved on the prefill "
++                              "rows (Q > %d) (a red-case instrument, every prefill-row case must FAIL)\n", FA_DPAS_MAX_Q);
++            }
++            p.scale *= 0.5f;
++        }
++    }
+     p.G    = Q->ne[2] / K->ne[2];
+     p.nq   = std::max(1, std::min(ne01, 16 * NR16 / p.G));
+     p.nqc  = (ne01 + p.nq - 1) / p.nq;
+diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
+index ba14d3f..6efce8c 100644
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -155,6 +155,7 @@ int g_ggml_sycl_fa_onednn_max_kv = 0;
+ int g_ggml_sycl_fa_onednn_max_staging_mb = 512;
+ int g_ggml_sycl_enable_mkl_fa = 1;
+ int g_ggml_sycl_fa_dpas = 1;
++int g_ggml_sycl_fa_dpas_prefill = 1;  // 0747: the prefill rows (Q > 31) take the DPAS kernel
+ int g_ggml_sycl_memtrace = 0;
+ int g_ggml_sycl_memtrace_step = 64;
+ int g_ggml_sycl_enable_vmm = 1;
+@@ -506,6 +507,7 @@ static void ggml_check_sycl() try {
+         g_ggml_sycl_fa_onednn_max_staging_mb = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN_MAX_STAGING_MB", 512);
+         g_ggml_sycl_enable_mkl_fa = ggml_sycl_get_env("GGML_SYCL_ENABLE_MKL_FA", 1);
+         g_ggml_sycl_fa_dpas = ggml_sycl_get_env("GGML_SYCL_FA_DPAS", 1);
++        g_ggml_sycl_fa_dpas_prefill = ggml_sycl_get_env("GGML_SYCL_FA_DPAS_PREFILL", 1);
+         g_ggml_sycl_memtrace = ggml_sycl_get_env("GGML_SYCL_MEMTRACE", 0);
+         g_ggml_sycl_memtrace_step = ggml_sycl_get_env("GGML_SYCL_MEMTRACE_STEP", 64);
+         g_ggml_sycl_enable_vmm = ggml_sycl_get_env("GGML_SYCL_ENABLE_VMM", 1);
+@@ -655,6 +657,7 @@ static void ggml_check_sycl() try {
+         GGML_LOG_INFO("  GGML_SYCL_FA_ONEDNN_MAX_STAGING_MB: %d\n", g_ggml_sycl_fa_onednn_max_staging_mb);
+         GGML_LOG_INFO("  GGML_SYCL_ENABLE_MKL_FA: %d\n", g_ggml_sycl_enable_mkl_fa);
+         GGML_LOG_INFO("  GGML_SYCL_FA_DPAS: %d\n", g_ggml_sycl_fa_dpas);
++        GGML_LOG_INFO("  GGML_SYCL_FA_DPAS_PREFILL: %d\n", g_ggml_sycl_fa_dpas_prefill);
+         GGML_LOG_INFO("  GGML_SYCL_MEMTRACE: %d\n", g_ggml_sycl_memtrace);
+         GGML_LOG_INFO("  GGML_SYCL_MEMTRACE_STEP: %d\n", g_ggml_sycl_memtrace_step);
+ #ifdef SYCL_FLASH_ATTN
