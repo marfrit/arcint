@@ -57,17 +57,17 @@ capture hashes and the ops battery of the built tree are the campaign record's.
 Co-Authored-By: pi qwen4-35b-a3b <noreply@example.invalid>
 ---
 diff --git a/ggml/src/ggml-sycl/common.hpp b/ggml/src/ggml-sycl/common.hpp
-index 50ab3e1..a4a9933 100644
+index 45aabad..967dc3a 100644
 --- a/ggml/src/ggml-sycl/common.hpp
 +++ b/ggml/src/ggml-sycl/common.hpp
-@@ -180,6 +180,7 @@ extern int g_ggml_sycl_fa_onednn;
+@@ -183,6 +183,7 @@ extern int g_ggml_sycl_fa_onednn;
  extern int g_ggml_sycl_fa_onednn_max_kv;
  extern int g_ggml_sycl_fa_onednn_max_staging_mb;
  extern int g_ggml_sycl_enable_mkl_fa;
 +extern int g_ggml_sycl_dnn_deterministic;
  extern int g_ggml_sycl_fa_dpas;
+ extern int g_ggml_sycl_fa_dpas_prefill;
  extern int g_ggml_sycl_memtrace;
- extern int g_ggml_sycl_memtrace_step;
 diff --git a/ggml/src/ggml-sycl/gemm.hpp b/ggml/src/ggml-sycl/gemm.hpp
 index f6e153c..45f61bb 100644
 --- a/ggml/src/ggml-sycl/gemm.hpp
@@ -88,7 +88,7 @@ index f6e153c..45f61bb 100644
  #ifdef GGML_SYCL_F16
          primitive_attr.set_fpmath_mode(dnnl::fpmath_mode::f16);
 diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
-index ba14d3f..5d99041 100644
+index 95d054a..38933ad 100644
 --- a/ggml/src/ggml-sycl/ggml-sycl.cpp
 +++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
 @@ -150,6 +150,7 @@ int g_ggml_sycl_fa_tile_debug = 0;
@@ -99,7 +99,7 @@ index ba14d3f..5d99041 100644
  int g_ggml_sycl_fa_onednn = 1;
  int g_ggml_sycl_fa_onednn_max_kv = 0;
  int g_ggml_sycl_fa_onednn_max_staging_mb = 512;
-@@ -501,6 +502,7 @@ static void ggml_check_sycl() try {
+@@ -506,6 +507,7 @@ static void ggml_check_sycl() try {
          g_ggml_sycl_enable_optimize = ggml_sycl_get_env("GGML_SYCL_ENABLE_OPT", 1);
          g_ggml_sycl_enable_graph = ggml_sycl_get_env("GGML_SYCL_ENABLE_GRAPH", 0);
          g_ggml_sycl_enable_dnn = ggml_sycl_get_env("GGML_SYCL_ENABLE_DNN", 1);
@@ -107,7 +107,7 @@ index ba14d3f..5d99041 100644
          g_ggml_sycl_fa_onednn = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN", 1);
          g_ggml_sycl_fa_onednn_max_kv = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN_MAX_KV", 0);
          g_ggml_sycl_fa_onednn_max_staging_mb = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN_MAX_STAGING_MB", 512);
-@@ -646,6 +648,7 @@ static void ggml_check_sycl() try {
+@@ -655,6 +657,7 @@ static void ggml_check_sycl() try {
  
  #if defined(GGML_SYCL_DNNL)
          GGML_LOG_INFO("  GGML_SYCL_ENABLE_DNN: %d\n", g_ggml_sycl_enable_dnn);
