@@ -35,10 +35,10 @@ test-backend-ops TOP_K ordered cases are the campaign record's.
 Co-Authored-By: pi qwen4-35b-a3b <noreply@example.invalid>
 ---
 diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
-index 88c16bf..f0a5d09 100644
+index 36be672..d17987e 100644
 --- a/ggml/src/ggml-sycl/ggml-sycl.cpp
 +++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
-@@ -3679,7 +3679,13 @@ static void ggml_sycl_op_top_k(ggml_backend_sycl_context & ctx, ggml_tensor * ds
+@@ -3696,7 +3696,13 @@ static void ggml_sycl_op_top_k(ggml_backend_sycl_context & ctx, ggml_tensor * ds
      GGML_ASSERT(k > 0);
      GGML_ASSERT(k <= ncols);
  
@@ -53,7 +53,7 @@ index 88c16bf..f0a5d09 100644
          top_k_f32_sycl(ctx, src0_dd, dst_dd, ncols, nrows, k, main_stream);
      } else {
          ggml_sycl_top_k_radix(ctx, src0_dd, dst_dd, ncols, nrows, k, main_stream);
-@@ -8811,11 +8817,14 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+@@ -8884,11 +8890,14 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
          case GGML_OP_TOP_K: {
              const ggml_tensor * src0 = op->src[0];
              const int k = op->ne[0];
@@ -70,7 +70,7 @@ index 88c16bf..f0a5d09 100644
          case GGML_OP_TOP_K_MASK: {
              // 0749: the op contract is ggml_top_k_mask (ggml.c) and the CPU reference
 diff --git a/ggml/src/ggml-sycl/topk-radix.cpp b/ggml/src/ggml-sycl/topk-radix.cpp
-index 8cd0bd2..587b4cf 100644
+index 8cd0bd2..323dbf9 100644
 --- a/ggml/src/ggml-sycl/topk-radix.cpp
 +++ b/ggml/src/ggml-sycl/topk-radix.cpp
 @@ -529,3 +529,245 @@ void ggml_sycl_top_k_radix(
@@ -320,7 +320,7 @@ index 8cd0bd2..587b4cf 100644
 +    });
 +}
 diff --git a/ggml/src/ggml-sycl/topk-radix.hpp b/ggml/src/ggml-sycl/topk-radix.hpp
-index db47960..10015a5 100644
+index db47960..252d96c 100644
 --- a/ggml/src/ggml-sycl/topk-radix.hpp
 +++ b/ggml/src/ggml-sycl/topk-radix.hpp
 @@ -22,3 +22,18 @@ void ggml_sycl_top_k_radix(
