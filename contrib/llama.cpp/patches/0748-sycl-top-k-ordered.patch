@@ -1,0 +1,344 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Wed, 30 Dec 2026 06:30:00 +0100
+Subject: [PATCH] sycl: 0748 - ggml_top_k_ordered: read op_params[0], ordered selection kernel
+
+ggml_top_k_ordered (ggml.c) sets op_params[0] = 1 on the GGML_OP_TOP_K node: ties at the
+cut go to the higher index, and the k ids are written ascending. ggml-sycl's
+supports_op accepted the op and ggml_sycl_op_top_k never read op_params[0], so the ordered
+op returned the unordered kernel's ids: the six `TOP_K ordered=1` cases of test-backend-ops
+failed with ERR 1725-4000 against a bound of 1e-7 (and the same six failed on the 0708
+base binary).
+
+The reference (ggml-cpu/ops.cpp, ggml_compute_forward_top_k_f32) is a total order - the
+larger value first, an equal value with the HIGHER index first - with std::partial_sort
+and then std::sort of the k indices. The set differs from the unordered top-k exactly at a
+tie at the cut: the equal keys with the highest indices get in.
+
+topk-radix.cpp gains ggml_sycl_top_k_ordered: one work-group owns a row. The same four
+radix passes as the unordered select find the pivot key T and how many pivot-equal
+columns are still needed (need). The row is then swept once for the counts above T and
+equal to T; the columns above T (exactly k - need) fill the first slots, and when the row
+has more than `need` pivot-equal columns the chunks of the row are scanned from the end
+(an inclusive group scan per chunk, skipped when the chunk has no equal column) and the
+highest-index equals are taken. The k indices are then bitonic-sorted ascending in SLM and
+written out. k <= SYCL_TOP_K_ORDERED_MAX_K (1024, the sorted set lives in SLM: 4 KiB at
+1024 plus the 8 KiB histogram and 1 KiB flags of a 256-lane group).
+
+ggml_sycl_op_top_k branches on ggml_get_op_params_i32(dst, 0) == 1 before the k <= 8
+scan-merge / radix split; supports_op declines an ordered op whose k exceeds the kernel's
+ceiling (k > 1024).
+
+Evidence class: code for the op contract and the reference (ggml.c ggml_top_k_ordered, the
+CPU reference's comparator, the opencl ordered kernel in kernels/top_k_ordered.cl), and the
+test-backend-ops TOP_K ordered cases are the campaign record's.
+
+Co-Authored-By: pi qwen4-35b-a3b <noreply@example.invalid>
+---
+diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
+index 88c16bf..f0a5d09 100644
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -3679,7 +3679,13 @@ static void ggml_sycl_op_top_k(ggml_backend_sycl_context & ctx, ggml_tensor * ds
+     GGML_ASSERT(k > 0);
+     GGML_ASSERT(k <= ncols);
+ 
+-    if (k <= SYCL_TOP_K_SCAN_MERGE_MAX_K) {
++    // 0748: ggml_top_k_ordered sets op_params[0] = 1 (ggml.c, ggml_top_k_ordered): ties at the
++    // cut to the higher index, the k ids written ascending. Before this patch the op read
++    // op_params[0] nowhere, so the ordered op returned the unordered kernel's ids.
++    if (ggml_get_op_params_i32(dst, 0) == 1) {
++        GGML_ASSERT(k <= SYCL_TOP_K_ORDERED_MAX_K);
++        ggml_sycl_top_k_ordered(ctx, src0_dd, dst_dd, ncols, nrows, k, main_stream);
++    } else if (k <= SYCL_TOP_K_SCAN_MERGE_MAX_K) {
+         top_k_f32_sycl(ctx, src0_dd, dst_dd, ncols, nrows, k, main_stream);
+     } else {
+         ggml_sycl_top_k_radix(ctx, src0_dd, dst_dd, ncols, nrows, k, main_stream);
+@@ -8811,11 +8817,14 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+         case GGML_OP_TOP_K: {
+             const ggml_tensor * src0 = op->src[0];
+             const int k = op->ne[0];
++            // 0748: ggml_top_k_ordered's kernel covers k up to SYCL_TOP_K_ORDERED_MAX_K
++            const bool ordered = ggml_get_op_params_i32(op, 0) == 1;
+             return src0 &&
+                 op->type == GGML_TYPE_I32 &&
+                 src0->type == GGML_TYPE_F32 &&
+                 ggml_is_contiguous(src0) &&
+-                k > 0 && k <= src0->ne[0];
++                k > 0 && k <= src0->ne[0] &&
++                (!ordered || k <= SYCL_TOP_K_ORDERED_MAX_K);
+         }
+         case GGML_OP_TOP_K_MASK: {
+             // 0747: the op contract is ggml_top_k_mask (ggml.c) and the CPU reference
+diff --git a/ggml/src/ggml-sycl/topk-radix.cpp b/ggml/src/ggml-sycl/topk-radix.cpp
+index 8cd0bd2..587b4cf 100644
+--- a/ggml/src/ggml-sycl/topk-radix.cpp
++++ b/ggml/src/ggml-sycl/topk-radix.cpp
+@@ -529,3 +529,245 @@ void ggml_sycl_top_k_radix(
+         top_k_radix_f32_sycl(ctx, src, dst_indices, ncols, nrows, k, main_stream);
+     }
+ }
++
++// ---------------------------------------------------------------------------------------------
++// 0748: ggml_top_k_ordered (op_params[0] == 1). The reference (ggml-cpu/ops.cpp,
++// ggml_compute_forward_top_k_f32) takes a total order - the larger value first, an equal value
++// with the HIGHER index first - selects the k largest under it, then sorts the k indices
++// ascending. So the set differs from the unordered top-k exactly at a tie at the cut: the
++// equal keys with the highest indices get in.
++//
++// One work-group owns a row: the same four radix passes as the unordered select find the pivot
++// key T and how many pivot-equal columns are still needed (need), then the row is swept once
++// for the count of columns above T and equal to T. The columns above T fill the first k - need
++// slots; when the row has more than `need` pivot-equal columns, the last chunks of the row are
++// scanned from the end and the highest-index equals are taken, chunk by chunk. The k indices
++// are then bitonic-sorted ascending in SLM and written out.
++//
++// k <= SYCL_TOP_K_ORDERED_MAX_K: the sorted set lives in SLM (4 KiB at 1024).
++
++static void top_k_ordered_f32_row(
++    const float * src,
++    int32_t *     dst_idx,
++    const int     ncols,
++    const int     k,
++    uint32_t *    slm,
++    const sycl::nd_item<1> & item_ct1
++) {
++    using local_atomic = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
++                                          sycl::memory_scope::work_group,
++                                          sycl::access::address_space::local_space>;
++
++    const int tid        = item_ct1.get_local_id(0);
++    const int block_size = item_ct1.get_local_range(0);
++
++    uint32_t * hist     = slm;
++    uint32_t * s_digit  = slm + SYCL_TOP_K_RADIX_HIST_SIZE;
++    uint32_t * s_bucket = slm + SYCL_TOP_K_RADIX_HIST_SIZE + 1;
++    uint32_t * s_need   = slm + SYCL_TOP_K_RADIX_HIST_SIZE + 2;
++    uint32_t * s_gt     = slm + SYCL_TOP_K_RADIX_HIST_SIZE + 3;   // count of columns above the pivot
++    uint32_t * s_eq     = slm + SYCL_TOP_K_RADIX_HIST_SIZE + 4;   // count of columns equal to the pivot
++    uint32_t * s_emit   = slm + SYCL_TOP_K_RADIX_HIST_SIZE + 5;   // emit cursor (gt then eq)
++    uint32_t * s_taken  = slm + SYCL_TOP_K_RADIX_HIST_SIZE + 6;   // equal columns taken from the end
++    uint32_t * s_scan   = slm + SYCL_TOP_K_RADIX_HIST_SIZE + 7;   // block_size flags for the chunk scan
++    int32_t  * sel      = (int32_t *) (slm + SYCL_TOP_K_RADIX_HIST_SIZE + 7 + block_size);
++
++    if (tid == 0) {
++        *s_gt    = 0;
++        *s_eq    = 0;
++        *s_emit  = 0;
++        *s_taken = 0;
++    }
++
++    const int copy = tid & (SYCL_TOP_K_RADIX_HIST_COPIES - 1);
++
++    uint32_t prefix = 0;
++    uint32_t mask   = 0;
++    uint32_t need   = (uint32_t) k;
++
++    for (int shift = 32 - SYCL_TOP_K_RADIX_BITS; shift >= 0; shift -= SYCL_TOP_K_RADIX_BITS) {
++        for (int i = tid; i < SYCL_TOP_K_RADIX_HIST_SIZE; i += block_size) {
++            hist[i] = 0;
++        }
++        item_ct1.barrier(sycl::access::fence_space::local_space);
++
++        for (int col = tid; col < ncols; col += block_size) {
++            const uint32_t key = top_k_radix_key(src[col]);
++            if ((key & mask) == prefix) {
++                const uint32_t bucket = (key >> shift) & (SYCL_TOP_K_RADIX_BUCKETS - 1);
++                local_atomic(hist[bucket * SYCL_TOP_K_RADIX_HIST_COPIES + copy]).fetch_add(1u);
++            }
++        }
++        item_ct1.barrier(sycl::access::fence_space::local_space);
++
++        uint32_t cnt = 0;
++        if (tid < SYCL_TOP_K_RADIX_BUCKETS) {
++            const uint32_t * h = hist + (SYCL_TOP_K_RADIX_BUCKETS - 1 - tid) * SYCL_TOP_K_RADIX_HIST_COPIES;
++            for (int c = 0; c < SYCL_TOP_K_RADIX_HIST_COPIES; c++) {
++                cnt += h[c];
++            }
++        }
++        const uint32_t incl = sycl::inclusive_scan_over_group(item_ct1.get_group(), cnt, sycl::plus<uint32_t>());
++
++        if (tid < SYCL_TOP_K_RADIX_BUCKETS && incl >= need && incl - cnt < need) {
++            *s_digit  = (uint32_t) (SYCL_TOP_K_RADIX_BUCKETS - 1 - tid);
++            *s_bucket = cnt;
++            *s_need   = need - (incl - cnt);
++        }
++        item_ct1.barrier(sycl::access::fence_space::local_space);
++
++        const uint32_t digit      = *s_digit;
++        const uint32_t bucket_cnt = *s_bucket;
++        need   = *s_need;
++        prefix |= digit << shift;
++        mask   |= (uint32_t) (SYCL_TOP_K_RADIX_BUCKETS - 1) << shift;
++
++        if (bucket_cnt == need) {
++            break;
++        }
++        item_ct1.barrier(sycl::access::fence_space::local_space);
++    }
++
++    item_ct1.barrier(sycl::access::fence_space::local_space);
++
++    // Count the columns above and equal to the pivot (both counters live in SLM: one group owns
++    // the row). Exactly k - need columns are above the pivot.
++    for (int col = tid; col < ncols; col += block_size) {
++        const uint32_t kp = top_k_radix_key(src[col]) & mask;
++        if (kp > prefix) {
++            local_atomic(*s_gt).fetch_add(1u);
++        } else if (kp == prefix) {
++            local_atomic(*s_eq).fetch_add(1u);
++        }
++    }
++    item_ct1.barrier(sycl::access::fence_space::local_space);
++
++    const uint32_t n_gt    = *s_gt;
++    const uint32_t n_eq    = *s_eq;
++    const uint32_t base_eq = n_gt;
++
++    // Every column above the pivot is in the answer.
++    for (int col = tid; col < ncols; col += block_size) {
++        const uint32_t kp = top_k_radix_key(src[col]) & mask;
++        if (kp > prefix) {
++            sel[local_atomic(*s_emit).fetch_add(1u)] = col;
++        }
++    }
++    item_ct1.barrier(sycl::access::fence_space::local_space);
++
++    if (tid == 0) {
++        *s_emit = 0;
++    }
++    item_ct1.barrier(sycl::access::fence_space::local_space);
++
++    if (n_eq == need) {
++        // Every pivot-equal column is wanted.
++        for (int col = tid; col < ncols; col += block_size) {
++            const uint32_t kp = top_k_radix_key(src[col]) & mask;
++            if (kp == prefix) {
++                sel[base_eq + local_atomic(*s_emit).fetch_add(1u)] = col;
++            }
++        }
++    } else {
++        // A tie at the cut: the `need` equal columns with the highest indices, chunk by chunk
++        // from the end of the row. A chunk without any equal column costs one group scan.
++        const int wg = block_size;
++        for (int c0 = ((ncols - 1) / wg) * wg; c0 >= 0; c0 -= wg) {
++            const uint32_t taken = *s_taken;
++            if (taken >= need) {
++                break;
++            }
++            const int  j = c0 + tid;
++            const bool e = j < ncols && (top_k_radix_key(src[j]) & mask) == prefix;
++            // inclusive scan over the chunk's lanes: s_scan[tid] = equal columns at indices <= j
++            const uint32_t incl = sycl::inclusive_scan_over_group(item_ct1.get_group(), e ? 1u : 0u,
++                                                                  sycl::plus<uint32_t>());
++            s_scan[tid] = incl;
++            item_ct1.barrier(sycl::access::fence_space::local_space);
++            const uint32_t total = s_scan[wg - 1];
++            if (total == 0) {
++                continue;
++            }
++            // equal columns at higher indices in this chunk
++            const uint32_t above = total - incl;
++            if (e && taken + above < need) {
++                sel[base_eq + taken + above] = j;
++            }
++            item_ct1.barrier(sycl::access::fence_space::local_space);
++            if (tid == 0) {
++                *s_taken = taken + total < need ? taken + total : need;
++            }
++            item_ct1.barrier(sycl::access::fence_space::local_space);
++        }
++    }
++    item_ct1.barrier(sycl::access::fence_space::local_space);
++
++    // Ascending: a bitonic sort of sel[0..P), the tail padded with INT_MAX.
++    int P = 1;
++    while (P < k) {
++        P <<= 1;
++    }
++    for (int i = tid; i < P; i += block_size) {
++        if (i >= k) {
++            sel[i] = INT_MAX;
++        }
++    }
++    item_ct1.barrier(sycl::access::fence_space::local_space);
++
++    for (int size = 2; size <= P; size <<= 1) {
++        for (int stride = size >> 1; stride > 0; stride >>= 1) {
++            for (int t = tid; t < P / 2; t += block_size) {
++                const int i  = 2 * t - (t & (stride - 1));
++                const int jj = i + stride;
++                const bool asc = (i & size) == 0;
++                const int32_t a = sel[i], b = sel[jj];
++                if ((a > b) == asc) {
++                    sel[i]  = b;
++                    sel[jj] = a;
++                }
++            }
++            item_ct1.barrier(sycl::access::fence_space::local_space);
++        }
++    }
++
++    for (int i = tid; i < k; i += block_size) {
++        dst_idx[i] = sel[i];
++    }
++}
++
++void ggml_sycl_top_k_ordered(
++    ggml_backend_sycl_context & ctx,
++    const float *   src,
++    int32_t *       dst_indices,
++    const int64_t   ncols,
++    const int64_t   nrows,
++    const int       k,
++    dpct::queue_ptr main_stream
++) {
++    GGML_ASSERT(ncols <= INT32_MAX);
++    GGML_ASSERT(k <= SYCL_TOP_K_ORDERED_MAX_K);
++
++    // A fixed group size keeps the SLM footprint (histogram + 8 words + the chunk flags + the
++    // sorted set) inside the device's 64 KiB even at k = 1024: 8 KiB hist + 1 KiB flags + 4 KiB sel.
++    const int block_size = 256;
++    GGML_ASSERT(block_size >= SYCL_TOP_K_RADIX_BUCKETS);
++
++    const sycl::range<1> block_dims(block_size);
++    const sycl::range<1> grid_dims(nrows);
++
++    main_stream->submit([&](sycl::handler & cgh) {
++        sycl::local_accessor<uint32_t, 1> slm(
++            sycl::range<1>(SYCL_TOP_K_RADIX_HIST_SIZE + 7 + block_size + SYCL_TOP_K_ORDERED_MAX_K), cgh);
++
++        cgh.parallel_for(
++            sycl::nd_range<1>(grid_dims * block_dims, block_dims),
++            [=](sycl::nd_item<1> item_ct1) {
++                const int row = item_ct1.get_group(0);
++                top_k_ordered_f32_row(
++                    src + (int64_t) row * ncols, dst_indices + (int64_t) row * k,
++                    (int) ncols, k,
++                    slm.get_multi_ptr<sycl::access::decorated::no>().get(),
++                    item_ct1);
++            });
++    });
++}
+diff --git a/ggml/src/ggml-sycl/topk-radix.hpp b/ggml/src/ggml-sycl/topk-radix.hpp
+index db47960..10015a5 100644
+--- a/ggml/src/ggml-sycl/topk-radix.hpp
++++ b/ggml/src/ggml-sycl/topk-radix.hpp
+@@ -22,3 +22,18 @@ void ggml_sycl_top_k_radix(
+     const int64_t   nrows,
+     const int       k,
+     dpct::queue_ptr main_stream);
++
++// 0748: the largest k the ordered kernel covers (the sorted set lives in SLM)
++constexpr int SYCL_TOP_K_ORDERED_MAX_K = 1024;
++
++// 0748: ggml_top_k_ordered (op_params[0] == 1): the k largest under the total order (larger
++// value first, an equal value with the higher index first), the k indices written ascending.
++// k <= SYCL_TOP_K_ORDERED_MAX_K (1024).
++void ggml_sycl_top_k_ordered(
++    ggml_backend_sycl_context & ctx,
++    const float *   src,
++    int32_t *       dst_indices,
++    const int64_t   ncols,
++    const int64_t   nrows,
++    const int       k,
++    dpct::queue_ptr main_stream);

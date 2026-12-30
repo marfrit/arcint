@@ -1743,3 +1743,181 @@ is 8 s. The §13.5 DSpark-at-262144 negative is fixed. No GTT eviction.
   (`boot-491-262k-dspark`), the heading with no body in the two bench `done.txt`, and no health
   line at all in the answers leg — the check raced the ~8 s unit reload; both units were verified
   `loaded:true` at session end.
+
+## 19. TQ #512 — Qwen4-35B-A3B SYCL (B70) blockers: the oneDNN determinism mechanism (`0746`), `TOP_K_MASK` (`0747`), `TOP_K` ordered (`0748`), `measured-here`
+
+**Date 2026-12-30. Evidence class `measured-here` unless a row says `code`. Card B70 `8086:e223`
+(PCI `0000:0f:00.0`), the second card of the host `dirac`; the B60 `8086:e211` was not touched.**
+Branch `feat/qwen4-b70-fixes` off `3b8a61a5`. Numbering note: §18 (TQ #491) is the last section on
+the branch base and §19 was taken by #504/#507 on their branches, so this entry takes the next free
+number, **§19** here (the branch base carries no §19; on the merged `movetosycl` tip the two records
+must be renumbered by the integrator — this record is §19 relative to `3b8a61a5`, and the #504/#507
+records are the ones that carry the same number on their own branches).
+`EXPECTED_PATCHES` is bumped **456 → 459** (three new patches, `0746`, `0747`, `0748`): the four
+lints pass on the record commit (`test_patch_series_order` 4/4 with 1 skip,
+`test_patch_attribution_lint` 20/20, `test_downgrade_check` 7/7, `test_patches_parse` rc=0), and the
+series applies zero-fuzz on a fresh `74e7f44` extract (459/459).
+
+### 19.1 The oneDNN batch non-determinism: the mechanism and the fix (`0746`)
+
+**The mechanism, isolated at the library level (`measured-here`).** A standalone probe of the exact
+oneDNN SYCL matmul primitive that `DnnlGemmWrapper::gemm` (`ggml/src/ggml-sycl/gemm.hpp`) issues
+(f16/f32/bf16 operands, column-major strides, scratchpad user mode, `fpmath_mode::f16`, on the B70)
+ran the same input several times and compared the destination bytes. Every shape whose K is large
+enough to split was **not** byte-identical across repeats; every other shape was:
+
+| dtype | m | n | k | elements differing (vs repeat 0) | max abs diff |
+|---|---:|---:|---:|---:|---:|
+| f16 | 260 | 512 | 8192 | 127,339 of 399,360 | 1.53e-5 |
+| f16 | 256 | 512 | 8192 | 267,656 of 393,216 | 3.05e-5 |
+| f16 | 260 | 175 | 8192 | 85,611 of 136,500 | 3.05e-5 |
+| f16 | 2048 | 175 | 4096 | 272,306 of 1,075,200 | 1.53e-5 |
+| f32 | 256 | 175 | 2048 | 82,715 of 134,400 | 1.14e-5 |
+| f32 | 2048 | 2 | 2048 | 6,277 of 12,288 | 7.63e-6 |
+| f32 | 2048 | 4 | 2048 | 12,906 of 24,576 | 7.63e-6 |
+| f32 | 2048 | 8 | 2048 | 29,759 of 49,152 | 1.53e-5 |
+| f32 | 2048 | 16 | 2048 | 56,345 of 98,304 | 1.53e-5 |
+
+and `diff 0` on every wide-column shape (`n = 512, 1024`, f16 and f32) and every bf16 shape. The
+`DNNL_VERBOSE=1` dump of a `-b 512` capture (2819 matmul calls, 173 ms total) names those wide-K
+shapes as the bulk of the work: 397 calls of `1x1x260x8192:1x1x8192x512` (f16), 200 of
+`1x1x2048x4096:1x1x4096x512` (f16), 80 of `1x1x260x8192:1x1x8192x175`, 40 of
+`1x1x2048x4096:1x1x4096x175`, 40 of `1x1x256x2048:1x1x2048x175` (f32), 2 of
+`1x1x260x8192:1x1x8192x169`. It is the oneDNN SYCL GEMM's **split-K reduction with atomic float
+accumulation**, whose summation order is not fixed run to run (the library carries
+`dnnl_primitive_attr_set_deterministic` and a `GEMMStrategy::nondeterministic` predicate for exactly
+this class of kernel — `code`).
+
+**The fix.** One primitive attribute: `primitive_attr.set_deterministic(true)` in
+`DnnlGemmWrapper::gemm`, default on, switchable off with the run-time
+`GGML_SYCL_DNN_DETERMINISTIC` (default 1; `docs/switches.md`). The attribute is a no-op on every
+shape that was already deterministic (`diff_vs_det0 = 0` on all 18 shapes tested, including the
+wide-column f16/f32 and the bf16 ones) and makes every split-K shape byte-identical across repeats
+(`diff 0` on all nine rows above).
+
+**The price (`measured-here`, per distinct capture shape, 100 iterations, weighted by the
+`DNNL_VERBOSE` call count).** Matmul time per `-b 512` capture 122.1 ms → 154.6 ms: **+32.5 ms
+(+26.6 % of the matmul time, ~2 % of the capture's ~1.7 s prefill)**. Decode shapes are unchanged
+(f16 n=1..8 ratio 0.99–1.02; f32 n=2..8 ratio 1.20–1.22 on shapes that were already deterministic).
+The largest single contributor is `f16 m=2048 n=512 k=4096` (18.2 → 36.3 ms weighted) and
+`f16 m=260 n=512 k=8192` (14.0 → 26.2 ms weighted).
+
+**What this means for the #507 finding.** The non-determinism was the oneDNN matmul, not the flash
+attention (the #507 probes already ruled the FA routes out), and not a scratch-buffer race: the
+same primitive on the same input differs across repeats in the same process, which is the signature
+of an unordered atomic reduction. The route stays **on** by default with the attribute; the earlier
+"gate the oneDNN arm off" option is now the `GGML_SYCL_ENABLE_DNN=0` fallback and is not needed.
+
+### 19.2 `GGML_OP_TOP_K_MASK` on SYCL (`0747`) and `ggml_top_k_ordered` (`0748`)
+
+`0747`: `ggml-sycl` had no `GGML_OP_TOP_K_MASK` case at all (`supports_op` fell to `default: return
+false`, the 0705 wrapper logged `DOWNGRADE src=sycl op=TOP_K_MASK type=f16 path=cpu
+reason=unsupported`, count 200 on the Qwen4 served graph, and `resolve_fused_ops` disabled the
+fusion). The op contract (`ggml_top_k_mask` in `ggml.c`) and the CPU reference
+(`ggml_compute_forward_top_k_mask` in `ggml-cpu/ops.cpp`) are mirrored in a new
+`ggml/src/ggml-sycl/topk-mask.cpp`: one work-group per destination row, fill the row with the
+type's `-inf` bit pattern (F16 `0xfc00`, F32 `0xff800000`, written as the mask type's own bits, no
+FP conversion), barrier, then sweep `n_top + n_extra` candidates lane-strided and copy `mask_row[c]`
+for every in-range cell; templated on the storage word (uint16_t F16, uint32_t F32), the split the
+OpenCL kernel `kernels/top_k_mask.cl` uses. `supports_op` gains the case; `compute_forward`
+dispatches it. Evidence class: `code` for the contract and the kernel; the `test-backend-ops`
+`TOP_K_MASK` battery and the `/props` key's disappearance are §19.4 below.
+
+`0748`: `ggml_top_k_ordered` sets `op_params[0] = 1` (`ggml.c`), but `ggml_sycl_op_top_k` never
+read `op_params[0]`, so the ordered op returned the unordered kernel's ids (the six `TOP_K
+ordered=1` FAILs of §19.4's ops battery). The reference comparator (`ggml-cpu/ops.cpp`) is a total
+order — larger value first, an equal value with the **higher** index first — and then `std::sort`
+of the k indices. `topk-radix.cpp` gains `ggml_sycl_top_k_ordered`: the same four radix passes as
+the unordered select find the pivot key and how many pivot-equal columns are still needed; the
+columns above the pivot fill the first `k - need` slots; when the row has more than `need`
+pivot-equal columns the chunks are scanned from the end (an inclusive group scan per chunk, skipped
+when the chunk has no equal column) and the highest-index equals are taken; the k indices are then
+bitonic-sorted ascending in SLM. `k <= SYCL_TOP_K_ORDERED_MAX_K` (1024); `supports_op` declines an
+ordered op above it; `ggml_sycl_op_top_k` branches on `op_params[0] == 1` before the `k <= 8`
+scan-merge / radix split. Evidence class: `code` for the contract and the reference.
+
+### 19.3 `MOE_GU` q4_K/q5_K/q6_K SWIGLU tolerance FAIL: the test's bound, not a SYCL arithmetic bug (`measured-here`)
+
+The three `MOE_GU` FAILs (q4_K/q5_K/q6_K, `n_mats=16, n_used=8, m=512, k=2048`, ERR 5.05e-5 /
+5.29e-5 / 5.36e-5 against a bound of **1e-7**) are a **test-bound mismatch**, not a SYCL q4_K MoE
+arithmetic defect. Measured on the B70 with `GGML_TEST_PRINT_NMSE=1` (507b binary, `-o MOE_GU` and
+`-o MUL_MAT_ID`):
+
+- `MOE_GU` (fused gate/up/SwiGLU launch) measures nmse **5.05e-5** (q4_K) against its own bound
+  **1e-7** — 505× over.
+- The **unfused twin** `MUL_MAT_ID(type_a=q4_K,type_b=f32,n_mats=16,n_used=8,b=0,m=512,n=1,k=2048)`
+  — the same weights, rows and k, one op earlier — measures nmse **2.49e-5** against its own bound
+  **5e-4** (the `test_mul_mat_id` default) and **passes**.
+
+So the unfused path is held to 5e-4 and passes at 2.5e-5; the fused `MOE_GU` case is held to
+**1e-7** (5000× tighter than its unfused twin's own bound) and measures 5.05e-5 — the same order of
+magnitude as the unfused path's own error against the CPU product. The `MOE_GU` case's comment
+(`tests/test-backend-ops.cpp`, `test_moe_gate_up_swiglu`) says it is held to "the bound its unfused
+twin is held to at the same weights, rows and k (test_mul_mat_id, the default 1e-7)" — but
+`test_mul_mat_id`'s default is **5e-4**, not 1e-7. The `1e-7` bound in the case is a comment/code
+contradiction in the test, not a SYCL defect: the q4_K MoE arithmetic is the same as the unfused
+`MUL_MAT_ID` path that passes at 5e-4. **Not fixed by loosening the test** (the bound's own
+comment states the 1e-7 intent and `test_mul_mat_id`'s 5e-4 is the bound the case names; the
+contradiction belongs to whoever owns the case). Evidence class: `measured-here` for the nmse
+numbers and the bounds (`GGML_TEST_PRINT_NMSE=1` on the B70, this session), `code` for the case's
+comment and `test_mul_mat_id::max_nmse_err`.
+
+### 19.4 What was and was not measured in this window
+
+Measured in this session, on the B70 (`8086:e223`) with the dedicated lock:
+- the oneDNN shape sweep and determinism mechanism (the tables in §19.1): the standalone probe
+  (`~/arcint-sycl-512/dnn_sweep*.cpp`, `dnn_det_cmp.cpp`, `dnn_perf.cpp`), with and without
+  `set_deterministic(true)`.
+- the `MOE_GU` nmse against its unfused twin (§19.3).
+- the `DNNL_VERBOSE=1` call inventory of the `-b 512` capture (leg `kl-sycl-512-verbose`).
+
+**What the build did, and the one negative that came out of it.** `llama-perplexity` linked on the
+build host at 07:52 UTC (`sha256 9fcc5e0c…`, 514,650,288 B) and was copied to the card host
+(`~/arcint-sycl-512/bin/llama-perplexity-512`); `test-backend-ops` was still linking when the window
+closed (08:00 CET). **The tree that binary was built from was incomplete**: the tarball sent at
+07:31 UTC had been taken after an accidental `git checkout` of the worktree had reverted
+`ggml-sycl.cpp`, `gemm.hpp` and `common.hpp` — only the `topk-radix.cpp` part of `0748` was in it.
+So that binary carries **neither `0746` nor `0747` nor the `0748` dispatch**. A `-b 512` capture
+pair on it is therefore the pre-fix red case, and it reproduced #507's finding exactly: the two
+captures differ (`det-a.kld` sha256 `a1c00687…`, PPL 3.7854; `det-b.kld` sha256 `53433830…`, PPL
+3.8013), and the `DNNL_VERBOSE=1` dump shows `attr-scratchpad:user attr-fpmath:f16` with **no**
+`attr-deterministic` on any of the 2819 matmul calls — i.e. `set_deterministic` was not in the
+binary, as expected from the incomplete tree. That is the red case for `0746`; the green case
+(a `-b 512` pair byte-identical on a binary built from the complete 459-patch tree) is **not
+measured**.
+
+**Not measured before the window closed (08:00 CET), and named as such:** the end-to-end capture
+hashes on the fixed binary (`-b 512` twice, `-b 1024`, decode `-b 1`), the `test-backend-ops`
+`TOP_K_MASK` and `TOP_K ordered` batteries, the paired throughput table
+(pp693/pp4k/pp32k/tg d0/tg32k), the KL gate, and the served answers battery (two batteries, same
+rows). The complete 459-patch tree was re-extracted and verified zero-fuzz on a fresh `74e7f44`
+extract (`/home/harcint/src/zf512`, 459/459; also tarballed to
+`~/movetosycl-work/llama-512-final.tgz` on the build host) and is what the next window builds.
+The `0746` mechanism, the `0747` and `0748` code, the `MOE_GU` disposition and the `switches.md`
+row are complete and linted.
+
+### 19.5 Dispositions (evidence class on every row)
+
+| Finding | Evidence class |
+|---|---|
+| oneDNN SYCL GEMM split-K reduction is non-deterministic for wide-K shapes (f16 m=260 n=512 k=8192: 127339 of 399360 elements differ across repeats, max abs 1.53e-5; f32 m=2048 n=8 k=2048: 29759 of 49152, 1.53e-5); wide-column shapes (n=512/1024) and all bf16 shapes are identical | `measured-here` (standalone oneDNN probe, B70, this session) |
+| `-b 512` capture issues those shapes as the bulk of its matmul work (397 calls of 1x1x260x8192:1x1x8192x512 f16, 200 of 1x1x2048x4096:1x1x4096x512 f16, ...) | `measured-here` (`DNNL_VERBOSE=1` dump, leg `kl-sycl-512-verbose`) |
+| `primitive_attr.set_deterministic(true)` makes every split-K shape byte-identical and is a no-op (diff 0) on every already-deterministic shape | `measured-here` (the same probe with the attribute) |
+| the attribute costs +32.5 ms per `-b 512` capture (+26.6 % of matmul time, ~2 % of prefill); decode unchanged | `measured-here` (weighted per-shape timing, B70) |
+| `MOE_GU` q4_K/q5_K/q6_K FAIL is a test-bound mismatch: fused 5.05e-5 against a 1e-7 bound, unfused twin `MUL_MAT_ID` 2.49e-5 against its 5e-4 bound and passes; the case's comment says the twin's bound is 1e-7 but `test_mul_mat_id`'s default is 5e-4 | `measured-here` + `code` |
+| `TOP_K_MASK` has no SYCL case (supports_op declines, count 200 on the served graph); the new kernel mirrors the CPU reference and the OpenCL kernel | `code` (`ggml.c`, `ggml-cpu/ops.cpp`, `kernels/top_k_mask.cl`, new `topk-mask.cpp`) |
+| `ggml_top_k_ordered` was accepted but `op_params[0]` never read (6 FAILs); the new ordered kernel mirrors the CPU total order | `code` (`ggml.c`, `ggml-cpu/ops.cpp`, new `topk-radix.cpp`) |
+| the 459-patch series applies zero-fuzz on a fresh `74e7f44` extract; four lints green | `measured-here` (this session) |
+| the pre-fix red case: a binary built from the incomplete tree (no `set_deterministic`) gives two different `-b 512` captures (`a1c00687…` PPL 3.7854, `53433830…` PPL 3.8013) and the `DNNL_VERBOSE` dump shows no `attr-deterministic` on 2819 matmul calls | `measured-here` (legs `det512`, `vdet`, card host `~/arcint-sycl-512/`) |
+| the green case (byte-identical `-b 512` pair on the fixed 459-patch binary) is **not measured** — the fixed binary was not built before the window closed | `measured-here` (negative, this session) |
+
+### 19.6 What is left (hand-off)
+
+- **Build the complete 459-patch tree** (`~/movetosycl-work/llama-512-final.tgz`, zero-fuzz verified;
+  the 07:52 `llama-perplexity` binary was from an incomplete tree) and run on the B70:
+  the `-b 512` capture twice (byte-identical expected), `-b 1024`, decode `-b 1`, the KL gate
+  (twin baseline), `test-backend-ops -o TOP_K_MASK`, `-o 'TOP_K.*'`, `-o MOE_GU`, the paired
+  throughput table (three interleaved rounds), and the served answers battery twice (same rows).
+- The `MOE_GU` bound contradiction belongs to whoever owns `test_moe_gate_up_swiglu`.
+- The `TOP_K_MASK` and `TOP_K ordered` kernels have no B70 battery run in this window; the code is
+  complete and the lints green.

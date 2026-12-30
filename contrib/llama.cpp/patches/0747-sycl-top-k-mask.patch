@@ -1,0 +1,288 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Wed, 30 Dec 2026 06:30:00 +0100
+Subject: [PATCH] sycl: 0747 - GGML_OP_TOP_K_MASK on SYCL (topk-mask.cpp)
+
+ggml-sycl had no case for GGML_OP_TOP_K_MASK at all: supports_op fell to
+`default: return false`, the 0705 wrapper logged `DOWNGRADE src=sycl op=TOP_K_MASK
+type=f16 path=cpu reason=unsupported` (count 200 on the Qwen4-35B-A3B served graph: one
+decline per QSA layer's selection, counted per supports_op decision), and the graph
+builder took the unfused FILL/VIEW/SET_ROWS/ADD path instead of the fused selection.
+
+The op contract is ggml_top_k_mask (ggml.c) and the CPU reference
+ggml_compute_forward_top_k_mask (ggml-cpu/ops.cpp): the destination keeps the mask's own
+values at the cells the selection names and -inf everywhere else.
+
+    src[0] mask   F16 or F32 [n_kv, ne1, ne2, ne3], nb[0] == type_size; rows may be
+                  broadcast (ne1/ne2/ne3 divide the destination's)
+    src[1] top_k  I32 [n_top, ne1, ne2, ne3]
+    src[2] score  F32 [n_pick, ne1, ne2, ne3] or null; a pick whose score is not > -inf
+                  is skipped (the CPU reference's `!(s > -INFINITY)`, which also catches a
+                  NaN)
+    src[3] blocks I32 [n_blk, n_pick, 1, 1] or null; a pick names n_blk cells, without
+                  blocks a pick names one cell
+    src[4] extra  I32 [n_extra, ne1, ne2, ne3] or null; always kept
+    dst           mask->type [n_kv, top_k->ne[1], top_k->ne[2], top_k->ne[3]]
+
+topk-mask.cpp: one work-group owns one destination row. Phase 1 fills the row with the
+type's -inf bit pattern (F16 0xfc00, F32 0xff800000) written as the mask type's own bits
+(no FP conversion, so an F16 -inf stays bit for bit), a group barrier, then phase 2 sweeps
+n_top + n_extra candidate entries lane-strided and copies mask_row[c] for every in-range
+cell. The kernel is templated on the mask's storage word (uint16_t for F16, uint32_t for
+F32), the same split the OpenCL kernel (kernels/top_k_mask.cl) uses.
+
+supports_op gains the case (mask and top_k present, dst type F16/F32 and equal to the
+mask's, both rows' nb[0] == type_size, top_k I32, score F32 or null, blocks and extra I32
+or null); compute_forward dispatches GGML_OP_TOP_K_MASK to ggml_sycl_top_k_mask.
+
+Evidence class: code for the contract and the kernel (ggml.c ggml_top_k_mask, ggml-cpu/ops.cpp
+ggml_compute_forward_top_k_mask, ggml-sycl.cpp's supports_op and compute_forward). The
+test-backend-ops TOP_K_MASK battery and the /props downgrade key's disappearance on the
+B70 are the campaign record's.
+
+Co-Authored-By: pi qwen4-35b-a3b <noreply@example.invalid>
+---
+diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
+index 70699ce..88c16bf 100644
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -77,6 +77,7 @@ thread_local const char * g_sycl_ftrace_kernel = nullptr;
+ #include "ggml-sycl/fused-gemm.hpp"
+ #include "ggml-sycl/dense-gemm-i8.hpp"
+ #include "ggml-sycl/gemm.hpp"
++#include "ggml-sycl/topk-mask.hpp"
+ #include "ggml-sycl/getrows.hpp"
+ #include "ggml-sycl/mem.hpp"
+ #include "ggml-sycl/norm.hpp"
+@@ -6765,6 +6766,9 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
+         case GGML_OP_TOP_K:
+             ggml_sycl_op_top_k(ctx, dst);
+             break;
++        case GGML_OP_TOP_K_MASK:
++            ggml_sycl_top_k_mask(ctx, dst);
++            break;
+         case GGML_OP_TIMESTEP_EMBEDDING:
+             ggml_sycl_op_timestep_embedding(ctx, dst);
+             break;
+@@ -8813,6 +8817,24 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+                 ggml_is_contiguous(src0) &&
+                 k > 0 && k <= src0->ne[0];
+         }
++        case GGML_OP_TOP_K_MASK: {
++            // 0747: the op contract is ggml_top_k_mask (ggml.c) and the CPU reference
++            // ggml_compute_forward_top_k_mask (ggml-cpu/ops.cpp)
++            const ggml_tensor * mask   = op->src[0];
++            const ggml_tensor * top_k  = op->src[1];
++            const ggml_tensor * score  = op->src[2];
++            const ggml_tensor * blocks = op->src[3];
++            const ggml_tensor * extra  = op->src[4];
++            return mask && top_k &&
++                (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32) &&
++                op->type == mask->type &&
++                mask->nb[0] == ggml_type_size(mask->type) &&
++                op->nb[0] == ggml_type_size(op->type) &&
++                top_k->type == GGML_TYPE_I32 &&
++                (!score  || score->type  == GGML_TYPE_F32) &&
++                (!blocks || blocks->type == GGML_TYPE_I32) &&
++                (!extra  || extra->type  == GGML_TYPE_I32);
++        }
+         case GGML_OP_POOL_2D:
+         case GGML_OP_POOL_1D:
+         case GGML_OP_ACC:
+diff --git a/ggml/src/ggml-sycl/topk-mask.cpp b/ggml/src/ggml-sycl/topk-mask.cpp
+new file mode 100644
+index 0000000..9c52790
+--- /dev/null
++++ b/ggml/src/ggml-sycl/topk-mask.cpp
+@@ -0,0 +1,167 @@
++#include <sycl/sycl.hpp>
++#include "common.hpp"
++#include "topk-mask.hpp"
++
++// 0747: GGML_OP_TOP_K_MASK on SYCL (see topk-mask.hpp for the contract).
++//
++// One work-group owns one destination row and sweeps the row twice: the fill with -inf, then
++// the copy of every kept cell from the source mask row. The fill is a barrier-separated phase
++// (the group's writes must land before any kept cell overwrites them) and the copy visits
++// n_top + n_extra candidate entries lane-strided, exactly as the CPU reference's row loop does.
++//
++// mask_row and dst_row are indexed in elements of the mask's type (F16: ushort bits, F32: float);
++// the fill writes the -inf bit pattern of that type (F16 0xfc00, F32 0xff800000), never an FP
++// conversion, so an F16 -inf stays an F16 -inf bit for bit.
++
++template <typename mask_t>
++static void top_k_mask_row_sycl(
++    const char *   mask, const char * top_k, const char * score, const char * blocks, const char * extra,
++    char *         dst,
++    int64_t        n_kv, int64_t n_top, int64_t n_pick, int64_t n_blk, int64_t n_extra,
++    int64_t        i1, int64_t i2, int64_t i3,
++    size_t         nb_m1, size_t nb_m2, size_t nb_m3,
++    size_t         nb_k0, size_t nb_k1, size_t nb_k2, size_t nb_k3,
++    size_t         nb_s0, size_t nb_s1, size_t nb_s2, size_t nb_s3,
++    size_t         nb_b0, size_t nb_b1,
++    size_t         nb_e0, size_t nb_e1, size_t nb_e2, size_t nb_e3,
++    size_t         nb_d1, size_t nb_d2, size_t nb_d3,
++    int64_t        mask_ne1, int64_t mask_ne2, int64_t mask_ne3,
++    const sycl::nd_item<1> & item_ct1) {
++
++    const int64_t tid  = item_ct1.get_local_id(0);
++    const int64_t nth  = item_ct1.get_local_range(0);
++
++    const char * mask_row = mask + (i1 % mask_ne1) * nb_m1 + (i2 % mask_ne2) * nb_m2 + (i3 % mask_ne3) * nb_m3;
++    char *       dst_row  = dst + i1 * nb_d1 + i2 * nb_d2 + i3 * nb_d3;
++    const char * top_k_row = top_k + i1 * nb_k1 + i2 * nb_k2 + i3 * nb_k3;
++
++    const mask_t ninf = sizeof(mask_t) == 2 ? (mask_t) 0xfc00u : (mask_t) 0xff800000u;
++
++    for (int64_t c = tid; c < n_kv; c += nth) {
++        ((mask_t *) dst_row)[c] = ninf;
++    }
++    item_ct1.barrier(sycl::access::fence_space::global_and_local);
++
++    auto keep = [&](int64_t c) {
++        if (c >= 0 && c < n_kv) {
++            ((mask_t *) dst_row)[c] = ((const mask_t *) mask_row)[c];
++        }
++    };
++
++    // A pick past n_pick is skipped; a pick whose score is not > -inf is skipped too (the CPU
++    // reference's `!(s > -INFINITY)` catches a NaN as well).
++    for (int64_t j = tid; j < n_top + n_extra; j += nth) {
++        if (j >= n_top) {
++            const int32_t c = *(const int32_t *) (extra + (j - n_top) * nb_e0 + i1 * nb_e1 + i2 * nb_e2 + i3 * nb_e3);
++            keep(c);
++            continue;
++        }
++        const int32_t p = *(const int32_t *) (top_k_row + j * nb_k0);
++        if (p < 0 || p >= n_pick) {
++            continue;
++        }
++        if (score != nullptr) {
++            const float s = *(const float *) (score + p * nb_s0 + i1 * nb_s1 + i2 * nb_s2 + i3 * nb_s3);
++            if (!(s > -INFINITY)) {
++                continue;
++            }
++        }
++        if (blocks != nullptr) {
++            for (int64_t k = 0; k < n_blk; ++k) {
++                const int32_t c = *(const int32_t *) (blocks + k * nb_b0 + p * nb_b1);
++                keep(c);
++            }
++        } else {
++            keep(p);
++        }
++    }
++}
++
++void ggml_sycl_top_k_mask(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * mask   = dst->src[0];
++    const ggml_tensor * top_k  = dst->src[1];
++    const ggml_tensor * score  = dst->src[2];
++    const ggml_tensor * blocks = dst->src[3];
++    const ggml_tensor * extra  = dst->src[4];
++
++    GGML_ASSERT(mask != nullptr && top_k != nullptr);
++    GGML_ASSERT(dst->type == mask->type);
++    GGML_ASSERT(dst->type == GGML_TYPE_F16 || dst->type == GGML_TYPE_F32);
++    GGML_ASSERT(dst->nb[0] == ggml_type_size(dst->type));
++    GGML_ASSERT(mask->nb[0] == ggml_type_size(mask->type));
++
++    const int64_t n_kv    = mask->ne[0];
++    const int64_t n_top   = top_k->ne[0];
++    const int64_t n_pick  = blocks ? blocks->ne[1] : score ? score->ne[0] : n_kv;
++    const int64_t n_blk   = blocks ? blocks->ne[0] : 1;
++    const int64_t n_extra = extra ? extra->ne[0] : 0;
++
++    const int64_t ne1 = dst->ne[1];
++    const int64_t ne2 = dst->ne[2];
++    const int64_t ne3 = dst->ne[3];
++    const int64_t n_rows = ggml_nrows(dst);
++
++    dpct::queue_ptr main_stream = ctx.stream();
++    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
++
++    const int64_t mask_ne1 = mask->ne[1];
++    const int64_t mask_ne2 = mask->ne[2];
++    const int64_t mask_ne3 = mask->ne[3];
++
++    // a group size that covers the row's columns once, rounded up to a power of two
++    int wg = (int) std::min<int64_t>(256, n_kv);
++    wg = std::max(WARP_SIZE, wg);
++    int wg2 = 1;
++    while (wg2 < wg) {
++        wg2 <<= 1;
++    }
++    wg = std::min(wg2, 256);
++    const sycl::range<1> block_dims(wg);
++    const sycl::range<1> grid_dims(n_rows);
++
++    const char * mask_p   = (const char *) mask->data;
++    const char * top_k_p  = (const char *) top_k->data;
++    const char * score_p  = score  ? (const char *) score->data  : nullptr;
++    const char * blocks_p = blocks ? (const char *) blocks->data : nullptr;
++    const char * extra_p  = extra  ? (const char *) extra->data  : nullptr;
++    char *       dst_p    = (char *) dst->data;
++
++    const size_t nb_m1 = mask->nb[1], nb_m2 = mask->nb[2], nb_m3 = mask->nb[3];
++    const size_t nb_k0 = top_k->nb[0], nb_k1 = top_k->nb[1], nb_k2 = top_k->nb[2], nb_k3 = top_k->nb[3];
++    const size_t nb_s0 = score  ? score->nb[0]  : 0, nb_s1 = score  ? score->nb[1]  : 0,
++                 nb_s2 = score  ? score->nb[2]  : 0, nb_s3 = score  ? score->nb[3]  : 0;
++    const size_t nb_b0 = blocks ? blocks->nb[0] : 0, nb_b1 = blocks ? blocks->nb[1] : 0;
++    const size_t nb_e0 = extra  ? extra->nb[0]  : 0, nb_e1 = extra  ? extra->nb[1]  : 0,
++                 nb_e2 = extra  ? extra->nb[2]  : 0, nb_e3 = extra  ? extra->nb[3]  : 0;
++    const size_t nb_d1 = dst->nb[1], nb_d2 = dst->nb[2], nb_d3 = dst->nb[3];
++
++    const bool is_f16 = dst->type == GGML_TYPE_F16;
++
++    main_stream->submit([&](sycl::handler & cgh) {
++        cgh.parallel_for(
++            sycl::nd_range<1>(grid_dims * block_dims, block_dims),
++            [=](sycl::nd_item<1> item_ct1) {
++                const int64_t row = item_ct1.get_group(0);
++                const int64_t i1 = row % ne1;
++                const int64_t i2 = (row / ne1) % ne2;
++                const int64_t i3 = row / (ne1 * ne2);
++                if (is_f16) {
++                    top_k_mask_row_sycl<uint16_t>(
++                        mask_p, top_k_p, score_p, blocks_p, extra_p, dst_p,
++                        n_kv, n_top, n_pick, n_blk, n_extra, i1, i2, i3,
++                        nb_m1, nb_m2, nb_m3, nb_k0, nb_k1, nb_k2, nb_k3,
++                        nb_s0, nb_s1, nb_s2, nb_s3, nb_b0, nb_b1,
++                        nb_e0, nb_e1, nb_e2, nb_e3, nb_d1, nb_d2, nb_d3,
++                        mask_ne1, mask_ne2, mask_ne3, item_ct1);
++                } else {
++                    top_k_mask_row_sycl<uint32_t>(
++                        mask_p, top_k_p, score_p, blocks_p, extra_p, dst_p,
++                        n_kv, n_top, n_pick, n_blk, n_extra, i1, i2, i3,
++                        nb_m1, nb_m2, nb_m3, nb_k0, nb_k1, nb_k2, nb_k3,
++                        nb_s0, nb_s1, nb_s2, nb_s3, nb_b0, nb_b1,
++                        nb_e0, nb_e1, nb_e2, nb_e3, nb_d1, nb_d2, nb_d3,
++                        mask_ne1, mask_ne2, mask_ne3, item_ct1);
++                }
++            });
++    });
++}
+diff --git a/ggml/src/ggml-sycl/topk-mask.hpp b/ggml/src/ggml-sycl/topk-mask.hpp
+new file mode 100644
+index 0000000..51b484e
+--- /dev/null
++++ b/ggml/src/ggml-sycl/topk-mask.hpp
+@@ -0,0 +1,19 @@
++#pragma once
++
++#include "common.hpp"
++
++// 0747: GGML_OP_TOP_K_MASK on SYCL. The op keeps a mask row's values for the cells a selection
++// names and -inf everywhere else; the CPU reference is ggml_compute_forward_top_k_mask
++// (ggml-cpu/ops.cpp) and the contract is ggml_top_k_mask (ggml.c):
++//
++//   src[0] mask   F16 or F32 [n_kv, ne1, ne2, ne3], nb[0] == type_size (rows may be broadcast:
++//                 ne1/ne2/ne3 divide the destination's)
++//   src[1] top_k  I32 [n_top, ne1, ne2, ne3]
++//   src[2] score  F32 [n_pick, ne1, ne2, ne3] or null (a pick whose score is not > -inf is skipped)
++//   src[3] blocks I32 [n_blk, n_pick, 1, 1] or null (a pick names n_blk cells; without blocks a
++//                 pick names one cell)
++//   src[4] extra  I32 [n_extra, ne1, ne2, ne3] or null (cells always kept)
++//   dst           mask->type [n_kv, top_k->ne[1], top_k->ne[2], top_k->ne[3]]
++//
++// The destination row is filled with -inf, then every kept cell copies mask_row[c].
++void ggml_sycl_top_k_mask(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
