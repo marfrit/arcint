@@ -1794,19 +1794,32 @@ pre-0744 tree). Every leg sampler-first, anchored on the leg's own binary, `ZE_A
 `ONEAPI_DEVICE_SELECTOR=level_zero:0`, `SYCL_UR_USE_LEVEL_ZERO_V2=0`,
 `SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS=1`; leg root `arcint-sycl-503/legs/`.
 
+Review-fix pass (`dc39ff22…`, the r2 binary): the two non-behavioural additions (a comment in
+`fattn.cpp` at the `#ifndef GGML_SYCL_FA_ALL_QUANTS` gate naming the dependency the mixed pair has
+on that define; a one-time `GGML_LOG_WARN` when `GGML_SYCL_FA_DPAS_MIXED_BREAK=1` is set) rebuilt
+the ops binary; the same filters on `dc39ff22` return the same numbers — `FLASH_ATTN_EXT` all
+**5111/5111, 0 FAIL, 1554 NS** (`r2-fa-all`), `-p hsk=128.*type_K=q8_0.*type_V=q4_0` **19/19**
+(`r2-q8q4-hsk128`), and the red case **6/19** with the warning line printed (`r2-red-mixed`).
+
 | Filter (`-o … [-p …]`) | base arm | **new arm** | leg (new) |
 |---|---:|---:|---|
 | `FLASH_ATTN_EXT` (all) | 5106/5111 (**5 FAIL**) | **5111/5111, 0 FAIL**, 1554 NS | `new-fa-all` / `base-fa-all` |
 | `FLASH_ATTN_EXT -p hsk=128` (served shape) | 940/940, 0 FAIL, 110 NS | **940/940, 0 FAIL**, 110 NS | `new-hsk128-all` / `base-hsk128-all` |
 | `-p hsk=128.*type_K=q8_0.*type_V=q4_0` | — | **19/19**, 0 FAIL, 26 NS | `new-q8q4-hsk128` |
 | `-p kv_rows=` | — | **56/56** (2 NS) | `new-kvrows` |
-| **red** `hsk=128.*q8_0:q4_0` + `MIXED_BREAK=1` | — | **6/19** (13 FAIL, all decode rows) | `red-mixed-break` |
+| **red** `hsk=128.*q8_0:q4_0` + `MIXED_BREAK=1` | — | **6/19** (13 FAIL, all decode rows) | `red-mixed-break`, `r2-red-mixed` |
 
 The base arm's **5 FAILs are the two pre-existing classes §18.2 named** and the new arm passes
 **all five**: the four `hsk=256 kv=245760 q8_0:q4_0 nb=4..7` borderline cases (ERR 0.000508360,
 0.000534129, 0.000503958, 0.000527506 against the 0.0005 bound) and `FA_DEC27 vfloor` (ERR
-0.634736225) — the mixed-pair DPAS kernel's in-kernel dequant is more accurate than the TILE
-staging copy on those shapes. **No new FAIL; the 1554 not-supported count is identical.** The
+0.634736225). **The strong result is the vfloor gross case** (`ERR 0.634736225` → pass; §18.2
+recorded it byte-identical on the pre-0709 base, so it is not a borderline flip): the mixed-pair
+DPAS kernel's in-kernel dequant removes a 0.63 ERR that the TILE staging copy carried. The four
+`kv=245760` cases sit in the borderline family §18.2 documents as flipping between arms and runs
+at the 0.0005 bound; passing all four in this window is consistent with the DPAS dequant being
+tighter, but one window of a flipping family does not prove it — **a repeat of the all-filter leg
+(`new-fa-all-r2`, same binary, same filter) returned 5111/5111, 0 FAIL again**, the same five
+passing; the r2 binary repeats it (`r2-fa-all`). **No new FAIL; the 1554 not-supported count is identical.** The
 `bias=1` (indexed-bias) and `sinks=1` cases the battery carries on the mixed pair pass on both
 arms (30 `bias=1` OK in the new arm's all-filter leg; the DPAS gate carries 0709's bias path).
 
@@ -1847,10 +1860,11 @@ tg32k target is met and exceeded: 34.5 t/s vs the 29.0 t/s OpenCL reference (1.1
 the 15.9 → 29.0 gap §15.7 named. tg d0 51.5 (target ≥ 53.9: **below** — 0744 does not move the
 depth-0 decode rung, whose FA is the short-context kernel; that gap is the prefill/TILE path, see
 20.7), pp4k 728.1 (target ≥ 798.2: **below** — unchanged by 0744, the prefill attention is TILE),
-pp32k 684.1 (target ≥ 723.3: **below** — unchanged). The accept rate differs between arms
-(29.7 % vs 39.3 % vs 45.7 %): it is a draft-acceptance artifact of the different run windows (the
-OpenCL leg and the base leg accept at different depths); the point estimate is unchanged in kind.
-The guard is 24212 MiB (98.9 %), start fits, zero spill, default BMG check on.
+pp32k 684.1 (target ≥ 723.3: **below** — unchanged). The accept rate differs between the three
+arms (29.7 % = 52/175 new, 39.3 % = 59/150 base, 45.7 % = 48/105 OpenCL): the arms are not
+prompt-matched and the counts are a single run each, so this is an **unexplained, unpaired shift**
+— no cause is asserted and none is ruled out by these legs. The guard is 24212 MiB (98.9 %), start
+fits, zero spill, default BMG check on.
 
 ### 20.5 Item 2 (c) — Inkling-2 served config, paired (`measured-here`)
 
@@ -1892,13 +1906,19 @@ reproduces §18.6's 1070.5/1261.3/38.5/33.8 to ~1 % and is the reference column 
 CPU f32 reference `inkling-ref.kld` with the §18.3 twin baseline (`ocl-decode-a/b.kld`,
 `capture_vs_capture.py --baseline … --candidate … --window 0`):
 
-| | twin (OpenCL, two runs) | candidate (SYCL 0744) | diff | bar |
+| | twin (OpenCL, two runs) | candidate (SYCL 0744) | diff (tool, unrounded) | bar |
 |---|---:|---:|---:|---|
 | mean KL | 0.0112 (spread 0.0000) | **0.0093** (median 0.0006, max 0.611) | **−0.0018** | ≤ +0.03 nats: **pass** |
 | argmax agreement | 0.9722 (spread 0.0000) | **0.9653** | −0.0068 | ≤ 1 pt: **pass** |
 
-Report `arcint-sycl-503/reports-kl-new-decode.txt`, leg `kl-new-decode`. **KL gate PASS** on the
-decode shape the kernel changes (the candidate's mean KL is *lower* than the OpenCL twin's).
+The diff column is the tool's own difference over the unrounded captures; the table's rounded
+values subtract to 0.0019 (mean KL) and 0.0069 (argmax) — the tool's unrounded difference is the
+number recorded. §18.3 already carries the **base SYCL arm** on this same shape (mean KL 0.0100,
+argmax 0.9697), so the more relevant comparison is 0744 against that base: mean KL **−0.0007**,
+argmax **−0.0044** — both inside the twin's spread of 0.0000, i.e. 0744 does not move the decode
+logits measurably. Report `arcint-sycl-503/reports-kl-new-decode.txt`, leg `kl-new-decode`. **KL
+gate PASS** on the decode shape the kernel changes (the candidate's mean KL is *lower* than the
+OpenCL twin's and statistically indistinguishable from the base SYCL arm's).
 **Prefill capture not taken** (the prefill FA is still TILE — unchanged by 0744 — so the §18.3
 prefill pair carries over; a `-b 512` capture pair was not re-taken this session).
 
@@ -1912,17 +1932,17 @@ Inkling config (`q8_0:q4_0`, 262144, SWA, DSpark) on three arms, legs `greedy-ne
 | `17 * 23 =` | content `''`, reasoning 17 chars `'The user asks: 17'` | identical | identical |
 | `List the first five primes, comma separated:` | content `''`, reasoning 104 chars, `'The user asks: List the first five primes, comma separated. Need answer concise. Need ensure correctness'` | 88 chars, `'The user asks: "List the first five primes, comma separated:". Need answer concise. Need'` | 88 chars, same as base |
 
-The two short prompts are **byte-identical across all three arms**. The third prompt's reasoning
-differs between the new arm and the base/OpenCL arms (the candidate restates the prompt without
-quotes and runs 16 chars longer before the 24-token cap) — **this is the same answer-level
-divergence §18.4 recorded** (the SYCL arm's greedy trace diverges from OpenCL's), not new to
-0744: the base arm matches OpenCL on this prompt and the new arm matches the base arm on the two
-short prompts. The `content` is empty on all three arms (the 24-token cap sits inside the
-thinking block, as §18.4's probes showed). The third-prompt delta is a **candidate-side
-divergence of the same class the answer gate failed on**; 0744 does not change the base arm's
-short-prompt identity and the two short prompts are byte-identical on all three arms. Recorded as
-a **non-blocking observation**: the answer-level FAIL is §18.4's, not 0744's; a greedy re-run
-with a longer cap would be needed to separate the two, not taken this session.
+The two short prompts are **byte-identical across all three arms**. The third prompt is
+**different in all three**: the base arm and the OpenCL arm agree (`88` chars, the quoted form),
+and the **new arm diverges where the base arm matched OpenCL** (`104` chars, the unquoted form).
+The cause is **undetermined** by these legs — 0744's numerics (the DPAS decode kernel's in-kernel
+dequant) and SYCL nondeterminism are both consistent with it, and there is **one run per arm**,
+so a single divergent sample cannot separate them. The `content` is empty on all three arms (the
+24-token cap sits inside the thinking block, as §18.4's probes showed). Recorded as a
+**non-blocking observation** with the cause open: the answer-level FAIL §18.4 recorded is a
+separate, pre-existing finding; this probe adds that the new arm's third prompt does not match
+the base arm's, which is a **regression-shaped signal that a repeat run (several greedy seeds,
+longer cap) would have to resolve** — not taken this session.
 
 ### 20.7 Dispositions (evidence class on every row)
 
@@ -1936,9 +1956,9 @@ with a longer cap would be needed to separate the two, not taken this session.
 | Qwen3.8-27B MTP 5 + 262144: tg32k **17.0 → 34.5 t/s** (2.03×; 1.19× the 29.0 OpenCL reference); tg d0 51.5, pp4k 728.1, pp32k 684.1 unchanged (below their targets); guard 24212 MiB (98.9 %), fits, zero spill | `measured-here` (`bench-agent-sycl-new-262k`, `bench-agent-sycl-base-262k`) |
 | Inkling served config: tg32k **15.0 → 22.8 t/s** (1.52×); prefill ratios unchanged (pp32k 0.144×, pp4k 0.270×, pp693 0.351×); tg d0 21.2 vs 21.9 | `measured-here` (`bench-sycl-new-262k`, `bench-sycl-base-262k`, `bench-ocl-sw-262k`) |
 | `/props` downgrade key unchanged (`path=tile reason=onednn-declined` ×2016); no `dpas-declined` line | `measured-here` (server logs, `props-after.json`) |
-| KL decode shape PASS: mean KL 0.0093 vs twin 0.0112 (−0.0018), argmax 0.9653 vs 0.9722 (−0.0068) | `measured-here` (`kl-new-decode`, `reports-kl-new-decode.txt`) |
-| Greedy identity: two short prompts byte-identical on all three arms; third prompt diverges new vs base/OpenCL (same class as §18.4's answer-gate FAIL, not new to 0744) | `measured-here` (`greedy-new-inkling`, `greedy-base-inkling`, `greedy-ocl-inkling`) |
-| The four `hsk=256 kv=245760` borderline FAILs and `FA_DEC27 vfloor` pass on the new arm — the DPAS kernel's in-kernel dequant is more accurate than the TILE staging copy | `measured-here` (`new-fa-all` vs `base-fa-all`) |
+| KL decode shape PASS: mean KL 0.0093 vs twin 0.0112 (−0.0018, tool unrounded), argmax 0.9653 vs 0.9722 (−0.0068); vs the §18.3 base SYCL arm (0.0100 / 0.9697) the delta is −0.0007 / −0.0044 | `measured-here` (`kl-new-decode`, `reports-kl-new-decode.txt`, §18.3) |
+| Greedy identity: two short prompts byte-identical on all three arms; the third prompt diverges **new vs base and OpenCL (base = OpenCL)** — cause undetermined (0744 numerics vs SYCL nondeterminism), one run per arm | `measured-here` (`greedy-new-inkling`, `greedy-base-inkling`, `greedy-ocl-inkling`) |
+| `FA_DEC27 vfloor` (ERR 0.634736225 → pass) is the gross result: the mixed-pair DPAS dequant removes a 0.63 ERR the TILE staging copy carried; the four `hsk=256 kv=245760` borderline FAILs also pass, in a family §18.2 documents as flipping — repeated (`new-fa-all-r2`, same binary): 5111/5111, 0 FAIL again | `measured-here` (`new-fa-all`, `new-fa-all-r2`, `base-fa-all`) |
 
 ### 20.8 What is left
 
@@ -1950,8 +1970,10 @@ with a longer cap would be needed to separate the two, not taken this session.
 - **tg d0 51.5 vs the 53.9 target** and **pp4k 728.1 vs 798.2**, **pp32k 684.1 vs 723.3** on the
   agent config: these rungs are prefill/TILE-bound and unchanged by 0744 (the target's 0742
   numbers come from the oneDNN staging cap, which is 495b's patch, not on this tree).
-- **The §18.4 answer-gate FAIL** (the greedy trace divergence): unchanged in kind; the third
-  prompt's delta here is the same class. The answer gate is not re-run in this task.
+- **The §18.4 answer-gate FAIL** (the greedy trace divergence): a separate, pre-existing finding;
+  this task's greedy probe adds a third-prompt delta (new vs base/OpenCL) whose cause is
+  undetermined, one run per arm. A repeat with several greedy seeds and a longer cap would
+  resolve it; not taken. The answer gate is not re-run in this task.
 - **`-b 1024`** KL capture not taken; the prefill capture (`-b 512`) not re-taken (prefill FA
   unchanged).
 - **The 0742 oneDNN staging cap** (495b, under review): with 0744 the decode rows no longer pay

@@ -20,24 +20,25 @@ kernel. Everything else in the gate is unchanged, so a shape outside the DPAS
 gate still falls to TILE.
 
 Measured on the B60 (8086:e211), SYCL0, same window:
-  test-backend-ops -o FLASH_ATTN_EXT: 5112 passed, 0 FAIL, 1554 not supported
-  (the pre-0744 binary in the same window: 5106 passed, 7 FAIL - the four
+  test-backend-ops -o FLASH_ATTN_EXT: 5111 passed, 0 FAIL, 1554 not supported
+  (the pre-0744 binary in the same window: 5106 passed, 5 FAIL - the four
   hsk=256 kv=245760 q8_0:q4_0 cases at ERR 0.00050-0.00053 against the 0.0005
-  bound, and the FA_DEC27 vfloor case at ERR 0.634736225; both are gone)
-  -p hsk=128: 941 passed, 0 FAIL, 110 not supported (identical to the base)
-  -p hsk=128.*type_K=q8_0.*type_V=q4_0: 20 passed, 0 FAIL (13 decode-row cases
+  bound, and the FA_DEC27 vfloor case at ERR 0.634736225; all five pass now)
+  -p hsk=128: 940 passed, 0 FAIL, 110 not supported (identical to the base)
+  -p hsk=128.*type_K=q8_0.*type_V=q4_0: 19 passed, 0 FAIL (13 decode-row cases
   now on the DPAS kernel)
+  -p kv_rows=: 56 passed (2 not supported)
   GGML_SYCL_FA_DPAS_MIXED_BREAK=1 (the red case, see below): 6 passed,
-  15 FAIL - the battery does exercise the mixed-pair read
+  13 FAIL - every decode-row case fails, the prompt cases still pass
 
 GGML_SYCL_FA_DPAS_MIXED_BREAK=1 is a test instrument, not a tuning knob: it
-scales a q4_0 V's block scale by 1/2 in the kernel, which must make every
-mixed-pair case fail. It is off by default.
+scales a q4_0 V's block scale by 1/2 in the kernel and logs a warning once,
+which must make every mixed-pair case fail. It is off by default.
 
 Co-Authored-By: pi minimax-M4 <noreply@example.invalid>
 ---
 diff --git a/ggml/src/ggml-sycl/fattn-dpas.cpp b/ggml/src/ggml-sycl/fattn-dpas.cpp
-index 8d9f642..1fa86d3 100644
+index 8d9f642..86d57a2 100644
 --- a/ggml/src/ggml-sycl/fattn-dpas.cpp
 +++ b/ggml/src/ggml-sycl/fattn-dpas.cpp
 @@ -51,8 +51,15 @@ bool ggml_sycl_flash_attn_ext_dpas_supported(int device, const ggml_tensor * dst
@@ -261,7 +262,7 @@ index 8d9f642..1fa86d3 100644
  static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
      constexpr int TK = 16 * KG;
  
-@@ -659,6 +685,13 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst)
+@@ -659,6 +685,19 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst)
      p.nb_bias2 = bias ? (int64_t) bias->nb[2] : 0;
      p.nb_bix1  = bix ? (int64_t) bix->nb[1] : 0;
      p.dst     = (float *) dst->data;
@@ -269,13 +270,19 @@ index 8d9f642..1fa86d3 100644
 +    {
 +        static const int mixed_break = ggml_sycl_get_env("GGML_SYCL_FA_DPAS_MIXED_BREAK", 0);
 +        if (mixed_break == 1 && K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q4_0) {
++            static bool warned = false;
++            if (!warned) {
++                warned = true;
++                GGML_LOG_WARN("fattn-dpas: GGML_SYCL_FA_DPAS_MIXED_BREAK=1: the q4_0 V block scale is halved "
++                              "on a q8_0 K / q4_0 V pair (a red-case instrument, every mixed-pair case must FAIL)\n");
++            }
 +            p.v_break = 0.5f;
 +        }
 +    }
      memcpy(&p.scale, (const float *) dst->op_params + 0, sizeof(float));
      p.G    = Q->ne[2] / K->ne[2];
      p.nq   = std::max(1, std::min(ne01, 16 * NR16 / p.G));
-@@ -702,9 +735,9 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst)
+@@ -702,9 +741,9 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst)
      auto launch = [&](auto lg) {
          constexpr bool LG = decltype(lg)::value;
          if (kv_rows) {
@@ -287,7 +294,7 @@ index 8d9f642..1fa86d3 100644
          }
      };
      // the large register file pays off for 32-row launches from about 4K keys
-@@ -734,7 +767,7 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst)
+@@ -734,7 +773,7 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst)
      }
  }
  
@@ -296,7 +303,7 @@ index 8d9f642..1fa86d3 100644
      const ggml_tensor * Q = dst->src[0];
      const ggml_tensor * K = dst->src[1];
      const ggml_tensor * V = dst->src[2];
-@@ -751,7 +784,7 @@ template <bool Q8> static void fattn_dpas_dispatch(ggml_backend_sycl_context & c
+@@ -751,7 +790,7 @@ template <bool Q8> static void fattn_dpas_dispatch(ggml_backend_sycl_context & c
  
      // single token decode: staged K/V tiles are faster at long context
      if (D == 256 && ne01 == 1 && G <= 16 && aligned16) {
@@ -305,7 +312,7 @@ index 8d9f642..1fa86d3 100644
          return;
      }
      const bool rows16 = ne01 * G <= 16;
-@@ -759,21 +792,22 @@ template <bool Q8> static void fattn_dpas_dispatch(ggml_backend_sycl_context & c
+@@ -759,21 +798,22 @@ template <bool Q8> static void fattn_dpas_dispatch(ggml_backend_sycl_context & c
  #define FATTN_DPAS_D(D_, KG16_)                                                                        \
      case D_:                                                                                           \
          if (rows16) {                                                                                  \
@@ -334,7 +341,7 @@ index 8d9f642..1fa86d3 100644
          }
          return;
      }
-@@ -790,10 +824,17 @@ template <bool Q8> static void fattn_dpas_dispatch(ggml_backend_sycl_context & c
+@@ -790,10 +830,17 @@ template <bool Q8> static void fattn_dpas_dispatch(ggml_backend_sycl_context & c
  }
  
  void ggml_sycl_flash_attn_ext_dpas(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
@@ -355,3 +362,16 @@ index 8d9f642..1fa86d3 100644
      }
  }
  
+diff --git a/ggml/src/ggml-sycl/fattn.cpp b/ggml/src/ggml-sycl/fattn.cpp
+index 79e16dd..94dc5e5 100644
+--- a/ggml/src/ggml-sycl/fattn.cpp
++++ b/ggml/src/ggml-sycl/fattn.cpp
+@@ -264,6 +264,8 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
+             return BEST_FATTN_KERNEL_NONE;
+     }
+ 
++    // a K/V type pair (0744: the served q8_0 K / q4_0 V) needs GGML_SYCL_FA_ALL_QUANTS, which
++    // common.hpp defines today; with the define off only matching types reach the kernels below
+ #ifndef GGML_SYCL_FA_ALL_QUANTS
+     if (K->type != V->type) {
+         return BEST_FATTN_KERNEL_NONE;
