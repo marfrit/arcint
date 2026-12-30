@@ -608,6 +608,8 @@ TEST(context_guard_undecided_start_arms_when_the_model_opens_the_block) {
     CHECK_EQ(s.loop_guard_counts().ctx_no_closer, 0);
     s.observe(6, "opened");
     CHECK(s.think_block_open());
+    // The context guard still counts the opener (a thinking budget does not): -8 -> -9.
+    CHECK_EQ(s.think_ctx_remaining(), think_ctx_budget(256, 200, 64) - 1);
 
     std::vector<float> l2 = row_with_argmax(2);
     CHECK_EQ(s.sample(l2.data(), l2.size()), 5);   // the guard fires at the opener

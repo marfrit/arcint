@@ -1748,7 +1748,10 @@ is 8 s. The §13.5 DSpark-at-262144 negative is fixed. No GTT eviction.
 
 **Date 2026-12-29/30. Branch `feat/sycl-mvp2e-answers`, base `3b8a61a5` (§18's review commit).
 Card B60 `8086:e211` (DRM `card0`, `ZE_AFFINITY_MASK=0000:06:00.0`). This entry takes the next free
-number, §19. Evidence class `measured-here` unless a row says `code`.**
+number on this branch, §19. Numbering note: siblings take the same number (TQ #504 on
+`feat/sycl-iq4nl-dpas`; TQ #507 on `movetosycl` per the cross-model review, not visible from this
+worktree), so the coordinator renumbers on integration. Evidence class `measured-here` unless a row
+says `code`.**
 
 **VERDICT: the §18.4 answer-quality FAIL is fixed at the sampler and the formal answers gate
 PASSES on the fixed candidate (10/10 against 10/10, one-sided Fisher p = 1.000000).** The
@@ -1847,17 +1850,17 @@ model-opened block, `think_budget=1` — opener, one reasoning token, forced clo
 
 | Tree | Build | Result |
 |---|---|---|
-| red (sampler at `3b8a61a5`) | host `arcint-test`, halzen | **FAIL** — `think_ctx_remaining()` 0 (expected 1), the first reasoning token is the forced closer 5 (expected 2), the next draw is 2 (expected 5); the 5 neighbouring budget cases pass |
+| red (sampler at `3b8a61a5`) | host `arcint-test` on the build host | **FAIL** — `think_ctx_remaining()` 0 (expected 1), the first reasoning token is the forced closer 5 (expected 2), the next draw is 2 (expected 5); the 5 neighbouring budget cases pass |
 | red | full host suite | 1389 cases, **1 failed** (the new case), 2 skipped |
-| green (sampler at `bc6d6281`) | host `arcint-test`, halzen | 6 `think_budget` cases and 16 `context_guard` cases, 0 failed |
+| green (sampler at `bc6d6281`) | host `arcint-test` on the build host | 6 `think_budget` cases and 16 `context_guard` cases, 0 failed |
 | green | full host suite | 1389 cases, **0 failed**, 2 skipped (both "not a libllama build") |
-| green | SYCL `arcint-test` `61ba98ed…` on dirac | **1566 cases, 0 failed, 0 skipped**, rc=0 |
+| green | SYCL `arcint-test` `61ba98ed…` on the card host | **1566 cases, 0 failed, 0 skipped**, rc=0 |
 
 The SYCL suite needs its compile-time paths on the card host: `ARCINT_SOURCE_DIR`,
 `ARCINT_LLAMA_SRC_DIR` (incl. `ggml/src`, `models/ggml-vocab-gpt-2.gguf`) and
-`build-506/arcint-test-nanbeige/` were staged from halzen for the run; the five earlier runs on
-dirac that failed or aborted did so on those missing paths alone (the last of them, with all paths
-staged, is the 1566/0/0 row).
+`build-506/arcint-test-nanbeige/` were staged from the build host for the run; the five earlier
+runs on the card host that failed or aborted did so on those missing paths alone (the last of them,
+with all paths staged, is the 1566/0/0 row).
 
 ### 19.5 The fixed candidate and the re-run gate (`measured-here`)
 
@@ -1868,8 +1871,8 @@ staged, is the 1566/0/0 row).
 | Unfixed candidate (§18) | `arcint-491` | `494b1a6c742b2ed6ac86190bf2c1e709b9c93d8da74f00dd5d3a47f0b8bd4687` |
 | OpenCL reference `/usr/bin/arcint` `2.0.1-1` | — | `9dae38d88b514e1b5fcd4fe4443145c954757eb80eead71fbc9eb780c11fec4e` |
 
-Built on halzen in this task's own trees (`~/movetosycl-work/llama-506` fresh `74e7f44` extract,
-`apply-series.sh` 456/456, `build-506`, `-j4`, no OOM, lock held and released).
+Built on the build host in this task's own build tree (`llama-506`, a fresh `74e7f44` extract,
+`apply-series.sh` 456/456; `build-506`, `-j4`, no OOM, lock held and released).
 
 **Seed 101, gate shape, one process per leg** (`arcint-sycl-506/legs/`):
 
@@ -1894,6 +1897,10 @@ new: 10 runs, 10 perfect (10/10), mean 10.00 of 10 cases a run
 one-sided Fisher: p = 1.000000 (exact 1/1); bar p < 0.05 (exact 1/20)
 ANSWERS PASS (inkling2-mini): 10 run(s) an arm, 10 cases, bar p < 0.05
 ```
+
+**What PASS means here:** p = 1.000000 is a saturated null — 10/10 against 10/10 leaves the
+one-sided gate nothing to detect. It can only see a drop in the candidate's perfect runs; it has no
+power to distinguish answer quality, so this verdict reads "not worse", not "equal".
 
 Rows `arcint-sycl-506/answers/run/answers-inkling.tsv`, verdict
 `answers/run/answers-verdict.txt`, driver log `answers/run/driver.log`. §18's FAIL rows
@@ -1927,27 +1934,34 @@ not touched by this task. The 456 series patches themselves: 0 do not parse. The
 
 ### 19.7 What is left
 
-- **The 0/10 was a gate-harness artefact as much as a defect.** `--think-budget 1` asks for a
+- **The 0/10 was a gate-harness artefact as much as a defect** (`measured-here`: the raw traces and
+  the `tb` legs of §19.2). `--think-budget 1` asks for a
   turn whose only reasoning token is the block's own marker, and both backends then run an
   unbounded second block. The answers driver could carry `think_budget=2`; the serve's default for
   a thinking-off Inkling turn is a separate question.
-- **The cap-4000 shape hides the defect on OpenCL.** At cap 400 OpenCL writes the same two-block
+- **The cap-4000 shape hides the defect on OpenCL** (`measured-here`: `out/raw-ocl-cap400.jsonl`
+  against `ocl-cap4000`). At cap 400 OpenCL writes the same two-block
   trace with empty content; only its longer run closes by itself. A gate that compared the two
   arms at a cap where both fail the same way would have seen it.
-- **The second-block hole.** After a forced close the model can open another think block, and
+- **The second-block hole** (`code`: `ctx_settled_` is latched once per turn in `forced_token_`;
+  `measured-here`: the two-block raw trace). After a forced close the model can open another think
+  block, and
   `ctx_settled_` leaves it unbounded for the rest of the turn. Not fixed here (the fix is the
   minimal one the gate needs); it is the general form of "a budget is per turn, not per block".
-- The SYCL/OpenCL trace divergence at token 158 is unexplained and outside this fix: the KL gate
-  passes (§18.3) and the answer gate now passes, but the two backends' greedy traces are not
-  identical, and at `tb=4` the answers differ by 85 of 1,568 characters.
-- The probe harness on dirac (`probe.py`) now sets `PR_SET_PDEATHSIG` on the server and the sampler,
-  so a `SIGKILL`ed probe cannot leave a card process behind (the orphan of the task's last request
-  was killed by hand). `answers_driver.py` still stops its server with `terminate()` only.
-- `arcint-qwen4.service` (:8092) was **inactive for the whole session** (stopped 20:04:22 CET
-  2026-12-29, `status=0/SUCCESS`, before this task's legs) and was not touched; every leg header's
-  health line records it as "no answer". `arcint-inkling.service` was restored `loaded:true` after
-  every leg and at the end.
-- Card host paths: legs `arcint-sycl-506/legs/*`, raw traces `arcint-sycl-506/out/raw-*.jsonl`,
-  gate `arcint-sycl-506/answers/run/`, staged compile-time trees
-  `/home/mfritsche/movetosycl-work/{arcint-src-506,llama-506,build-506/arcint-test-nanbeige}`
-  (staged from halzen only so the SYCL `arcint-test` can read them).
+- **The SYCL/OpenCL trace divergence at token 158 is unexplained** (`measured-here`:
+  `out/seq-ids-*.json`, the `tb=4` pair) and outside this fix: the KL gate passes (§18.3) and the
+  answer gate now passes, but the two backends' greedy traces are not identical, and at `tb=4` the
+  answers differ by 85 of 1,568 characters.
+- **The probe harness's orphan fix is not in this tree** (card-host harness, not in this tree, not
+  verifiable here: `probe.py` is untracked and `git grep PDEATHSIG` finds only this line). The
+  harness on the card host sets `PR_SET_PDEATHSIG` on the server and the sampler, so a `SIGKILL`ed
+  probe cannot leave a card process behind (the orphan of the task's last request was killed by
+  hand); its `answers_driver.py`, also untracked, still stops its server with `terminate()` only.
+- **`arcint-qwen4.service` (:8092) was inactive for the whole session** (`measured-here`: the unit's
+  own status, stopped 20:04:22 CET 2026-12-29 with `status=0/SUCCESS` before this task's legs, and
+  every leg header's health line as "no answer"). It was not touched. `arcint-inkling.service` was
+  restored `loaded:true` after every leg and at the end.
+- **Where the artifacts are** (`measured-here`). Card host: legs `arcint-sycl-506/legs/*`, raw
+  traces `arcint-sycl-506/out/raw-*.jsonl`, gate `arcint-sycl-506/answers/run/`. The build tree's
+  `arcint-src-506`, `llama-506` and `build-506/arcint-test-nanbeige` were staged onto the card host
+  (from the build host, only so the SYCL `arcint-test` can read them at its compile-time paths).
