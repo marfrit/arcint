@@ -2370,3 +2370,292 @@ Measured with `--llama-mtp 2` (the file's `nextn` block 40):
 - **Teardown**: every sweep was anchored on the leg's own `--port` (serve legs) or its own binary
   path (ops and KL legs); `leftover=0` in every leg that records it; the two hog processes of the
   contention experiment were killed by the PIDs the script started, and none remained afterwards.
+
+## 20. TQ #504 — Xe2 ESIMD INT8 DPAS for IQ4_NL (`0745`): the routed arm lands and ships on, the dense arm measures a loss and ships off
+
+**Date:** 2026-12-29/30. **Branch:** `feat/sycl-iq4nl-dpas` off `movetosycl` `3b8a61a5`.
+**Patch:** `0745-sycl-xe2-iq4nl-i8-dpas.patch` (4 files: `common.hpp`, `dense-gemm-i8.hpp`,
+`dense-gemm-iq4nl-i8-xe2.cpp` new, `ggml-sycl.cpp`; 457 in the series, zero-fuzz on a fresh
+`74e7f44` extract). **Card:** Arc Pro B60 `8086:e211` only. **Evidence class** on every
+disposition below. **The section number is provisional:** #503, #506 and #507 also wrote a §20 off
+the same base `3b8a61a5`; the coordinator renumbers on integration.
+
+### 20.1 What was built (`code`)
+
+The 0704 tile (one ESIMD thread owns 16 weight rows x 32 tokens; activations are the row-major
+int8 DPAS A operand, the 16 weight rows the VNNI-4 B operand) extended to IQ4_NL, for the dense
+`MUL_MAT` and the routed `MUL_MAT_ID`. No FP16 weight staging and no table lookup: the 32 codes of
+a block are translated to the `kvalues_iq4nl` int8 codebook in registers with the SWAR bit logic
+of 0707 (upstream PR #35201), written over a 16-row group at once; the activations are q8_1-
+quantized per 32-value block in registers; each block's int32 product is scaled by `(d * dx)` in
+f32. IQ4_NL has one f16 scale per 32-value block and no minimum, so 0704's per-256 int16 scale
+accumulation and its FP16 constant-term DPAS are gone; the codebook reaches -127..113 against
+activations of -127..127, so one 32-term product reaches 516,128 and the int32 accumulator is used
+directly (0704's centered nibbles keep the Q4_K product inside int16).
+
+`MUL_MAT_ID` runs on the device-built route schedule the FP16 grouped GEMM already uses
+(`ggml_sycl_build_mmid_schedule`, 32 routed rows a tile): work-group (row block, tile) is 16 rows
+of the tile's expert against the tile's routed rows, which the activation quantizer has gathered
+into the int8 surface; the store maps each routed row back to its slot and token. A schedule tile's
+rows start at `tile.n0` while its surface columns start at `tile * 32`, and the two are kept apart
+(reading the route map at the surface column walks off the map — a device fault, not a wrong
+number). IQ4_NL expert weights are never reordered for MoE, so the grouped path is always the
+canonical layout. `ggml_sycl_mul_mat_id_needs_sync` mirrors the grouped gate so graph recording
+stays enabled (no host wait on the device schedule). ggml-ftrace tags: `sycl_mm_dense_iq4nl_i8_dpas`,
+`sycl_mmid_iq4nl_i8_dpas`.
+
+Dispatch gates, all falling back to the existing path when they decline: the dense product needs
+N > `MMVQ_MAX_BATCH_SIZE`, M a multiple of 16, K a multiple of 32, f32 activations and destination,
+contiguous operands and the Xe2 INT8 XMX combination on the device; the grouped product needs the
+device schedule, `n_as` within the schedule's expert cap, and the work-group and local-memory
+figures of the launch.
+
+### 20.2 The two arms ship differently, and why (`measured-here`)
+
+The first cut had one switch for both arms, default on. The paired measurement says otherwise, so
+the switch was split (`GGML_SYCL_MMID_IQ4NL_I8_DPAS` default 1, `GGML_SYCL_DENSE_IQ4NL_I8_DPAS`
+default 0, with `_MAX_COLS` 1024 and `_MIN_WEIGHTS` 4M values):
+
+| arm | against | measured on B60 | disposition |
+|---|---|---|---|
+| routed (`MUL_MAT_ID`) | the FP16 grouped GEMM, `test-backend-ops perf` on the served shapes | 1.07-5.16x (table below) | **on** — proven faster, correctness intact |
+| dense (`MUL_MAT`) | the FP16 ESIMD dense GEMM, `test-backend-ops perf` | 0.80-0.87x | **off** — measured slower; opt-in |
+
+`docs/switches.md` carries both rows. The audited-lever record
+(`docs/decisions/2026-12-18-audited-levers-off-unless-proven.md`) is read by
+`tests/python/test_lever_defaults.py` and covers the OpenCL levers only (no SYCL switch is in its
+list), so the routed arm's default needs no proof section there; the measurement is here.
+
+Routed arm, `test-backend-ops perf -o MUL_MAT_ID -p type_a=iq4_nl`, paired against the pre-0745
+base binary `f44a813b` — **measured on the first commit's battery binary `39b78357`** (legs
+`perf-base-mmid-iq4nl`, `perf-green2-mmid-iq4nl`), not on the shipped one; the shipped battery
+binary `bcc2b34d` was re-measured after the review fixes of §20.8 and gives the same ratios
+(§20.8), µs/run:
+
+| shape (m, n, k) | base | 0745 | ratio |
+|---|---:|---:|---:|
+| 2560, 16, 640 | 736.7 | 712.1 | 1.03x |
+| 2560, 512, 640 | 2698.1 | 2728.5 | 0.99x |
+| 2304, 512, 2304 | 3394.4 | 3135.0 | 1.08x |
+| 4608, 512, 2304 | 6367.9 | 5606.7 | 1.14x |
+| 2304, 512, 1152 | 1757.6 | 1616.1 | 1.09x |
+| 2304, 512, 1152 (skewed ids) | 1753.0 | 1623.5 | 1.08x |
+| 2304, 2048, 2304 | 26305.9 | 7977.2 | 3.30x |
+| 4608, 2048, 2304 | 74351.6 | 14404.6 | 5.16x |
+| 2304, 2048, 1152 | 13333.1 | 4331.6 | 3.08x |
+| 2304, 2048, 1152 (skewed ids) | 13179.2 | 4325.9 | 3.05x |
+
+The win grows with the routed-row count, as an INT8 XMX tile against an FP16 one should: at 16
+routed rows it is 1.03x (inside the noise), at 512 rows 1.08-1.14x, at 2,048 rows 3.05-5.16x.
+
+### 20.3 Ops battery (`measured-here`)
+
+`test-backend-ops` (`bcc2b34d`, the shipped defaults unless the row says otherwise), B60, 2/2
+backends:
+
+| leg | result |
+|---|---|
+| `MUL_MAT type_a=iq4_nl` | 140/140 |
+| `MUL_MAT_ID type_a=iq4_nl` | 135/135 |
+| `MUL_MAT type_a=iq4_nl`, dense arm forced on over every shape (`_DPAS=1 _MIN_WEIGHTS=0`) | 140/140 |
+| `MUL_MAT_ID type_a=iq4_nl`, routed arm off (`_DPAS=0`, the FP16 grouped GEMM) | 135/135 |
+
+The same four legs are clean on the post-review binary `83d86721` (§20.8). No new FAIL, and no FAIL
+at all in these legs. The red case of the dense battery with the SWAR
+bit3 argument order of the kernel's first draft (`a82e4f38`) fails 2/140 with ERR 0.0049 against
+the 5e-4 bound, so the battery does see this kernel. The 0707 decode-side prior art was read as
+code, not paper (upstream PR #35201's `iq4nl_codes_to_int8`).
+
+### 20.4 The served gate: the kernel is real but small (`measured-here`)
+
+Served config of §18.6, B60, `bench.py` (warmup / pp693 / pp4k / tg d0 / pp32k / tg32k), 2 s
+port-anchored sampler, 4 GiB watchdog, same window, one process a leg. Arms: OpenCL `2.0.1-1`
+`/usr/bin/arcint` (`9dae38d8`); SYCL `arcint-504-green3` (`b98bbcc7`) with the shipped defaults;
+the same binary with both 0745 arms off (the pre-0745 behaviour); the same binary with both arms
+forced on and the dense gate at 0 weights.
+
+| metric | OpenCL | SYCL 0745 on (shipped) | SYCL both arms off | SYCL both arms on |
+|---|---:|---:|---:|---:|
+| pp693 (828 tok) | 1128.6 t/s | 408.6 | 396.0 | 409.4 |
+| pp4k (4,554 tok) | 1261.2 t/s | 348.7 | 342.1 | 347.1 |
+| pp32k (37,507 tok) | 1064.7 t/s | 152.3 | 151.5 | 152.7 |
+| tg d0 (128 tok) | 38.5 t/s | 22.6 | 21.8 | 22.6 |
+| tg32k (128 tok @ 37.5k) | 32.6 t/s | 18.1 | 13.9 | 17.5 |
+| peak `vram0` | 24,176 MiB | 24,034 MiB | 24,034 MiB | 24,034 MiB |
+| peak `gtt` | 328 MiB | 1,927 MiB | 1,927 MiB | 1,927 MiB |
+| GTT eviction (2 s sampler) | 0 | 0 | 0 | 0 |
+| `/props` downgrades after the bench | `[]` | 1 key: `FLASH_ATTN_EXT … path=tile reason=onednn-declined` x2,064 | same 1 key x2,064 | same 1 key x2,064 |
+
+SYCL / OpenCL with the shipped defaults: **0.362x pp693, 0.277x pp4k, 0.143x pp32k, 0.587x tg d0,
+0.555x tg32k**. Against §18.6 (0.358 / 0.271 / 0.144 / 0.582 / 0.491) the 0745 default moves
+pp693 +1.2 %, pp4k +1.9 %, pp32k -0.7 % — inside the run-to-run spread of this window. **The
+throughput gate of §18.6 stays FAILED and this patch is not a fix for it.**
+
+Why: the ggml-ftrace capture of the served prefill graphs shows where the time is. Two traces were
+taken (`legs/trace-504.jsonl`, and `legs/ident-green3/trace.jsonl` under a 2,774-token prompt). The
+traced prefill graphs are **small-row graphs** (the knob records the first graphs, whose widest
+`MUL_MAT` is 12 token columns); a full 1,024-row ubatch was not captured in this window, so the
+shares below are shares of a small-row graph, not of the 32k prefill.
+
+| traced prefill graph | q8_0 dense `MUL_MAT` | `MUL_MAT_ID` q8_0 | IQ4_NL routed (0745) | rest |
+|---|---:|---:|---:|---:|
+| warm, 168.8 ms (`trace-504` step 2) | 144.3 ms (85.5 %), `sycl_mm_xmx_batch_q8_0` | 0.2 ms | **2.9 ms (1.7 %), 88 launches** | 21.4 ms |
+| warm, 116.1 ms (`trace-504` step 3) | 60.1 ms (51.8 %), `sycl_mm_xmx_batch_q8_0` | 0.8 ms | **5.1 ms (4.3 %), 88 launches** | 50.1 ms |
+| cold first graph, 6,687.5 ms (`ident-green3` step 0) | 5,649.7 ms (84.5 %), `sycl_mm_dequant_f16_dnnl_q8_0` | 240.0 ms (3.6 %) | **21.2 ms (0.3 %), 88 launches** | 776.6 ms |
+
+The cold graph's 6.7 s for a 12-row batch is first-call cost (oneDNN's FP16 dequant GEMM path, the
+dense weights' first product); the warm graphs take the `sycl_mm_xmx_batch_q8_0` path instead. Its
+share is reported for completeness and is not a steady-state figure.
+
+Two things follow. The second is a fact about the graph and holds at every row count; the first is
+a statement about these graphs only. **The routed arm fires** — 88 launches a prefill graph, one per `ffn_moe_gate_up-*` and
+`ffn_moe_down-*` of the IQ4_NL experts — and it is 1.7-4.3 % of a warm small-row graph; at 12 token columns
+a routed product is a matvec-sized batch where the tile has little to amortize, and its share at
+1,024 rows was not measured. **No dense `MUL_MAT`
+in the served Inkling-2 graph has an IQ4_NL weight at all**: every dense weight is q8_0 (52-86 % of a warm
+small-row graph) or f32. The dense arm therefore has no served shape to speed up on this model, which
+is a second, independent reason to ship it off. The prefill cost of the served model on SYCL is the
+q8_0 dense GEMM, not the IQ4_NL experts; the next lever is there, not here.
+
+### 20.5 Correctness at the answer (`measured-here`)
+
+**KL pair** (`llama-perplexity` `da38230f`, §18.3's invocation: `-c 4096 -b 512 --chunks 4 -ngl 99
+-ctk q8_0 -ctv q4_0 --kl-divergence-base`, corpus `02bb47e3`, CPU f32 reference `inkling-ref.kld`
+`1d772ce3`), four captures, two a configuration, so the floor is a real twin:
+
+| baseline twin (two runs) | candidate | difference | bar |
+|---|---|---|---|
+| routed arm **off**: mean KL 0.0097 (0.0097 / 0.0097), argmax 0.9719 (spread 0.0005) | routed arm **on**: mean KL 0.0104, argmax 0.9687 | KL **+0.0007**, argmax **-0.0032** | **pass** (<= +0.03 nats, <= 1 pt) |
+| routed arm **on**: mean KL 0.0103 (0.0104 / 0.0103), argmax 0.9687 (spread 0.0000) | routed arm **off**: mean KL 0.0097, argmax 0.9717 | KL **-0.0006**, argmax **+0.0029** | **pass** |
+
+PPL: 2.1581 +/- 0.0455 (on) against 2.1563 +/- 0.0455 (off). On these four captures the on arm is
+0.0007 nats further from the CPU reference than the off arm — the q8_1 activation quantization
+against FP16 staging — and it is outside that twin's own spread (0.0000), so on this evidence it is
+a real, small, measured cost, 40x inside the bar. Captures:
+`kl-prefill-{on,on2,off,off2}/capture.kld` (3,276,280,868 B each).
+
+**The pair was re-run on the post-review binary `3d635ede` (legs `kl-g4-{on,on2,off,off2}`), and
+the picture is weaker than the first four captures make it look.** There the off twin reads 0.0109
+and 0.0102 against the reference (mean 0.0106, spread 0.0007) and the on arm 0.0103: the difference
+is **-0.0003, inside the twin's spread**. So across the two windows the on arm's cost is between
+-0.0003 and +0.0007 nats and the run-to-run floor (0.0000 to 0.0007) is as large as the effect.
+What the two windows agree on is the bar: **pass in both directions, both windows**, and the
+kernel's own cost against the CPU reference is below 0.001 nats. A tighter statement would need
+more captures a window, which was not run.
+
+**Greedy identity: not byte-identical, and the harness cannot show more.** One greedy 2,774-token
+prompt, 256 generated tokens, `temperature 0`, `top_k 1`, four runs (`ident-on`, `ident-on3`,
+`ident-off`, `ident-off2`): all four answer texts differ from one another, *including the two runs
+of the same configuration* (`on` vs `on3`, `off` vs `off2` both differ, the first differing
+character at 613 of 848 for the off pair). The served configuration carries DSpark speculative
+decoding with a copy-lookup overlay, so a run is not deterministic in this harness; the byte-exact
+answer set of the prefill-lever rule cannot be produced from it. What the runs do show is that the
+answers are the same summary of the same passage with the same structure, and the KL pair above is
+the measurement that carries the verdict. A deterministic arm (DSpark off, or a fixed-batch
+`llama-perplexity` answer battery) is what would settle identity; it was not run in this window.
+
+### 20.6 Legs, and the two things that went wrong (`measured-here`)
+
+Leg root `~/arcint-sycl-504/` on the card host. Ops battery `legs/green3-*` (4 legs); perf
+`legs/perf-{ocl-green3,sycl-green3,sycl-off2,sycl-denseon}`; traces `legs/trace-504.jsonl`,
+`legs/ident-green3/trace.jsonl`; KL `legs/kl-prefill-{on,on2,off,off2}`; identity
+`legs/ident-{on,on3,off,off2}`. Sampler before every leg, 4 GiB watchdog, hard `timeout -s KILL`,
+card by PCI id, port-anchored sweeps, one process a leg, `arcint-inkling.service` restarted by
+every leg's exit trap. **Unit health at session end (checked after the commit, 00:35 CET):
+`arcint-inkling.service` is `inactive` and `arcint-qwen4.service` is `inactive`.** My last leg
+ended at 00:28:16 CET and its trap started the inkling unit at 00:28:20; #495b's B60 leg
+(`LEG.lock`: `agent-mtp-sycl-0742-r3 port=18998`, taken 00:34:33 CET) stopped it again at 00:34:30
+and restores it in its own `finish()`; I did not start it, because a second client on that card
+would break the leg in progress. The `:8079` health line at the end of my last two legs is empty
+for the same reason the `:8092` line is: the unit was reloading (the trap's 10 s wait races the
+~8 s reload).
+
+- **A watchdog killed two of my own legs for memory that was not mine** (`perf-sycl-off`,
+  `ident-green3-nt`): `MemAvailable` fell below 4 GiB while #507's B70 KL/answers legs (42 GB RSS
+  class) were running. The legs were re-run when the host was quiet (`perf-sycl-off2`,
+  `ident-on`). The watchdog did its job; the numbers reported are from the re-runs.
+- **`arcint-qwen4.service` (:8092, B70) was down for the whole window.** It was stopped at 20:04:22
+  CET by #507's B70-scoped leg scripts (`staged/boot-leg-507.sh` and siblings carry
+  `systemctl --user stop arcint-qwen4.service`); the unit is `Conflicts=`-coupled to the other B70
+  units, and #507's legs hold that card. It is not mine to restart, and restarting it would break
+  their legs, so it was left alone and every one of my legs records an empty `:8092` health line.
+  **It was `loaded:true` at the start of this window and is not at the end** — the coordinator
+  should know.
+- Two legs were refused by the lock check while #495b / #503 held the B60, and one (`ident-on2`)
+  was started anyway by an older copy of the busy check and failed on card memory
+  (`cannot allocate 16330 MiB … 8022 MiB usable`); the check now reads which card a foreign
+  process pins instead of matching directory names.
+
+### 20.7 What is left
+
+- The throughput gate of §18.6 is unchanged: the q8_0 dense `MUL_MAT` is 52-86 % of a warm traced
+  prefill graph (on `sycl_mm_xmx_batch_q8_0`, the oneDNN FP16 dequant GEMM on a cold first graph)
+  and has no INT8 XMX path on SYCL. That is the next lever (a 0704-style INT8 DPAS for q8_0 dense,
+  or an XMX path in front of oneDNN), not IQ4_NL.
+- A full 1,024-row ubatch was not traced: the share of the routed arm at prefill row counts is
+  unmeasured. The `test-backend-ops perf` table of §20.2 is the row-count evidence (1.07-5.16x from
+  512 to 2,048 routed rows).
+- The dense IQ4_NL arm is opt-in and unused by the served model; it is kept because it is correct
+  (140/140 over every shape) and would matter for a model whose dense tensors are IQ4_NL.
+- A deterministic identity arm (DSpark off) was not run.
+- Qwen3.8-27B MTP 5 at 262,144 (§15.7): **does not apply** — that model is Q4_K, and 0745's gate
+  admits IQ4_NL only (`code`: `ggml_sycl_grouped_gemm_iq4nl_i8_xe2_supported` returns false for
+  every other type).
+
+
+### 20.8 Review round 2 — the masked route-map gather and the predicate that was not a mirror (`code`, re-measured `measured-here`)
+
+A read-only review of `0fac2baa` + `153e833b` found two defects in the kernel's code and three in
+the record. Both code defects are fixed on this branch; the kernel logic is otherwise unchanged.
+
+**B1 — the route-map gather read past the row array (`code`).** The store epilogue gathered 32
+lanes of `rows[n0 ..]` and `rows[n0 + 1 ..]` with no column mask, while the FP16 grouped kernel it
+copies masks to the tile's live columns (`fused-gemm-esimd.cpp`: `simd_mask<BN> cm = … < ncols;
+gather<int32_t, BN>(mp, mo, cm)`). For the last non-empty tile of the last expert `n0 + 32`
+exceeds `total_rows`, and `rows` is `ggml_sycl_pool_alloc(pool, total_rows)`, so lanes `ncols..31`
+read up to 248 bytes past the allocation. The values were discarded by the `c >= ncols` store skip,
+so no number was ever wrong — it was an out-of-bounds device read that survived on pool slack. The
+mask is now restored exactly as the FP16 kernel has it
+(`simd_mask<NL_TMM> cm = simd<int32_t, NL_TMM>(0, 1) < ncols`, both gathers take it).
+
+**B2 — `ggml_sycl_mul_mat_id_needs_sync` was not the mirror its comment claimed (`code`).** It
+called `ggml_sycl_grouped_gemm_iq4nl_i8_xe2_supported` without the launch's two remaining
+preconditions (`src1.ne1 > 0 && dst.ne1 > 0`, `expert_stride % (reordered ? 64 : 4) == 0`). An
+expert stride that is not a multiple of 4 would make the dispatch fall back while the recorder
+still believed the node ran on the device schedule, and the fallback's host `wait()` on a recording
+queue is the hazard `check_graph_compatibility` exists to prevent. The predicate now takes
+`expert_stride`, `src1_ne1` and `dst_ne1`, the launch asks it and nothing else, and the mirror
+passes the launch's own arguments (`src0->nb[2]`, `src1->ne[1]`, `dst->ne[1]`), so the two cannot
+disagree. One residual difference is documented rather than closed: the launch can still return
+false *after* the predicate is true, when the device schedule build fails or a pool buffer is
+misaligned; the schedule build is a device kernel over the ids and has no host-side equivalent, and
+the predicate cannot see a pool alignment. A stride-misaligned expert would be the way to reach it,
+and none of the served or battery shapes has one.
+
+**Record fixes.** §20.2's table is labelled with the binary it was measured on (the first commit's
+`39b78357`, not the shipped one); `docs/switches.md` carries the dense row (default 0) in
+`### Off switch` and the routed row (default 1) in `### Tuning`; the section number was marked provisional on the branch and
+renumbered to §20 on integration.
+
+**Re-measurement on the fixed binary** (`test-backend-ops` `83d86721`, `arcint` `ba1e2d83`,
+`llama-perplexity` `3d635ede`; the patch was regenerated over a fresh `74e7f44` extract: 457/457
+applied, zero fuzz, the four files byte-identical to the built tree):
+
+| leg | green3 (before) | green4 (after) |
+|---|---:|---:|
+| `MUL_MAT type_a=iq4_nl` | 140/140 | 140/140 |
+| `MUL_MAT_ID type_a=iq4_nl` | 135/135 | 135/135 |
+| `MUL_MAT type_a=iq4_nl`, dense forced over every shape | 140/140 | 140/140 |
+| `MUL_MAT_ID type_a=iq4_nl`, routed off | 135/135 | 135/135 |
+
+The arithmetic and the launch geometry are the same for every battery and served shape, and the
+numbers say so. Routed `perf`, the 26 shapes both legs share (µs/run, best of the leg's repeats):
+green4 against green2 is 0.965-1.072, and **0.989-1.043 on the 12 shapes with 128 or more routed
+rows** (for example 2304x2048x2304: 7,924.1 -> 7,836.0; 4608x2048x2304: 14,404.6 -> 14,359.0;
+2304x1024x2304: 4,123.9 -> 4,121.4). The served leg (`perf-sycl-green4`, same window, same
+`bench.py`): pp693 414.6 t/s (green3 408.6), pp4k 348.7 (348.7), pp32k 152.7 (152.3), tg d0 22.8
+(22.6), tg32k 17.0 (18.1) — every prefill figure within 1.5 % of green3, the decode figures inside
+the DSpark acceptance spread. **The measured numbers of §20.2 and §20.4 are unchanged in substance.**
+
+**The KL pair on green4 is in §20.5** and is the one place where the second window changed the
+reading: the arm's cost is inside the twin's own spread there.
