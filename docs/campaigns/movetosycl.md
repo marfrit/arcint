@@ -1747,12 +1747,14 @@ is 8 s. The §13.5 DSpark-at-262144 negative is fixed. No GTT eviction.
 ## 19. TQ #512 — Qwen4-35B-A3B SYCL (B70) blockers: the oneDNN determinism mechanism (`0746`), `TOP_K_MASK` (`0747`), `TOP_K` ordered (`0748`), `measured-here`
 
 **Date 2026-12-30. Evidence class `measured-here` unless a row says `code`. Card B70 `8086:e223`
-(PCI `0000:0f:00.0`), the second card of the host `dirac`; the B60 `8086:e211` was not touched.**
+(PCI `0000:0f:00.0`), the second card of the card host; the B60 `8086:e211` was not touched.**
 Branch `feat/qwen4-b70-fixes` off `3b8a61a5`. Numbering note: §18 (TQ #491) is the last section on
 the branch base and §19 was taken by #504/#507 on their branches, so this entry takes the next free
 number, **§19** here (the branch base carries no §19; on the merged `movetosycl` tip the two records
 must be renumbered by the integrator — this record is §19 relative to `3b8a61a5`, and the #504/#507
 records are the ones that carry the same number on their own branches).
+Patch numbering: `0746`, `0747`, `0748` are the branch's own numbers; the integration coordinator
+renumbers on merge (a sibling task's branch carries its own `0746` and another its own `0747`).
 `EXPECTED_PATCHES` is bumped **456 → 459** (three new patches, `0746`, `0747`, `0748`): the four
 lints pass on the record commit (`test_patch_series_order` 4/4 with 1 skip,
 `test_patch_attribution_lint` 20/20, `test_downgrade_check` 7/7, `test_patches_parse` rc=0), and the
@@ -1866,14 +1868,14 @@ comment and `test_mul_mat_id::max_nmse_err`.
 
 Measured in this session, on the B70 (`8086:e223`) with the dedicated lock:
 - the oneDNN shape sweep and determinism mechanism (the tables in §19.1): the standalone probe
-  (`~/arcint-sycl-512/dnn_sweep*.cpp`, `dnn_det_cmp.cpp`, `dnn_perf.cpp`), with and without
+  (the standalone probes in the card host's `arcint-sycl-512/` dir: `dnn_sweep*.cpp`, `dnn_det_cmp.cpp`, `dnn_perf.cpp`), with and without
   `set_deterministic(true)`.
 - the `MOE_GU` nmse against its unfused twin (§19.3).
 - the `DNNL_VERBOSE=1` call inventory of the `-b 512` capture (leg `kl-sycl-512-verbose`).
 
 **What the build did, and the one negative that came out of it.** `llama-perplexity` linked on the
 build host at 07:52 UTC (`sha256 9fcc5e0c…`, 514,650,288 B) and was copied to the card host
-(`~/arcint-sycl-512/bin/llama-perplexity-512`); `test-backend-ops` was still linking when the window
+(card host `arcint-sycl-512/bin/llama-perplexity-512`); `test-backend-ops` was still linking when the window
 closed (08:00 CET). **The tree that binary was built from was incomplete**: the tarball sent at
 07:31 UTC had been taken after an accidental `git checkout` of the worktree had reverted
 `ggml-sycl.cpp`, `gemm.hpp` and `common.hpp` — only the `topk-radix.cpp` part of `0748` was in it.
@@ -1891,10 +1893,70 @@ hashes on the fixed binary (`-b 512` twice, `-b 1024`, decode `-b 1`), the `test
 `TOP_K_MASK` and `TOP_K ordered` batteries, the paired throughput table
 (pp693/pp4k/pp32k/tg d0/tg32k), the KL gate, and the served answers battery (two batteries, same
 rows). The complete 459-patch tree was re-extracted and verified zero-fuzz on a fresh `74e7f44`
-extract (`/home/harcint/src/zf512`, 459/459; also tarballed to
-`~/movetosycl-work/llama-512-final.tgz` on the build host) and is what the next window builds.
+extract (459/459) and tarballed to the build host's `llama-512-final.tgz`; that is what the next
+window builds.
 The `0746` mechanism, the `0747` and `0748` code, the `MOE_GU` disposition and the `switches.md`
 row are complete and linted.
+
+### 19.4a The complete 459-patch tree, built and measured on the B60 (`measured-here`)
+
+The complete tree (the 459-patch series applied zero-fuzz on a fresh `74e7f44` extract) was built
+and the B60 `8086:e211` was used for the ops battery and a served smoke (the B70 was back in
+service and was not touched). Binaries:
+
+| Arm | Binary | sha256 |
+|---|---|---|
+| `test-backend-ops` (459 patches, AOT `bmg-g21`, static, 507,062,568 B) | `test-backend-ops-512` | `94cc0ea0f3b4a05eb6a405ff0addf900ac614c2a2d54b726df79329a8315a794` |
+| `llama-perplexity` (same tree, 514,707,984 B) | `llama-perplexity-512` | `2f39ebaf259e02dd7ab6fee6ea15c4498be29002bf46516f3e8ff892257f7a05` |
+| `arcint` (459 patches, `ARCINT_GIT_SHA=da787da1`, 516,276,736 B) | `arcint-512` | `5f82e65829dc4f48286dd558dba1181c1cad9942813c4b6d0ec23265e5abb972` |
+| `arcint-test` (same tree, 525,075,848 B) | `arcint-test` | `14ead6fd29cc7cf7cfc77a2e4dbaefa2accdb3b1ee5be537ca7a4be08301bb23` |
+| 0708 base `test-backend-ops` (§13's pre-`0709` binary, for the pre-existing proofs) | `tbo-base-0708` | `589ba23062876e3f285e996b2b474e2be21470c7567a67ed4f7a99c7e80d50be` |
+
+The built objects were checked, not just the tree: `nm -C` on the compiled
+`topk-radix.cpp.o` lists `ggml_sycl_top_k_ordered` and `ggml_sycl_top_k_radix`; the compiled
+`topk-mask.cpp.o` exports `ggml_sycl_top_k_mask`; the binary's strings carry
+`GGML_SYCL_DNN_DETERMINISTIC` (the `0746` switch). The tree check in the build script refused to
+build unless `gemm.hpp` had `set_deterministic`, `ggml-sycl.cpp` had `ggml_sycl_top_k_mask` and
+`ggml_sycl_top_k_ordered`.
+
+**The ops battery on the B60 (the fixed binary vs the 0708 base).** Every leg is a fresh
+`test-backend-ops test -b SYCL0 -o <filter>` under `LEG.lock`, a 2 s sampler and a 4 GiB
+`MemAvailable` watchdog; the served Inkling unit stayed up and the card hosted both. The B70 unit
+(:8092) was verified `loaded:true` at the start and the end of every leg.
+
+| filter | fixed 459-patch binary | 0708 base | #507 (§19.4, B70) |
+|---|---:|---:|---:|
+| `TOP_K_MASK` | **38/38**, rc=0 | **0/0** (all 38 "not supported", backend FAIL) | 0/0, 38 declines |
+| `TOP_K,ARGSORT` | **641/641**, rc=0 | **635/641** (6 FAIL) | 635/641, 6 FAIL |
+| `TOPK_QSA,MOE_GU,MOE_LAYER,MOE_REDUCE` | 14/17 (the 3 `MOE_GU` FAILs) | 14/17 | 14/17 |
+| `MUL_MAT -p type_a=q4_K` | 155/155, 54 not supported | — | 155/155, 54 |
+| `MUL_MAT -p type_a=f16` | 385/385, 106 not supported | — | 385/385, 106 |
+| `MUL_MAT -p type_a=q8_0` | **326/328** (2 FAIL), 46 not supported | 326/328 | 326/328, 46 |
+| `MUL_MAT_ID -p type_a=q4_K` | 147/147, 4 not supported | — | 147/147, 4 |
+| `MUL_MAT_ID -p type_a=q5_K` / `q6_K` / `iq4_xs` / `q8_0` | 13/13, 13/13, 30/30, 204/204 | — | 13/13, 13/13, 30/30, 204/204 |
+| `CPY,SET_ROWS,GET_ROWS` | 1302/1302, 496 not supported | — | 1302/1302, 496 |
+| `GATED_DELTA_NET.*` | 135/135, 20 not supported | — | 135/135, 20 |
+
+So: **`TOP_K_MASK` now runs on SYCL and passes 38/38** (the base binary runs 0 cases — the backend
+FAILs for "no test case ran"), and **`TOP_K` ordered now passes 641/641** (the base fails the same
+six ordered cases, matching §19.4's six). No new FAIL class appears with `0746` default on: the
+`MUL_MAT` q8_0 `big=1` NaN pair and the three `MOE_GU` cases are the pre-existing classes.
+
+**One flake, recorded as a negative.** The first `MUL_MAT -p type_a=q8_0` leg on the fixed binary
+gave **325/328** — `MUL_MAT(type_a=q8_0, m=2, n=1, k=2304)` nmse **0.00217** against a 5e-4 bound
+(the case passes at 1e-6..1e-5 in isolation). Four further full batteries (three on the fixed
+binary, one on the base) gave 326/328; eight isolated repeats of the m=2 case on each binary gave
+nmse 4e-7..1.3e-4 with all 2/2 passing (fixed: 8/8; base: 8/8). The one-off 325/328 is not
+reproduced in 16 further runs of that case; it is recorded here rather than dropped.
+
+**The served smoke on the B60 (`measured-here`, leg `smoke-512-inkling`).** The 459-patch
+`arcint` booted the served Inkling-2-Mini config (`--n-ctx 262144 --llama-swa-window
+--prefill-ubatch 1024 --llama-kv q8_0:q4_0` + the DSpark draft) on the B60: healthy in 8 s
+(load line: `... SYCL device level_zero:0, in 7.2 s; 1 lane x 262144 ctx; DSpark drafts up to 7`),
+peak `drm_resident` 23,936 MiB, one generation (`17*23` → `391`, 46 tokens, 84 drafts, 35
+accepted), `/props` `downgrades: []` at boot and after the request, the two `DOWNGRADE src=llama
+op=FLASH_ATTN port=off reason=layer-backend device=SYCL0` lines the #491 gate recorded. The unit
+`arcint-inkling.service` was restored and is `loaded:true`; the B70 unit was not touched.
 
 ### 19.5 Dispositions (evidence class on every row)
 
@@ -1908,16 +1970,28 @@ row are complete and linted.
 | `TOP_K_MASK` has no SYCL case (supports_op declines, count 200 on the served graph); the new kernel mirrors the CPU reference and the OpenCL kernel | `code` (`ggml.c`, `ggml-cpu/ops.cpp`, `kernels/top_k_mask.cl`, new `topk-mask.cpp`) |
 | `ggml_top_k_ordered` was accepted but `op_params[0]` never read (6 FAILs); the new ordered kernel mirrors the CPU total order | `code` (`ggml.c`, `ggml-cpu/ops.cpp`, new `topk-radix.cpp`) |
 | the 459-patch series applies zero-fuzz on a fresh `74e7f44` extract; four lints green | `measured-here` (this session) |
-| the pre-fix red case: a binary built from the incomplete tree (no `set_deterministic`) gives two different `-b 512` captures (`a1c00687…` PPL 3.7854, `53433830…` PPL 3.8013) and the `DNNL_VERBOSE` dump shows no `attr-deterministic` on 2819 matmul calls | `measured-here` (legs `det512`, `vdet`, card host `~/arcint-sycl-512/`) |
+| the pre-fix red case: a binary built from the incomplete tree (no `set_deterministic`) gives two different `-b 512` captures (`a1c00687…` PPL 3.7854, `53433830…` PPL 3.8013) and the `DNNL_VERBOSE` dump shows no `attr-deterministic` on 2819 matmul calls | `measured-here` (legs `det512`, `vdet`, card host `arcint-sycl-512/`) |
 | the green case (byte-identical `-b 512` pair on the fixed 459-patch binary) is **not measured** — the fixed binary was not built before the window closed | `measured-here` (negative, this session) |
+| the complete 459-patch tree builds (`test-backend-ops`, `llama-perplexity`, `arcint`, `arcint-test`) and the built objects carry 0746/0747/0748 (`nm` `ggml_sycl_top_k_ordered`, `ggml_sycl_top_k_mask`, `GGML_SYCL_DNN_DETERMINISTIC` in the binary) | `measured-here` (this session, B60 build host) |
+| `TOP_K_MASK` on SYCL: **38/38 passed, rc=0** on the fixed binary; the 0708 base runs **0/0** (38 not supported) | `measured-here` (leg `tbo-512-topk-mask`, `tbo-base-512-topk-mask`) |
+| `TOP_K,ARGSORT`: **641/641** on the fixed binary; the 0708 base 635/641 (the same 6 ordered FAILs) | `measured-here` (legs `tbo-512-sort`, `tbo-base-512-sort`) |
+| no new FAIL with `0746` default on: MUL_MAT q4_K 155/155, f16 385/385, q8_0 326/328 (= base); MUL_MAT_ID q4_K 147/147, q5_K/q6_K 13/13, iq4_xs 30/30, q8_0 204/204; CPY/SET_ROWS/GET_ROWS 1302/1302; GDN 135/135; TOPK_QSA/MOE_GU/MOE_LAYER/MOE_REDUCE 14/17 (= base) | `measured-here` (legs `tbo-512-*`, `tbo-base-512-*`) |
+| one `MUL_MAT q8_0 m=2,n=1,k=2304` FAIL (nmse 0.00217) seen once in a full battery, not reproduced in 16 further runs (8 isolated per binary, 3 further batteries on the fixed binary and 1 on the base, all 326/328) | `measured-here` (legs `tbo-512-mulmat-q8`, `-b/-c/-d`, `flake-new`, `flake-base`) |
+| the 459-patch `arcint` boots the served Inkling-2 config on the B60: healthy 8 s, 7.2 s load, peak 23,936 MiB, `17*23` → `391`, `/props` `downgrades: []`, unit restored `loaded:true` | `measured-here` (leg `smoke-512-inkling`) |
 
 ### 19.6 What is left (hand-off)
 
-- **Build the complete 459-patch tree** (`~/movetosycl-work/llama-512-final.tgz`, zero-fuzz verified;
-  the 07:52 `llama-perplexity` binary was from an incomplete tree) and run on the B70:
-  the `-b 512` capture twice (byte-identical expected), `-b 1024`, decode `-b 1`, the KL gate
-  (twin baseline), `test-backend-ops -o TOP_K_MASK`, `-o 'TOP_K.*'`, `-o MOE_GU`, the paired
-  throughput table (three interleaved rounds), and the served answers battery twice (same rows).
+Done on the B60 (this session, §19.4a): the complete 459-patch tree built (four binaries), the ops
+battery green on the touched ops (`TOP_K_MASK` 38/38, `TOP_K` ordered 641/641, no new FAIL with
+`0746` on), and the served Inkling-2 smoke. The B70 green leg is now **one short run** when a
+window is granted, with the binaries already built:
+
+- `llama-perplexity-512` (`2f39ebaf…`) on the B70: the `-b 512` capture **twice** (byte-identical
+  expected on the fixed binary — the red case on the incomplete tree differed), `-b 1024`, decode
+  `-b 1`, the KL gate against the OpenCL twin.
+- the paired throughput table (pp693/pp4k/pp32k/tg d0/tg32k, three interleaved rounds against
+  OpenCL 2.0.1-1), with the `0746` price (~2 % of prefill) visible in the pp4k row.
+- the served answers battery twice (same rows) and `test-backend-ops` on the B70 for
+  `TOP_K_MASK`, `TOP_K,ARGSORT`, `MOE_GU` (the B60 rows above stand as the SYCL0 evidence; the
+  B70 leg re-confirms them on the B70 driver).
 - The `MOE_GU` bound contradiction belongs to whoever owns `test_moe_gate_up_swiglu`.
-- The `TOP_K_MASK` and `TOP_K ordered` kernels have no B70 battery run in this window; the code is
-  complete and the lints green.
