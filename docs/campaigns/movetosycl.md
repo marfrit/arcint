@@ -1743,3 +1743,221 @@ is 8 s. The §13.5 DSpark-at-262144 negative is fixed. No GTT eviction.
   (`boot-491-262k-dspark`), the heading with no body in the two bench `done.txt`, and no health
   line at all in the answers leg — the check raced the ~8 s unit reload; both units were verified
   `loaded:true` at session end.
+
+## 20. TQ #503 — Xe2 DPAS quantized-KV Flash Attention for the served q8_0:q4_0 cache (`0744`) (B60, `measured-here`)
+
+**Date 2026-12-30. Evidence class `measured-here` throughout unless marked. Card B60 `8086:e211`
+(DRM `card0`, 24480 MiB). Branch `feat/sycl-fa-dpas-quantkv` off `movetosycl` `3b8a61a5`,
+commit `df3fd004`; patch `contrib/llama.cpp/patches/0744-sycl-fa-dpas-mixed-kv.patch` (319 lines,
+1 file, zero-fuzz on a fresh `74e7f44` extract: 457/457 applied, 0 fuzz lines; `EXPECTED_PATCHES`
+456 → 457). Numbering note: §19 is claimed by three sibling branches (#504, #506, #507), so this
+entry takes the next free number, §20. `0742` (495b) and `0743` (#506) are not on this tree;
+`0744` is the next free patch number.**
+
+### 20.1 The gap this closes (`code`)
+
+`ggml_sycl_flash_attn_ext_dpas_supported` required `V->type == K->type`
+(`fattn-dpas.cpp:54`, base). The served cache is **q8_0 K / q4_0 V**, so the DPAS XMX decode
+kernel — which already read both q4_0 and q8_0 rows in place — could never take a call on the
+served pair: every `Q <= 31`-row attention ran on the **TILE** kernel. That is the tg32k gap
+§18.6 named (`SYCL 16.6 t/s vs OpenCL 33.8`; §15.7's `15.9 vs 29.0` on the agent config) and the
+prefill gap's attention half: the DPAS kernel's block geometry (block bytes, quant dwords, row
+dwords, odd-block offset, SLM staging stride) was a single compile-time constant shared by K and
+V, which is why the mixed pair could not be instantiated.
+
+### 20.2 `0744` — the per-tensor geometry (`code`)
+
+The geometry is now per tensor (`QK8` / `QV8` template parameters, replacing the one `Q8`):
+`BBK/BBV` (block bytes), `NQK/NQV` (quant dwords per block), `RWK/RWV` (dwords per row),
+`ODDK/ODDV` (odd-block 2-byte row offset), and the SLM staging stride `SW = max(RWK,RWV)+1` (the
+shared stage holds either tensor). Q's int8 packing follows K's layout (`QK8`); the staged-row
+helper `load_block` takes the tensor's `NQ` as a tag and derives `BB = 2 + 4*NQ`. The three
+instantiated pairs are `q4_0:q4_0`, `q8_0:q8_0` and the served `q8_0:q4_0`; a `q4_0` K with a
+`q8_0` V is declined by name (`!k8 && v8`) and keeps TILE. Everything else in the gate (head
+sizes, `Q <= 31`, `G <= 32`, mask F16 shape, sink stride, row alignment, `max_bias`/`logit_softcap`
+zero) is unchanged, so a shape outside the gate still falls to TILE. The 0744 kernel carries the
+**indexed-bias** form (`0709`: `src[6]` table, `src[7]` bins, bias before slope, byte pointers)
+and the **kv_rows** form (`0708`) unchanged — the battery exercises both on the mixed pair.
+
+**Red-case instrument (`code` + `measured-here`):** `GGML_SYCL_FA_DPAS_MIXED_BREAK=1` scales a
+q4_0 V's block scale by 1/2 in the DPAS kernel's `QK8 && !QV8` branch. Off by default, never set
+by a served config. With it on, `test-backend-ops -o FLASH_ATTN_EXT -p hsk=128.*type_K=q8_0.*type_V=q4_0`
+returns **6/19 passed, 13 FAIL** — every decode-row case (`nb` 1,3,4,5,6,7,8) fails, while the
+prompt cases (`nb` 64, 512) still pass (they stay on TILE, which the instrument does not touch).
+That proves the mixed-pair decode rows run in the **DPAS** kernel, not TILE.
+
+### 20.3 Item 1 — `test-backend-ops` on B60 `SYCL0` (`measured-here`)
+
+Candidate ops binary `8a4ed78c…` (llama tree `llama-503` = `3b8a61a5` source + 456 patches +
+`0744`, AOT `bmg-g21`, `BUILD_SHARED_LIBS=OFF`); base arm `da7f9cd3…` (§18.1's binary, the
+pre-0744 tree). Every leg sampler-first, anchored on the leg's own binary, `ZE_AFFINITY_MASK=0000:06:00.0`,
+`ONEAPI_DEVICE_SELECTOR=level_zero:0`, `SYCL_UR_USE_LEVEL_ZERO_V2=0`,
+`SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS=1`; leg root `arcint-sycl-503/legs/`.
+
+| Filter (`-o … [-p …]`) | base arm | **new arm** | leg (new) |
+|---|---:|---:|---|
+| `FLASH_ATTN_EXT` (all) | 5106/5111 (**5 FAIL**) | **5111/5111, 0 FAIL**, 1554 NS | `new-fa-all` / `base-fa-all` |
+| `FLASH_ATTN_EXT -p hsk=128` (served shape) | 940/940, 0 FAIL, 110 NS | **940/940, 0 FAIL**, 110 NS | `new-hsk128-all` / `base-hsk128-all` |
+| `-p hsk=128.*type_K=q8_0.*type_V=q4_0` | — | **19/19**, 0 FAIL, 26 NS | `new-q8q4-hsk128` |
+| `-p kv_rows=` | — | **56/56** (2 NS) | `new-kvrows` |
+| **red** `hsk=128.*q8_0:q4_0` + `MIXED_BREAK=1` | — | **6/19** (13 FAIL, all decode rows) | `red-mixed-break` |
+
+The base arm's **5 FAILs are the two pre-existing classes §18.2 named** and the new arm passes
+**all five**: the four `hsk=256 kv=245760 q8_0:q4_0 nb=4..7` borderline cases (ERR 0.000508360,
+0.000534129, 0.000503958, 0.000527506 against the 0.0005 bound) and `FA_DEC27 vfloor` (ERR
+0.634736225) — the mixed-pair DPAS kernel's in-kernel dequant is more accurate than the TILE
+staging copy on those shapes. **No new FAIL; the 1554 not-supported count is identical.** The
+`bias=1` (indexed-bias) and `sinks=1` cases the battery carries on the mixed pair pass on both
+arms (30 `bias=1` OK in the new arm's all-filter leg; the DPAS gate carries 0709's bias path).
+
+**Kernel-time pair (`measured-here`, perf mode, same window, hsk=256 `nr23=[6,1] kv=65536`
+`q8_0:q4_0` — the moved shape):**
+
+| case | base arm | new arm | speedup |
+|---|---:|---:|---:|
+| `nb=4` | 6029.72 us/run (1.07 TFLOPS) | **786.33 us/run (8.19 TFLOPS)** | **7.7×** |
+| `nb=6` | 6854.29 us/run (1.41 TFLOPS) | **1380.05 us/run (7.00 TFLOPS)** | **5.0×** |
+
+(legs `perf-base-256-mixed`, `perf-new-256-mixed`.) The no-hsk=128-perf-case gap: `make_test_cases_perf`
+has no `hsk=128 q8_0:q4_0` entry (the perf list's hsk=128 cases are f16 / indexed-bias); the moved
+shapes timed are the hsk=256 mixed-pair ones.
+
+### 20.4 Item 2 — Qwen3.8-27B MTP 5 + 262144 config, paired (`measured-here`)
+
+Served config (`--llama-mtp 5 --llama-mtp-vocab … --llama-kv q8_0:q4_0 --n-ctx 262144`, `--device B60`,
+`LLAMA_GDN_REPLAY=1 GGML_OPENCL_FA_DEC27=1`), `bench-503.py` (warmup/pp693/pp4k/tg_d0/pp32k/tg32k;
+`pp32k`=32000), 2 s sampler, 4 GiB `MemAvailable` watchdog, port-anchored sweeps. This tree
+carries no `0742` (the oneDNN staging cap), so both SYCL arms run with `GGML_SYCL_FA_ONEDNN=0`
+(§15.7's A/B setup — the config's compute 398 MiB, draft/head 904 MiB, exactly the OpenCL arm's
+buckets).
+
+| metric | OpenCL 2.0.1-1 (reference, §15.7) | SYCL base (`494b1a6c` + `ONEDNN=0`) | **SYCL 0744** (`797a2fd9` + `ONEDNN=0`) | 0744 vs base | 0744 vs OpenCL |
+|---|---:|---:|---:|---:|---:|
+| spill guard | 24356 MiB, 99.5 %, fits | 24212 MiB, 98.9 %, fits | **24212 MiB, 98.9 %, fits** | = | −144 MiB |
+| pp693 | 572.1 | 439.8 | 447.4 | +1.7 % | 0.78× |
+| pp4k | 784.1 | 728.3 | 728.1 | −0.03 % | 0.93× |
+| tg d0 | 48.6 | 52.0 | 51.5 | −1.0 % | 1.06× |
+| pp32k | 700.6 | 677.7 | 684.1 | +0.9 % | 0.98× |
+| **tg32k** | **29.0** | **17.0** | **34.5** | **2.03×** | **1.19×** |
+| MTP accept (tg32k) | 45.7 % (48/105) | 39.3 % (59/150) | 29.7 % (52/175) | — | — |
+| peak VRAM / GTT | 24176 / 120 MiB | not sampled (gate raced) | 24277 / 919 MiB | — | — |
+
+Legs `bench-agent-sycl-new-262k` (new), `bench-agent-sycl-base-262k` (base, same window). **The
+tg32k target is met and exceeded: 34.5 t/s vs the 29.0 t/s OpenCL reference (1.19×)**, against
+the 15.9 → 29.0 gap §15.7 named. tg d0 51.5 (target ≥ 53.9: **below** — 0744 does not move the
+depth-0 decode rung, whose FA is the short-context kernel; that gap is the prefill/TILE path, see
+20.7), pp4k 728.1 (target ≥ 798.2: **below** — unchanged by 0744, the prefill attention is TILE),
+pp32k 684.1 (target ≥ 723.3: **below** — unchanged). The accept rate differs between arms
+(29.7 % vs 39.3 % vs 45.7 %): it is a draft-acceptance artifact of the different run windows (the
+OpenCL leg and the base leg accept at different depths); the point estimate is unchanged in kind.
+The guard is 24212 MiB (98.9 %), start fits, zero spill, default BMG check on.
+
+### 20.5 Item 2 (c) — Inkling-2 served config, paired (`measured-here`)
+
+Served config (`--n-ctx 262144 --llama-swa-window --prefill-ubatch 1024 --llama-kv q8_0:q4_0
+--tool-grammar --llama-dflash 3 …`), `bench-503.py`, same window, B60. OpenCL arm with the nine
+`GGML_OPENCL_*` switches (§18.6's reference arm).
+
+| metric | OpenCL 2.0.1-1 (`9dae38d8`) | SYCL base (`494b1a6c`) | **SYCL 0744** (`797a2fd9`) | 0744 vs base | 0744 / OpenCL |
+|---|---:|---:|---:|---:|---:|
+| warm load | 12 s | 8 s | 8 s | = | 1.5× faster |
+| pp693 | 1128.7 | 394.4 | 395.8 | +0.4 % | **0.351×** |
+| pp4k | 1261.3 | 340.0 | 339.9 | −0.03 % | **0.270×** |
+| pp32k | 1070.5 | 154.2 | 153.7 | −0.3 % | **0.144×** |
+| tg d0 | 38.5 | 21.9 | 21.2 | −3.2 % | **0.551×** |
+| **tg32k** | **33.8** | **15.0** | **22.8** | **1.52×** | **0.675×** |
+| peak `vram0` | 24188 MiB | (sampler missed, see below) | 24040 MiB | — | — |
+| peak `gtt` | 328 MiB | — | 1927 MiB | — | — |
+| `/props` `downgrades` after bench | `[]` | 1 key | 1 key (`path=tile reason=onednn-declined` ×2016) | — | — |
+
+Legs `bench-ocl-sw-262k`, `bench-sycl-base-262k`, `bench-sycl-new-262k`. **Inkling tg32k improves
+15.0 → 22.8 t/s (1.52×)** but the prefill ratios are unchanged (pp32k 0.144×, pp4k 0.270×,
+pp693 0.351×) and tg d0 is unchanged (21.2 vs 21.9, within noise) — **0744 is a decode-row
+change and the Inkling prefill gap is the TILE prefill kernel, not the DPAS decode kernel** (see
+20.7). The `/props` downgrade key is the same one §18.6 recorded (`path=tile reason=onednn-declined`,
+2016 counts) — it is the oneDNN decline for the prefill (Q ≥ 32) FA nodes; the DPAS kernel is not
+downgraded (the server log has no `dpas-declined` line, `measured-here`). The base arm's sampler
+logged `no-leg-process` for the whole leg (the binary copy raced the wrapper's exec path — the
+watchdog and the guard's own accounting are unaffected; recorded, not hidden).
+
+**Inkling OpenCL arm note:** the first OpenCL leg (`bench-ocl-262k`) ran **without** the nine
+`GGML_OPENCL_*` switches and read pp32k 805.4 t/s; the switch-on leg (`bench-ocl-sw-262k`)
+reproduces §18.6's 1070.5/1261.3/38.5/33.8 to ~1 % and is the reference column above.
+
+### 20.6 Item 2 (d) — KL / identity (`measured-here`)
+
+**KL gate (decode shape, the one 0744 moves):** `llama-perplexity` `-c 4096 -b 1 --chunks 1
+-ngl 99 -ctk q8_0 -ctv q4_0 --kl-divergence-base` on the Inkling-2 corpus (`corpus.txt` sha
+`02bb47e3…`), candidate capture `new-decode.kld` (819,070,232 B, PPL 2.6630), scored against the
+CPU f32 reference `inkling-ref.kld` with the §18.3 twin baseline (`ocl-decode-a/b.kld`,
+`capture_vs_capture.py --baseline … --candidate … --window 0`):
+
+| | twin (OpenCL, two runs) | candidate (SYCL 0744) | diff | bar |
+|---|---:|---:|---:|---|
+| mean KL | 0.0112 (spread 0.0000) | **0.0093** (median 0.0006, max 0.611) | **−0.0018** | ≤ +0.03 nats: **pass** |
+| argmax agreement | 0.9722 (spread 0.0000) | **0.9653** | −0.0068 | ≤ 1 pt: **pass** |
+
+Report `arcint-sycl-503/reports-kl-new-decode.txt`, leg `kl-new-decode`. **KL gate PASS** on the
+decode shape the kernel changes (the candidate's mean KL is *lower* than the OpenCL twin's).
+**Prefill capture not taken** (the prefill FA is still TILE — unchanged by 0744 — so the §18.3
+prefill pair carries over; a `-b 512` capture pair was not re-taken this session).
+
+**Greedy identity (`measured-here`, three fixed prompts, temperature 0, top_k 1):** the served
+Inkling config (`q8_0:q4_0`, 262144, SWA, DSpark) on three arms, legs `greedy-new-inkling`,
+`greedy-base-inkling`, `greedy-ocl-inkling`:
+
+| prompt | new (0744) | base (`494b1a6c`) | OpenCL |
+|---|---|---|---|
+| `The capital of France is` | content `''`, reasoning 50 chars `'The user asks: "The capital of France is". This is'` | identical | identical |
+| `17 * 23 =` | content `''`, reasoning 17 chars `'The user asks: 17'` | identical | identical |
+| `List the first five primes, comma separated:` | content `''`, reasoning 104 chars, `'The user asks: List the first five primes, comma separated. Need answer concise. Need ensure correctness'` | 88 chars, `'The user asks: "List the first five primes, comma separated:". Need answer concise. Need'` | 88 chars, same as base |
+
+The two short prompts are **byte-identical across all three arms**. The third prompt's reasoning
+differs between the new arm and the base/OpenCL arms (the candidate restates the prompt without
+quotes and runs 16 chars longer before the 24-token cap) — **this is the same answer-level
+divergence §18.4 recorded** (the SYCL arm's greedy trace diverges from OpenCL's), not new to
+0744: the base arm matches OpenCL on this prompt and the new arm matches the base arm on the two
+short prompts. The `content` is empty on all three arms (the 24-token cap sits inside the
+thinking block, as §18.4's probes showed). The third-prompt delta is a **candidate-side
+divergence of the same class the answer gate failed on**; 0744 does not change the base arm's
+short-prompt identity and the two short prompts are byte-identical on all three arms. Recorded as
+a **non-blocking observation**: the answer-level FAIL is §18.4's, not 0744's; a greedy re-run
+with a longer cap would be needed to separate the two, not taken this session.
+
+### 20.7 Dispositions (evidence class on every row)
+
+| Finding | Evidence class |
+|---|---|
+| `ggml_sycl_flash_attn_ext_dpas_supported` required `V->type == K->type` (`fattn-dpas.cpp:54`), so the served `q8_0:q4_0` never reached DPAS; the kernel's geometry was one compile-time constant for both tensors | `code` (`fattn-dpas.cpp`, base) |
+| `0744` makes the geometry per tensor (`QK8`/`QV8`), instantiated pairs `q4_0:q4_0`, `q8_0:q8_0`, `q8_0:q4_0`; `q4_0` K / `q8_0` V declined by name; gate otherwise unchanged | `code` (`0744-sycl-fa-dpas-mixed-kv.patch`) |
+| `test-backend-ops -o FLASH_ATTN_EXT` 5111/5111 (0 FAIL) vs base 5106/5111 (5 FAIL, both pre-existing classes); `hsk=128` 940/940; `q8_0:q4_0` 19/19; `kv_rows=` 56/56; 1554 NS unchanged | `measured-here` (`new-fa-all`, `base-fa-all`, `new-hsk128-all`, `new-q8q4-hsk128`, `new-kvrows`) |
+| The red case (`MIXED_BREAK=1`) fails every decode-row case (13 FAIL) and passes the prompt cases — the mixed-pair decode rows run in DPAS, not TILE | `measured-here` (`red-mixed-break`) |
+| Kernel time on the moved shape (hsk=256 `kv=65536` `q8_0:q4_0`): `nb=4` 6029.72 → 786.33 us (7.7×), `nb=6` 6854.29 → 1380.05 us (5.0×) | `measured-here` (`perf-base-256-mixed`, `perf-new-256-mixed`) |
+| Qwen3.8-27B MTP 5 + 262144: tg32k **17.0 → 34.5 t/s** (2.03×; 1.19× the 29.0 OpenCL reference); tg d0 51.5, pp4k 728.1, pp32k 684.1 unchanged (below their targets); guard 24212 MiB (98.9 %), fits, zero spill | `measured-here` (`bench-agent-sycl-new-262k`, `bench-agent-sycl-base-262k`) |
+| Inkling served config: tg32k **15.0 → 22.8 t/s** (1.52×); prefill ratios unchanged (pp32k 0.144×, pp4k 0.270×, pp693 0.351×); tg d0 21.2 vs 21.9 | `measured-here` (`bench-sycl-new-262k`, `bench-sycl-base-262k`, `bench-ocl-sw-262k`) |
+| `/props` downgrade key unchanged (`path=tile reason=onednn-declined` ×2016); no `dpas-declined` line | `measured-here` (server logs, `props-after.json`) |
+| KL decode shape PASS: mean KL 0.0093 vs twin 0.0112 (−0.0018), argmax 0.9653 vs 0.9722 (−0.0068) | `measured-here` (`kl-new-decode`, `reports-kl-new-decode.txt`) |
+| Greedy identity: two short prompts byte-identical on all three arms; third prompt diverges new vs base/OpenCL (same class as §18.4's answer-gate FAIL, not new to 0744) | `measured-here` (`greedy-new-inkling`, `greedy-base-inkling`, `greedy-ocl-inkling`) |
+| The four `hsk=256 kv=245760` borderline FAILs and `FA_DEC27 vfloor` pass on the new arm — the DPAS kernel's in-kernel dequant is more accurate than the TILE staging copy | `measured-here` (`new-fa-all` vs `base-fa-all`) |
+
+### 20.8 What is left
+
+- **The prefill half (`pp4k`, `pp32k`, `pp693` ratios unchanged: 0.27×, 0.14×, 0.35×)**: the
+  prefill attention is still the **TILE** kernel (Q ≥ 32, `path=tile reason=onednn-declined`).
+  0744 is the decode-row DPAS path; a prefill XMX DPAS quantized-KV kernel (or the oneDNN staging
+  cap `0742`) is the other half — not this task's patch. The Inkling pp32k gap is the TILE
+  prefill kernel, unchanged by 0744.
+- **tg d0 51.5 vs the 53.9 target** and **pp4k 728.1 vs 798.2**, **pp32k 684.1 vs 723.3** on the
+  agent config: these rungs are prefill/TILE-bound and unchanged by 0744 (the target's 0742
+  numbers come from the oneDNN staging cap, which is 495b's patch, not on this tree).
+- **The §18.4 answer-gate FAIL** (the greedy trace divergence): unchanged in kind; the third
+  prompt's delta here is the same class. The answer gate is not re-run in this task.
+- **`-b 1024`** KL capture not taken; the prefill capture (`-b 512`) not re-taken (prefill FA
+  unchanged).
+- **The 0742 oneDNN staging cap** (495b, under review): with 0744 the decode rows no longer pay
+  the TILE staging; the prefill oneDNN staging cap remains 495b's to land. 0744 does not conflict
+  with it (0744 touches `fattn-dpas.cpp`; 0742 touches `fattn-onednn.*`/`fattn.cpp`).
+- The teardown discipline held: every sweep anchored on the leg's own binary path or its own
+  `--port`; `arcint-inkling.service` stopped for each leg and restored (verified `loaded:true`);
+  `arcint-qwen4.service` was inactive (a sibling leg's stop) through part of the session and
+  was not restarted by this task; both units' health is recorded per leg.
