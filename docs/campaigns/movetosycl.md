@@ -3474,7 +3474,7 @@ is 0.0000.
 | shape | floor (OpenCL twin) | candidate | difference | bar (`<= +0.03 nats`, `<= 1 pt`) |
 |---|---|---|---|---|
 | prefill `-b 512` | mean KL 0.0159, argmax 0.9576 (spread 0.0000), 1367 rows | 0.0153, argmax 0.9576 | **−0.0006**, **+0.0000** | **pass** |
-| decode `-b 1` | mean KL 0.0167, argmax 0.9583 (spread 0.0000), 1367 rows | 0.0164, argmax 0.9605 | **−0.0004**, **+0.0022** | **pass** |
+| decode `-b 1` | mean KL 0.0167, argmax 0.9583 (spread 0.0000), 1367 rows | 0.0164, argmax 0.9605 | **−0.0004**, **+0.0022** | **pass** (the decode candidate is byte-identical to §19.6's capture `ae525286…`, and the twins `697f7882…`/`dc87a60b…` match §19.6's — same bytes, same rows) |
 | prefill `-b 1024` | the same `-b 512` twin (the candidate capture is the same file) | 0.0153, argmax 0.9576 | **−0.0006**, **+0.0000** | **pass** |
 
 The candidate's mean KL is *lower* than the twin on both shapes and its argmax is equal or higher; it
@@ -3493,7 +3493,7 @@ a 4 GiB `MemAvailable` watchdog, anchored on the leg's own binary path. The devi
 | `TOP_K_MASK` | **38/38 passed** | 0 | none |
 | `TOP_K,ARGSORT` | **641/641 passed** | 0 | none — the six `TOP_K ordered=1` FAILs of §19.4 are gone |
 | `MOE_GU` | **0/3 passed** | 0 | the same three: q4_K ERR 5.57e-5, q5_K 4.97e-5, q6_K 5.66e-5 against a **1e-7** bound |
-| `TOPK_QSA,MOE_GU,MOE_LAYER,MOE_REDUCE` | **14/17 passed** | 0 | the same three `MOE_GU` cases (q4_K 5.93e-5, q5_K 5.66e-5, q6_K 4.96e-5) |
+| `TOPK_QSA,MOE_GU,MOE_LAYER,MOE_REDUCE` | **14/17 passed** | 0 | the same three `MOE_GU` cases (q4_K 5.93e-5, q5_K 5.66e-5, q6_K 4.96e-5; the two legs draw different per-run weights, as §23.3's 5.05/5.29/5.36e-5 and the base leg's 4.4–5.5e-5 — all ~500× over the 1e-7 bound) |
 
 So on the B70 driver: `TOP_K_MASK` runs and passes all 38 (the 0708 base ran 0/0 with 38
 "not supported" — §23.4a), `TOP_K` ordered passes all 641 (the base's six FAILs are §19.4's six), and
@@ -3541,8 +3541,9 @@ other rounds), so the sign is consistent and the magnitude is at the noise level
 is stable across the two windows (2136.1/2153.3 pp693, 3109.2/3097.1 pp4k, 2507.7/2496.9 pp32k,
 115.6/115.6 tg d0, 111.4/111.1 tg32k), and the 462-patch SYCL arm improves on every metric:
 0.673→0.720 pp693, 0.793→0.821 pp4k, 0.822→0.865 pp32k, 0.708→0.726 tg d0, 0.638→0.641 tg32k.
-The gain is the `0749` fusion landing at the served level (§24.6: 0 downgrade keys, compute 3269 MiB
-against §19.3's 3878) net of the `0748` attribute. **The §5.4 bar (≤ 5 %) still FAILS** at
+The gain is consistent with the `0749` fusion landing at the served level (§24.6: 0 downgrade keys,
+compute 3269 MiB against §19.3's 3878) net of the `0748` attribute (a cross-window comparison
+across the 456→462-patch delta, not paired). **The §5.4 bar (≤ 5 %) still FAILS** at
 0.64–0.87×.
 
 #### 24.5.1 The three rounds, raw (`measured-here`)
@@ -3578,7 +3579,7 @@ by `lua5.4 pruefstand.lua`, decided by `tests/acceptance/answers.py` (one-sided 
 is empty (all 20 rows, `old 8` on every seed, `new 10` on every seed), and the saved answer
 (`answers/run/answer-answers-515-{a,b}/answer.lua`) is the **same file**, sha256
 `5d0a6becf6367c9440b0460ea305843b253afeb7dafaebac778baacbfacf5cb0`. This is the #507
-non-reproducibility (§19.6: four batteries of the same ten seeds gave four different per-seed
+non-reproducibility (§19.6–§19.7: four batteries of the same ten seeds gave four different per-seed
 vectors with the oneDNN route on; the reproducible configuration scored 3.00) **closed**: the
 candidate now scores 10/10 on every one of ten seeds, twice, byte-identically, and the OpenCL
 reference still scores 8/10 (the two quoted-field cases). Against `CLAUDE.md`'s acceptance-task bar
@@ -3645,7 +3646,8 @@ B70 alone); the card is named in the same line both times: `Intel(R) Arc(TM) Pro
 ### 24.8 What is left (hand-off)
 
 - **Throughput against the §5.4 bar** (0.64–0.87× of OpenCL 2.0.1-1) is the open item, unchanged in
-  kind from §19.5 and now better by 2–5 % relative on every metric with the `0749` fusion on.
+  kind from §19.5 and now better on every metric (+0.5–7 % relative, cross-window: pp693 +7.0 %,
+  pp4k +3.5 %, pp32k +5.2 %, tg d0 +2.5 %, tg32k +0.5 %) with the `0749` fusion on.
 - **MTP at the served context** was not re-measured; the compute buffer is 609 MiB smaller than at
   §19.7's refusal, which is the only term that moved.
 - **The `MOE_GU` bound contradiction** (§23.3) still belongs to whoever owns `test_moe_gate_up_swiglu`.
