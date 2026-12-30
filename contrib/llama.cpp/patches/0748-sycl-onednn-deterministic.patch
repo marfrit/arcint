@@ -1,0 +1,117 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Wed, 30 Dec 2026 06:30:00 +0100
+Subject: [PATCH] sycl: 0748 - oneDNN GEMM: set_deterministic(true) by default (GGML_SYCL_DNN_DETERMINISTIC)
+
+A batched SYCL forward was not run-to-run reproducible with the oneDNN matmul route on:
+four `-b 512` captures of the same Qwen4-35B-A3B forward gave four different files (48 of
+1367 rows change argmax between two runs, and the served greedy answer differs in every
+fresh process). With GGML_SYCL_ENABLE_DNN=0 every capture was byte-identical. Which oneDNN
+call was at fault had not been localised.
+
+It is the oneDNN SYCL matmul's split-K reduction on wide-K shapes. A standalone probe of
+the exact primitive DnnlGemmWrapper::gemm issues (f16/f32/bf16 x same -> f32, column-major
+operands, scratchpad user mode, fpmath_mode f16, B70 8086:e223) shows the same dst bytes
+across repeats for every shape except the ones whose K is large enough to split:
+
+    f16  m=260   n=512 k=8192   diff 127339 of 399360  maxd 1.53e-5
+    f16  m=256   n=512 k=8192   diff 267656 of 393216  maxd 3.05e-5
+    f16  m=260   n=175 k=8192   diff  85611 of 136500  maxd 3.05e-5
+    f16  m=2048  n=175 k=4096   diff 272306 of 1075200 maxd 1.53e-5
+    f32  m=256   n=175 k=2048   diff  82715 of 134400  maxd 1.14e-5
+    f32  m=2048  n=2   k=2048   diff   6277 of 12288   maxd 7.63e-6
+    f32  m=2048  n=4   k=2048   diff  12906 of 24576   maxd 7.63e-6
+    f32  m=2048  n=8   k=2048   diff  29759 of 49152   maxd 1.53e-5
+    f32  m=2048  n=16  k=2048   diff  56345 of 98304   maxd 1.53e-5
+
+and identical (diff 0) for the wide-column shapes (n = 512, 1024). A DNNL_VERBOSE=1 dump of
+the -b 512 capture (2819 matmul calls) lists those wide-K shapes as the bulk of the work:
+397 calls of 1x1x260x8192:1x1x8192x512 (f16), 200 of 1x1x2048x4096:1x1x4096x512 (f16), 80
+of 1x1x260x8192:1x1x8192x175, 40 of 1x1x2048x4096:1x1x4096x175, 40 of
+1x1x256x2048:1x1x2048x175 (f32), 2 of 1x1x260x8192:1x1x8192x169. The reduction order of the
+split-K accumulation is not fixed run to run (the oneDNN library carries a
+`set_deterministic` primitive attribute and a GEMMStrategy::nondeterministic predicate for
+exactly this class of kernel).
+
+The fix is one primitive attribute: primitive_attr.set_deterministic(true) in
+DnnlGemmWrapper::gemm (gemm.hpp), default on, switchable off with the run-time
+GGML_SYCL_DNN_DETERMINISTIC (default 1). The attribute is a no-op for every shape that was
+already deterministic (diff_vs_det0 = 0 on all of them, measured on the B70: f16 m=512
+n=512 k=2048, f16 m=8192 n=512 k=256, f32 m=256 n=512 k=2048, f16 m=2048 n=512 k=512,
+f16 m=64 n=512 k=2048, f16 m=12288 n=512 k=2048, f16 m=8192 n=512 k=2048, bf16 m=512
+n=512 k=2048, bf16 m=128 n=512 k=2048, f16 m=512 n=175 k=2048, f16 m=8192 n=175 k=256,
+f16 m=2048 n=175 k=512, f16 m=64 n=175 k=2048, bf16 m=512 n=2 k=2048, bf16 m=128 n=2
+k=2048, f16 m=8192 n=169 k=256, f16 m=512 n=169 k=2048, f16 m=248320 n=512 k=2048) and
+makes every split-K shape reproducible (diff 0 on all of the list above).
+
+The cost is measured on the B70 per distinct capture shape (100 iterations each, weighted by
+the DNNL_VERBOSE call count): 122.1 ms -> 154.6 ms of matmul time per -b 512 capture, +32.5
+ms (+26.6 % of the matmul time, ~2 % of the capture's 1.7 s prefill). f16 decode shapes are
+unchanged (n=1..8 ratio 0.99-1.02); f32 n=2..8 run +20 % on shapes that were already
+deterministic (ratio 1.20-1.22, absolute 12.1 -> 14.5 us).
+
+Evidence class: code for the mechanism (gemm.hpp primitive_attr; the oneDNN header's
+set_deterministic and its GEMMStrategy::nondeterministic), measured-here for the shape sweep
+and the timing (the standalone oneDNN probe on the B70, this session). The end-to-end
+capture hashes and the ops battery of the built tree are the campaign record's.
+
+Co-Authored-By: pi qwen4-35b-a3b <noreply@example.invalid>
+---
+diff --git a/ggml/src/ggml-sycl/common.hpp b/ggml/src/ggml-sycl/common.hpp
+index 76f8bcd..933419c 100644
+--- a/ggml/src/ggml-sycl/common.hpp
++++ b/ggml/src/ggml-sycl/common.hpp
+@@ -175,6 +175,7 @@ extern int g_ggml_sycl_dev2dev_memcpy;
+ extern int g_ggml_sycl_fa_onednn;
+ extern int g_ggml_sycl_fa_onednn_max_kv;
+ extern int g_ggml_sycl_enable_mkl_fa;
++extern int g_ggml_sycl_dnn_deterministic;
+ extern int g_ggml_sycl_fa_dpas;
+ extern int g_ggml_sycl_memtrace;
+ extern int g_ggml_sycl_memtrace_step;
+diff --git a/ggml/src/ggml-sycl/gemm.hpp b/ggml/src/ggml-sycl/gemm.hpp
+index f6e153c..a332e72 100644
+--- a/ggml/src/ggml-sycl/gemm.hpp
++++ b/ggml/src/ggml-sycl/gemm.hpp
+@@ -62,6 +62,14 @@ public:
+         const auto c_md    = dnnl::memory::desc(c_dims, ct, c_strides);
+         dnnl::primitive_attr primitive_attr;
+         primitive_attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
++        // 0748: oneDNN's SYCL GEMM picks a split-K reduction with atomic float accumulation for
++        // wide-K shapes (the -b 512 Qwen4 capture issues 397 calls of f16 m=260 n=512 k=8192 and
++        // 200 of f16 m=2048 n=512 k=4096), whose summation order varies run to run: two captures
++        // of the same forward differ in 48 of 1367 argmax rows. set_deterministic(true) makes the
++        // library select a deterministic reduction (or a deterministic fallback) for the primitive.
++        if (g_ggml_sycl_dnn_deterministic) {
++            primitive_attr.set_deterministic(true);
++        }
+ 
+ #ifdef GGML_SYCL_F16
+         primitive_attr.set_fpmath_mode(dnnl::fpmath_mode::f16);
+diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
+index 32adf35..70699ce 100644
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -150,6 +150,7 @@ int g_ggml_sycl_fa_tile_debug = 0;
+ int g_ggml_sycl_enable_optimize = 1;
+ int g_ggml_sycl_enable_graph = 0;
+ int g_ggml_sycl_enable_dnn = 1;
++int g_ggml_sycl_dnn_deterministic = 1;
+ int g_ggml_sycl_fa_onednn = 1;
+ int g_ggml_sycl_fa_onednn_max_kv = 0;
+ int g_ggml_sycl_enable_mkl_fa = 1;
+@@ -494,6 +495,7 @@ static void ggml_check_sycl() try {
+         g_ggml_sycl_enable_optimize = ggml_sycl_get_env("GGML_SYCL_ENABLE_OPT", 1);
+         g_ggml_sycl_enable_graph = ggml_sycl_get_env("GGML_SYCL_ENABLE_GRAPH", 0);
+         g_ggml_sycl_enable_dnn = ggml_sycl_get_env("GGML_SYCL_ENABLE_DNN", 1);
++        g_ggml_sycl_dnn_deterministic = ggml_sycl_get_env("GGML_SYCL_DNN_DETERMINISTIC", 1);
+         g_ggml_sycl_fa_onednn = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN", 1);
+         g_ggml_sycl_fa_onednn_max_kv = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN_MAX_KV", 0);
+         g_ggml_sycl_enable_mkl_fa = ggml_sycl_get_env("GGML_SYCL_ENABLE_MKL_FA", 1);
+@@ -634,6 +636,7 @@ static void ggml_check_sycl() try {
+ 
+ #if defined(GGML_SYCL_DNNL)
+         GGML_LOG_INFO("  GGML_SYCL_ENABLE_DNN: %d\n", g_ggml_sycl_enable_dnn);
++        GGML_LOG_INFO("  GGML_SYCL_DNN_DETERMINISTIC: %d\n", g_ggml_sycl_dnn_deterministic);
+         GGML_LOG_INFO("  GGML_SYCL_FA_ONEDNN: %d\n", g_ggml_sycl_fa_onednn);
+ #else
+         GGML_LOG_INFO("  GGML_SYCL_ENABLE_DNN: DNN disabled by compile flag\n");
