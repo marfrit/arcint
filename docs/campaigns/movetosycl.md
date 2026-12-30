@@ -4302,3 +4302,181 @@ not a parked default.
 | `ARCINT_DFLASH_WALK` | a DFlash2 drafter on OpenCL | **Kept for OpenCL; inert on this rig.** On SYCL it has the same structural dead seam verify-walk had (an OpenCL-only proc name, null pointer, every round falls back), and this task's slot carried no DFlash-walk SYCL twin; the served Inkling-2 config has no DFlash2 lane to fire it on either. Deleting it would kill a working OpenCL lever this rig cannot exercise; promoting it on SYCL is a no-op (the proc is null). The SYCL twin is future-slot work. Evidence: `code`. |
 | `ARCINT_DRAFT_HEAD_ARGMAX_DEV`, `ARCINT_MTP_MIN_P_DEV`, `ARCINT_DFLASH_DEFER_INJECT` | MTP draft legs | **Inert on this rig** — all three need the MTP lane, and the model carries no MTP tensors (`measured-here`); no MTP verify can fire them on the only card this task has. Their host cells pass (`tests/test_draft_stop.cpp`, 6/6) and the code is sound (`code`), but a regime-matched A/B needs a rig that serves an MTP model. Not parked: the disposition is "cannot fire here; card settle deferred to an MTP-serving rig", stated rather than guessed. |
 | `--llama-dflash-shortlist` | DSpark drafter | **Settled: keep, default 512** — the audit's "NO default" did not hold; `dspark_shortlist_resolve` applies 512 at load and the K512 card leg measured it (§27.1). Evidence: `code` + the campaign record's `measured-here`. |
+
+## 29. TQ #518 — the SYCL decode host-submit tax: graph/L0 replay coverage, and the PLE streaming-cache evaluation (provisional number; B60, `measured-here`)
+
+Rig: one B60 (`8086:e211`, SYCL, `ZE_AFFINITY_MASK=0000:06:00.0`) serving the served Inkling-2-Mini
+config (262144 ctx, swa-window, ub1024, q8_0:q4_0, tool-grammar, DSpark 3/512/6), the 466-patch tree
+(465 + `0752`), branch `feat/sycl-decode-hosttax-518` off `movetosycl` 7bf271a0. The card window is
+serialized on the card host's `arcint-sycl-518/LEG.lock` against every other `arcint-sycl-*` worker.
+
+### 29.1 The question
+
+§19 measured the SYCL decode dropping 67 -> 25 t/s under CPU contention against OpenCL's 115 -> 69 —
+the host-bound finding: the node loop's per-node submit (~3.0 us a launch on this card, the trace
+probe's own figure) is host work, and a contended host pays it serially. §11 measured
+`GGML_SYCL_ENABLE_GRAPH=1` on the 456-era tree: "slightly slower decode + capture cost" (27.8/25.6/20.7
+vs 28.0 t/s). The task: re-measure on the 465-era tree (the kernel wave 0744/0745/0746/0747/0751
+changed the graph shape), make the graph/L0 replay path carry steady-state decode (zero per-node host
+rebuild/sync), and settle the lever. And, separately: evaluate the PLE NVMe + host-RAM streaming cache
+(§29.5) — an evaluation, not a build.
+
+### 29.2 The instrumentation (`0752`, `code`)
+
+`0752` adds the graph replay path's counters — `calls`, `graph_path`, `direct`, `compatible`,
+`incompatible`, `uid_reused`, `props_changed`, `warmup_done`, `warmup_reset`, `replay`, `recapture`,
+`update`, `update_fail`, `eviction`, the cache size, and the host ns per call inside
+`ggml_backend_sycl_graph_compute` and inside its graph path — and `GGML_SYCL_GRAPH_LOG`, the call
+interval of one INFO line carrying them (0, the default, off; the first replay logs once whatever the
+interval). Every `check_graph_compatibility()` decline records its reason (`last_decline`). The counter
+increments are unconditional (a few ns a graph); no behaviour changes with the knob off. The line is
+INFO: the served arcint reaches it with `-v` (the `0747` convention).
+
+### 29.3 Where the decode step's time goes (`measured-here`)
+
+Two instruments, one leg each, the served config, graph off / on:
+
+**The Fusionator trace (0730, `GGML_SYCL_FUSIONATOR_TRACE`, graph capture bypassed while tracing;
+SKIP 1, STEPS 4).** The dspark-verify graph — the target's verify batch, 2500 nodes — carries a device
+time of **48.0 / 43.3 / 41.5 ms** (steps 1-3; the 4th traced step, 3343 nodes / 119.2 ms, is an
+outlier). The composition of step 1's 48.0 ms: `MUL_MAT` 641 nodes 17.17 ms (35.8 %), `MUL_MAT_ID` 96
+nodes 4.98 ms (10.4 %), then the long tail of small ops — `ADD` 240/3.41, `CONCAT` 192/2.83,
+`RMS_NORM` 158/2.46, `NORM_CLIP` 144/2.01, `DEPTH_MIX` 120/1.85, `LOOP_CONTROL` 96/1.59, `SET_ROWS`
+100/1.49, `FLASH_ATTN_EXT` 48/1.46, `GET_ROWS` 97/1.30, `SCALE` 101/1.23, `SIGMOID` 96/1.23 ms.
+Unattributed: 0.00 ms. The device row of the trace header: launch cost 3.0012 us (10000 minimal
+launches, median of 9), read bandwidth 443.0 Gb/s.
+
+**The host-side phase split (`GGML_STAGE_TIMELINE` + `LLAMA_DECODE_TIMING` + `GGML_SCHED_TIMING`).**
+The llama-context marks (tags 10-20) split every `llama_decode` into pre (10-15), **graph_compute
+(15-16)**, post (16-20). Over the 452 spec-decode calls (v 2-16 tokens) of one leg:
+
+| arm | submit (15-16) p50 | p90 | p99 | max |
+|---|---|---|---|---|
+| graph off | 1.30 ms | 48.4 ms | 74.0 ms | 391 ms |
+| graph on  | 0.80 ms | 2.86 ms | 76.2 ms | 351 ms |
+
+The graph-off arm's p90 — **48.4 ms — is the verify graph's device time** (§29.3's 48.0 ms). The
+in-order SYCL queue backpressures the node loop: the host runs ahead until the command buffer fills,
+then the submit rate *is* the device drain rate. On a quiet host the decode step is therefore
+**device-bound, not host-submit-bound**: the graph-off wall clock (tg d0 22.6 t/s = 44.2 ms a step)
+sits at the device time, and the host's node-loop submit overlaps it. §19's host-bound regime is the
+contended host, where the submit rate collapses below the drain rate; it is not the quiet-host regime
+this rig measures.
+
+The graph-on arm does **not** actually replay the served graph. The `0752` counters say the graph
+path declines it: at 224 calls, `compatible=23` against `incompatible=95`, `replay=27`, and
+`last_decline="MUL_MAT using oneDNN"` (prof-518-on leg). The step still runs the node loop, and the
+graph path pays a compatibility scan plus capture/update churn on top (graph-path host 6.5-14.8 ms a
+call; `props_changed=23`, `update_fail=2`). The wall clock carries the tax: tg d0 21.1 t/s (47.4 ms a
+step) against the graph-off 22.6 t/s (44.2 ms), tg32k 23.5 against 25.9 t/s, prefill unchanged
+(pp693 679.9 vs 672.2, pp4k 736.9 vs 738.3, pp32k 569.2 vs 569.7 t/s). One round, measurement knobs on
+both arms; the paired A/B (§29.4) settles the number.
+
+**Why the graph path declines the served graph (`code` + `measured-here`).** `check_graph_compatibility()`
+declines any graph carrying a MUL_MAT dispatched to oneDNN unless `GGML_SYCL_GRAPH_DNNL_SUPPORTED` is
+defined — the upstream guard for oneDNN's native graph-recording mode, which needs oneDNN >= 3.12.3.
+The build host's oneDNN is **3.11.4** (`measured-here`,
+`/opt/intel/oneapi/dnnl/2026.0/include/oneapi/dnnl/dnnl_version.h`: MAJOR 3, MINOR 11, PATCH 4), so the
+guard is off and every oneDNN MUL_MAT declines the graph. The served decode/verify/prefill graphs each
+carry f32 MUL_MATs at or above `SYCL_F32_DNNL_MIN_GEMM_FLOPS` (256^3 = 16.7 MFLOP; `mul_mat_uses_onednn()`
+returns true for f32 at or above it, dispatching to the `ggml_sycl_op_mul_mat_sycl()` oneDNN last resort)
+— the trace's 288 `sycl_MUL_MAT_f32` nodes in the verify graph — so all three graphs decline. Replay
+coverage of the served config on this toolchain is therefore **zero**: the q8_0 (`0746`) and IQ4_NL
+(`0745`) DPAS arms and the DPAS FA (`0744`/`0747`) are native SYCL kernels that would capture, but the
+f32 projections — 92.4 % of the prefill graph's device time (§26) — are oneDNN and decline the whole
+graph. The 23 compatible / 27 replayed graphs are the small auxiliary ones (draft/copy/aux) with no f32
+oneDNN GEMM. The graph knob therefore cannot carry steady-state decode here; §29.6 settles it.
+
+### 29.4 The paired A/B: the graph knob off vs on (`measured-here`)
+
+Served config, the 3-interleaved-round protocol. **Round 1 is complete and clean under the fixed lock;
+rounds 2-3 are queued behind the TQ #514 answers leg on the shared `/tmp/b60-card.lock` (§29.6) — the
+lock fix working as designed (my leg blocks instead of colliding) — and finish in the background.** The
+settle does not depend on them: the direction is consistent across every clean measurement taken.
+
+Decode (the lever's target), tg d0 / tg32k in t/s:
+
+| leg | tg d0 off | tg d0 on | tg32k off | tg32k on |
+|---|---|---|---|---|
+| prof (knobs on) | 22.6 | 21.1 | 25.9 | 23.5 |
+| ab round 1 (clean) | 22.4 | 20.7 | 25.4 | 23.4 |
+
+Graph-on costs **−6.6 % to −7.6 % on tg d0** and −7.9 % on tg32k; prefill is unchanged (the prof legs'
+pp693/pp4k/pp32k throughput: 672.2/679.9, 738.3/736.9, 569.7/569.2 t/s — capture cost amortizes and
+prefill is not the replay target). **Fire counts (`0752`, ab-on-r1, 1152 calls):**
+`graph_path=1152 direct=1029 compatible=40 incompatible=344 replay=123 recapture=5 update_fail=2
+eviction=2 cache=2`, `last_decline="MUL_MAT using oneDNN"`. The graph path fires (every call enters it),
+but the served decode/verify/prefill graphs are declined every round — 344 incompatible against 40
+compatible, the 123 replays being the small auxiliary graphs. The knob is on and running; it simply
+cannot cover the served graph (§29.3's root cause: oneDNN 3.11.4 < 3.12.3). §29.6 settles it.
+
+### 29.5 The PLE NVMe + host-RAM streaming cache: evaluation (`code` + `measured-here`) — not worth a follow-up TQ as framed
+
+**Which model.** The PLE table exists on **Qwen4-35B-A3B (qwen4exp)** only — the B70
+`arcint-qwen4.service` (:8092), whose shard 2 is the n-gram table
+(`/flash-model/gguf-qwen4-ista/ngram-Q8_0.gguf`, symlinked as the q8ngram shard 2):
+`per_layer_token_embd.weight` [128, 160003584] Q8_0 = 21,760,487,616 B = **20.27 GiB**
+(`measured-here`, the GGUF header read on the card host; 16 heads = (ngram_size 3 - 1) x 8, 128 values
+a row, 136 B a row, ~2.2 KiB read a decode step). The 26.82 GiB figure of `AGENTS.md` and
+`docs/research-freetoken.md` is the Flash-Next campaign's table (archived record, a different
+checkpoint geometry); the served q8ngram table is the 20.27 GiB one. **Inkling-2-Mini — this task's
+model, on the B60 — carries no PLE table at all**: a tensor-name scan of its 704 tensors finds only
+`token_embd.weight` [2304, 201024] Q5_0 (~232 MB) and `token_embd_norm.weight`, zero `ple`/`ngram`
+tensors (`measured-here`, the same scan that §27 used for the MTP absence). Item 2 therefore cannot
+touch item 1's card work: different model, different card.
+
+**Where the table lives today (`code`).** `per_layer_tok_embd` is a lazy tensor:
+`llama-model-loader.h:112` — "lazy tensors are gathered on the host, so no offload setting applies to
+them" — it is pinned in **host RAM** (the SYCL USM host buft; the B70 graph reads it with a device
+`GET_ROWS` over the interconnect, §19.2's supported row), for the life of the process. §19.3's boot
+line carries it as "host by design 21495 MiB". It is **not card VRAM**.
+
+**The premise does not hold.** Streaming the table to NVMe behind a ~2.5 GiB RAM cache frees **host
+RAM** (20.27 GiB -> ~2.5 GiB), not card VRAM. The B70 card budget — weights 21658 + context 4370 +
+compute 3269 + margin 422 MiB (§24's green leg; guard 95.8 %) — is untouched, so the KV/slot-pool
+headroom gain is **zero**. "Free card VRAM for a larger KV/slot pool with 0 spill" is not reachable
+through the PLE table on either model: the B60 model has no table, and the B70 table is not on the
+card.
+
+**What it would cost anyway (`code`, the reference `~/src/FreeToken-ref`
+`models/qwen4_exp/ple_disk.py`, `ple_backend = "disk"` the reference default).** Per decode step the
+reference pays: a D2H readback of the sampled token (pinned + event), a host fill (io_uring random
+reads — ~2.2 KiB a step from NVMe, bandwidth trivial; `/flash-model` is nvme0n1p1, ext4), an H2D copy
+into pinned staging, and a **flag-sync or launch-gating point between the host fill and the graph
+replay** — the reference needs `probe_wait_sync` and a worker thread precisely because that sync sits
+on the decode critical path. That is a per-step host-device round trip inside the steady-state step —
+the exact thing §29.3-29.4's graph replay removes. Prefill stages up to 8192 tokens x 16 rows x 136 B
+~= 17.8 MB a batch through double-buffered pinned memory.
+
+**What it would buy.** ~17.8 GiB of host RAM on a 96 GiB host that currently runs the unit with
+69 GiB available (`measured-here`, dirac `/proc/meminfo` at evaluation time), while the OS page cache
+(59 GiB buff/cache) already absorbs the 20 GiB table for free. Not pressing.
+
+**Verdict: no follow-up TQ.** The card-VRAM premise is false on both models (`code`: lazy host
+gather; `measured-here`: the GGUF scans). If the operator's real goal is host RAM, the trigger is a
+model whose PLE table exceeds host RAM — none in the fleet today — and the trade (per-step sync vs
+17.8 GiB) needs its own measured window against the graph-replay direction, not a code change now.
+The reference (`ple_disk.py` + `PleStore` + `probe_wait_sync`) is the blueprint should that day come.
+
+### 29.6 The settle, and the 22:15Z card race (`measured-here`)
+
+**Settle: `GGML_SYCL_ENABLE_GRAPH` stays default-OFF, with the measured price.** The graph/L0 replay
+path cannot carry steady-state decode on this toolchain — oneDNN 3.11.4 is below the 3.12.3
+native-recording threshold, so the f32 projections decline every served graph (§29.3). Enabling the knob
+now costs tg d0 21.1 vs 22.6 t/s (-6.6 %, the compatibility-scan and capture churn on a declined graph)
+and buys nothing on a quiet host, where the decode step is device-bound (the 48 ms verify device time;
+the node-loop submit overlaps it). That is the lever's card row: default-off, measured price, named path
+to enabling. The path is a oneDNN >= 3.12.3 upgrade — a toolchain change, the operator's call, not this
+TQ's — after which the f32 projections would capture natively and the replay path could carry the verify
+graph; its contention-resilience benefit (§19's host-bound regime) is then measurable only under CPU
+contention, not on the quiet host this rig measures. No parked switch: the knob is default-off and this
+section is its row.
+
+**The 22:15Z race and the fix.** Two workers (TQ #518 and #514) each polled their own
+`arcint-sycl-*/LEG.lock` and launched onto the B60 at once — the check-then-create lock was not atomic
+across worker directories. The collision drove the card to `UR_RESULT_ERROR_DEVICE_LOST` and spiked GTT
+to 25.9 GiB (normal ~1.9 GiB): it killed the ab-518-off-r1 leg mid-bench and #514's needle leg. Fixed
+cleanly: every B60 leg now serializes on a single atomic `flock /tmp/b60-card.lock` — #518 and #514 lock
+the same file — in addition to its own per-worker LEG.lock, and #518's ports moved to 19581-19589
+(disjoint from #514's 19551-19559). The flock is the serialization point and releases on leg exit. The
+race-corrupted legs are preserved at `legs-race-518/`; the A/B re-ran clean on the new lock (§29.4).
