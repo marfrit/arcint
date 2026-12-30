@@ -1968,8 +1968,7 @@ is 8 s. The §13.5 DSpark-at-262144 negative is fixed. No GTT eviction.
 **Date 2026-12-29/30. Evidence class `measured-here` throughout unless a row says `code`. Card B70
 `8086:e223` (PCI `0000:0f:00.0`, Xe2 `bmg-g31`, the second card of the card host; the B60
 `8086:e211` is `0000:06:00.0` and was not touched). Branch `feat/sycl-mvp2e-qwen4` off `3b8a61a5`
-(the integrated `movetosycl` tip). Numbering note: §18 (TQ #491) is the last section on the branch; sibling branches (#504, #506, #503) also wrote a §19 off the same base, so this number is provisional and the coordinator renumbers on integration; §18 (TQ #491) is the last section on the branch
-base, so this entry takes the next free number, **§19**.**
+(the integrated `movetosycl` tip). Numbering note: §18 (TQ #491) is the last section on the branch; sibling branches (#504, #506, #503) also wrote a §19 off the same base `3b8a61a5`, so this entry was written as §19 and keeps §19 on integration (the siblings were renumbered: #504 -> §20, #506 -> §21, #503 -> §22).**
 `EXPECTED_PATCHES` stays **456**: **no patch is added by this task**. The four lints pass on the
 record commit (`test_patch_series_order` 4/4 with 1 skip, `test_patch_attribution_lint` 20/20,
 `test_downgrade_check` 7/7, `test_patches_parse` rc=0 on the 456-patch series — 0 failures, and its
@@ -2659,3 +2658,224 @@ the DSpark acceptance spread. **The measured numbers of §20.2 and §20.4 are un
 
 **The KL pair on green4 is in §20.5** and is the one place where the second window changed the
 reading: the arm's cost is inside the twin's own spread there.
+
+## 21. TQ #506 — the Inkling-2 answer-gate FAIL: isolation, and the fix (B60, `measured-here`)
+
+**Date 2026-12-29/30. Branch `feat/sycl-mvp2e-answers`, base `3b8a61a5` (§18's review commit).
+Card B60 `8086:e211` (DRM `card0`, `ZE_AFFINITY_MASK=0000:06:00.0`). Section number: written as §19 on the branch; siblings took the same number (TQ #504 on
+`feat/sycl-iq4nl-dpas`, TQ #507 on `movetosycl`, TQ #503 on `feat/sycl-fa-dpas-quantkv`), and on
+integration onto `movetosycl` this section was renumbered §19 -> §21 (#507 keeps §19, #504 §20). Evidence class `measured-here` unless a row
+says `code`.**
+
+**VERDICT: the §18.4 answer-quality FAIL is fixed at the sampler and the formal answers gate
+PASSES on the fixed candidate (10/10 against 10/10, one-sided Fisher p = 1.000000).** The
+throughput FAIL of §18.6 is untouched (no kernel is involved). **No llama.cpp patch is added**:
+the defect is in `src/core/sampler.cpp`, so the series stays at 456 patches and
+`EXPECTED_PATCHES` is unchanged.
+
+### 21.1 What §18.4 got wrong, and what the raw trace shows (`measured-here`)
+
+§18.4 attributed the 0/10 to the SYCL arm's greedy trace diverging at character 587 and looping
+inside the think block. The isolation legs keep that divergence (it is real: a near-tie at
+generated token 158, `Ġinput` on SYCL against `Ġfile` on OpenCL), but the raw generation trace
+shows it is **not** why the answer is empty. At the gate's shape (`--cap 4000 --effort none
+--think-budget 1`, greedy) the SYCL arm's raw text is
+
+```
+<|message_model|><|content_thinking|><|end_message|><|message_model|><|content_thinking|>The user wants ...
+```
+
+with **two** `<|content_thinking|>` and **no** `<|content_text|>` (tag counts measured on
+`out/raw-sycl-cap4000.jsonl`: thinking 2, text 0, end_message 1, message_model 2). The served
+think budget of 1 is spent by the block's **opener token**, the forced closer closes an **empty
+first block**, and the model then opens a **second** block that the once-per-turn settle latch
+(`ctx_settled_`) leaves unbounded: 4,000 tokens inside it, `finish=length`, content 0 chars.
+The OpenCL reference writes the same two-block shape at cap 400 (`out/raw-ocl-cap400.jsonl`: the
+same four counts, `finish=length`, content 0 at 400 tokens); at cap 4000 it answers 10/10 only
+because its own unbounded trace happens to close by itself (9,401 reasoning chars, 3,597 tokens,
+content 1,327 chars). The defect is therefore backend-independent, and the 0/10 is what the
+harness's `--think-budget 1` asks for on either backend.
+
+### 21.2 Isolation matrix (`measured-here`; every leg one process, sampler first, port-anchored, seed 101, greedy)
+
+Legs are under `arcint-sycl-506/legs/<label>/` (`header.txt`, `serve.log`, `sampler.log`,
+`reasoning.txt`, `content.txt`); the summary scripts are `cmp506.py` and the per-leg table in
+§21.2's source rows. `cp` is the common prefix of the reasoning trace against the OpenCL leg of
+the same shape; `len` its length in characters. Unless a row says otherwise the leg is the
+unfixed candidate `arcint-491` (`494b1a6c…`) at `think_budget=1`, cap 400, served config.
+
+| Leg | What changed | len | cp | Reading |
+|---|---|---:|---:|---|
+| `red-sycl-cap400` / `red-ocl-cap400` | none (the red pair) | 1318 / 1205 | 587 | the divergence at 587 is the first difference; 158 generated tokens agree |
+| `sycl-seed102-cap400` | seed 102 | 1318 | — | byte-identical to seed 101's SYCL trace (greedy is deterministic) |
+| `sycl-nounitenv-cap4000` | unit `Environment=` dropped | 9396 | 587 | identical to the unit-env leg; the OpenCL switches are inert on SYCL |
+| `sw-nofaonednn` | `GGML_SYCL_FA_ONEDNN=0` | 1318 | 587 | no change: oneDNN FA is not the cause |
+| `sw-nofadpas` | `GGML_SYCL_FA_DPAS=0` | 1318 | 587 | no change |
+| `sw-nodensei8` | `GGML_SYCL_DENSE_I8_DPAS=0` | 1318 | 587 | no change |
+| `sw-nommvqwide` | `GGML_SYCL_MMVQ_WIDE=0` | 1318 | 587 | no change |
+| `sw-nomklfa` | `GGML_SYCL_ENABLE_MKL_FA=0` | 1318 | 587 | no change |
+| `sw-nofuseconv` | `GGML_SYCL_FUSE_CONV_WINDOW=0` | 1318 | 587 | no change |
+| `sw-nodnn` | `GGML_SYCL_ENABLE_DNN=0` | 1555 | 21 | the trace moves far away from OpenCL's — a different arithmetic path, not a fix |
+| `sw-noesimd` | `GGML_SYCL_ENABLE_ESIMD=0` | 1377 | 21 | as above |
+| `sw-nommidesimd` | `GGML_SYCL_MMID_ESIMD=0` | 1377 | 21 | as above |
+| `sw-noxmxesimd` / `sw-noxmxcols` | XMX ESIMD off / `XMX_MAX_COLS=0` | 1387 | 146 | as above |
+| `sycl-nofusion-cap400` | `GGML_SYCL_ENABLE_FUSION=0` | 1209 | 281 | closer to OpenCL, still divergent; the cap-4000 twin did not come up |
+| `sycl-noloopctl-cap400` | `GGML_OPENCL_LOOP_CONTROL=0` (set to 0, not dropped) | 1376 | 281 | no fix; cap 4000: 11,893 reasoning chars, content 0 |
+| `sycl-nodepthmix-cap400` | `GGML_OPENCL_DEPTH_MIX=0` (set to 0, not dropped) | 1242 | 699 | no fix; cap 4000: 12,087 reasoning chars, content 0 |
+| `sycl-nodspark-cap400` (and `nd-*`) | `--llama-dflash*` dropped | 1512 | 21 | DSpark off: the SYCL trace shares only 21 characters with OpenCL's own no-DSpark trace (which is itself 193 characters from its DSpark trace) — the speculative path changes the trace, it does not explain the empty answer |
+| `sycl-nodspark-greedyhost` / `-greedycheck` / `-maskcheck` | `ARCINT_GREEDY_DEVICE=0` / argmax check / `ARCINT_MASK_DEV=1` | 1512 | — | byte-identical to `sycl-nodspark-cap400`: the device greedy/mask paths are not the cause |
+| `sycl-nodspark-ub1-cap400` | `--prefill-ubatch 1` | 1409 | — | prefill batching changes the trace, not the answer |
+| `sycl-kvf16-32k-cap400` | `--llama-kv f16:f16`, `--n-ctx 32768` | 1536 | 21 | KV precision is not the cause (the only f16 leg that ran; the OpenCL leg labelled `kvf16` actually ran `q8_0:q4_0`, so there is no OpenCL f16 counterpart) |
+| `sycl-tb0-cap400` | `think_budget` off | 1351 | — | unbounded: 0 content at cap 400, as expected |
+| `sycl-tb50-cap400` | `think_budget=50` | 182 | 159 | a bounded budget produces content (875 chars) — but the answer is truncated at the cap: **0/10**, and OpenCL's own `tb=50` leg scores 0/10 too (scored from the retained `content.txt` in this session) |
+| `sycl-tb200-cap4000` | `think_budget=200` | 774 | 159 | 10/10 (content 1,170 chars; OpenCL 1,352 chars, 10/10) |
+| `sycl-tb4-cap4000` / `sycl-tb8-cap4000` | `think_budget=4` / `8` | 14 / 22 | 14 / 22 | 10/10, reasoning and content identical to OpenCL at 8; at 4 the content differs by 85 of 1,568 chars (one inserted and one deleted line inside the Lua) and still scores 10/10 |
+| `sycl-tb2-cap4000` | `think_budget=2` (the prediction leg, re-run after a first attempt did not come up) | 3 | — | **10/10, content byte-identical to OpenCL `tb=2`** |
+| `sycl-raw-tb1` / `-tb2` / `-tb4` / `-tb5` | `ARCINT_RAW_TRACE` at `tb=1/2/4/5` | 1318 / 3 / 14 / 16 | — | the generated text itself: at `tb=1` two thinking blocks and no text block; at `tb≥2` one thinking block, then `<|content_text|>` |
+
+**What the matrix rules out and what it says.** No SYCL environment switch makes the candidate
+close the block at the gate's shape, and the switches that move the trace move it *away* from
+OpenCL; the greedy device, mask, DSpark, KV-precision, prefill-batching and fusion paths are each
+ruled out as the cause of the empty answer. The one variable that decides whether there is an
+answer is the **think budget's arithmetic**: 1 gives 0 content, 2 or more gives content, and from
+4 up a 10/10 answer.
+
+### 21.3 The defect and the fix (`code`)
+
+`Sampler::observe()` counted down one per emitted token that lands inside the block, **the opener
+included**. On a block the model opens itself the opener is a marker, not reasoning, so a budget of
+1 spent itself on the marker. Fixed in commit **`bc6d6281`** ("sampler: a thinking budget does not
+spend itself on the block's opener"): `observe()` records the state before the tracker runs and, when
+the **thinking budget** is the limit counted (`ctx_by_think_`), does not spend it on the token that
+opened the block. The **context guard** (`--think-ctx-reserve`, the lane's own
+`n_ctx - prompt_tokens - reserve` arithmetic) is unchanged and still counts every token inside the
+block; the opener still arms, so a budget already at or past 0 forces the closer at the next draw.
+Docs: `docs/switches.md` (`--think-budget N`), `src/core/sampler.h`.
+
+The patch 0743 sketched in the task brief (a comment around the existing
+`if (token == think_close_id_)` in `observe_think_`) was **not** applied: that branch already does
+what the sketch asks for, so the sketch cannot change behaviour, and §21.1 shows the closer does
+fire (into the empty first block).
+
+### 21.4 Red → green (`measured-here`; a test that can fail)
+
+New case `a_think_budget_does_not_spend_itself_on_the_opener` (`tests/test_context_guard.cpp`): a
+model-opened block, `think_budget=1` — opener, one reasoning token, forced closer.
+
+| Tree | Build | Result |
+|---|---|---|
+| red (sampler at `3b8a61a5`) | host `arcint-test` on the build host | **FAIL** — `think_ctx_remaining()` 0 (expected 1), the first reasoning token is the forced closer 5 (expected 2), the next draw is 2 (expected 5); the 5 neighbouring budget cases pass |
+| red | full host suite | 1389 cases, **1 failed** (the new case), 2 skipped |
+| green (sampler at `bc6d6281`) | host `arcint-test` on the build host | 6 `think_budget` cases and 16 `context_guard` cases, 0 failed |
+| green | full host suite | 1389 cases, **0 failed**, 2 skipped (both "not a libllama build") |
+| green | SYCL `arcint-test` `61ba98ed…` on the card host | **1566 cases, 0 failed, 0 skipped**, rc=0 |
+
+The SYCL suite needs its compile-time paths on the card host: `ARCINT_SOURCE_DIR`,
+`ARCINT_LLAMA_SRC_DIR` (incl. `ggml/src`, `models/ggml-vocab-gpt-2.gguf`) and
+`build-506/arcint-test-nanbeige/` were staged from the build host for the run; the five earlier
+runs on the card host that failed or aborted did so on those missing paths alone (the last of them,
+with all paths staged, is the 1566/0/0 row).
+
+### 21.5 The fixed candidate and the re-run gate (`measured-here`)
+
+| Arm | Binary | sha256 |
+|---|---|---|
+| Fixed SYCL `arcint` (456 patches, AOT `bmg-g21`, static) | `arcint-506-arcint` | `4205655cbe0ecc1388c7019650473d006cb2802d5e80238b7dd3730249aaebe7` |
+| Fixed SYCL `arcint-test` | `arcint-506-arcint-test` | `61ba98ed00b1f87f5d00f746919acc627c367b690591dde4b28c3730f946a46b` |
+| Unfixed candidate (§18) | `arcint-491` | `494b1a6c742b2ed6ac86190bf2c1e709b9c93d8da74f00dd5d3a47f0b8bd4687` |
+| OpenCL reference `/usr/bin/arcint` `2.0.1-1` | — | `9dae38d88b514e1b5fcd4fe4443145c954757eb80eead71fbc9eb780c11fec4e` |
+
+Built on the build host in this task's own build tree (`llama-506`, a fresh `74e7f44` extract,
+`apply-series.sh` 456/456; `build-506`, `-j4`, no OOM, lock held and released).
+
+**Seed 101, gate shape, one process per leg** (`arcint-sycl-506/legs/`):
+
+| Leg | Binary | finish | reasoning | content | Score |
+|---|---|---|---:|---:|---|
+| `red-unfixed-tb1-cap4000` | unfixed | length | 9,396 | 0 | 0/10 |
+| `green-fixed-tb1-cap4000` | fixed | stop | 3 | 1,568 | **10/10** |
+| `green-fixed-tb1-cap4000-raw` | fixed + `ARCINT_RAW_TRACE` | stop | 3 | 1,568 | 10/10 |
+
+The fixed arm's raw text is `<|message_model|><|content_thinking|>The<|end_message|><|message_model|><|content_text|>```lua…`
+— **one** thinking block, then the text block — and its reasoning and content are byte-identical to
+the unfixed binary's `tb=2` leg and to OpenCL's `tb=2` leg.
+
+**Formal answers gate** (`answers-leg-506.sh`: `answers_driver.py` + `gate_served.py`, old =
+`/usr/bin/arcint`, new = `arcint-506-env.sh`, seeds 101..110, `--cap 4000 --effort none
+--think-budget 1`, `lua5.4 pruefstand.lua`; harness copies byte-identical to §18's,
+`aufgabe.txt` `233ad0c1…`, `pruefstand.lua` `0a5a21aa…`):
+
+```
+old: 10 runs, 10 perfect (10/10), mean 10.00 of 10 cases a run
+new: 10 runs, 10 perfect (10/10), mean 10.00 of 10 cases a run
+one-sided Fisher: p = 1.000000 (exact 1/1); bar p < 0.05 (exact 1/20)
+ANSWERS PASS (inkling2-mini): 10 run(s) an arm, 10 cases, bar p < 0.05
+```
+
+**What PASS means here:** p = 1.000000 is a saturated null — 10/10 against 10/10 leaves the
+one-sided gate nothing to detect. It can only see a drop in the candidate's perfect runs; it has no
+power to distinguish answer quality, so this verdict reads "not worse", not "equal".
+
+Rows `arcint-sycl-506/answers/run/answers-inkling.tsv`, verdict
+`answers/run/answers-verdict.txt`, driver log `answers/run/driver.log`. §18's FAIL rows
+(`arcint-sycl-491/answers/run/answers-inkling.tsv`) are left as the record of the failed gate.
+
+**Hot kernels: not touched.** The change is host-side sampler code in `src/core/sampler.cpp`; no
+`ggml-sycl` file and no patch is modified, so `test-backend-ops` and the §18.6 throughput legs
+(pp4k / pp32k / tg d0 / tg32k) were **not** re-run and their numbers stand unchanged.
+
+**Patch hygiene.** Series 456 patches, unchanged. On a real worktree under pytest: 32 passed,
+1 failed — `test_patches_parse::test_every_tracked_patch_parses`, which fails on **5 draft**
+patches under `contrib/llama.cpp/drafts/` (`0119-fix-paged-slot-collision`, `0587-dflash-standalone-arenas`,
+`draft-head-on-device-argmax`, `opencl-get-tensor-async`, `opencl-sampled-ids-get-async`;
+"corrupt patch at line N"), last touched 2026-12-21, five commits before this branch's base and
+not touched by this task. The 456 series patches themselves: 0 do not parse. The three other lints
+(`test_patch_series_order`, `test_patch_attribution_lint`, `test_downgrade_check`) pass.
+
+### 21.6 Dispositions (evidence class on every row)
+
+| Finding | Evidence class |
+|---|---|
+| The gate's empty `content` is the think budget of 1 being spent by the block's opener, the closer forced into an empty first block, and an unbounded second block — on both backends | `measured-here` (`out/raw-sycl-cap4000.jsonl`, `out/raw-ocl-cap400.jsonl`, `out/raw-sycl-raw-tb{1,2,4,5}.jsonl`, `legs/sycl-raw-*`) |
+| The trace divergence at character 587 / generated token 158 (`Ġinput` vs `Ġfile`) is real and unaffected by the fix | `measured-here` (`out/seq-ids-*.json`; `red-sycl-cap400` vs `red-ocl-cap400`) |
+| No SYCL environment switch fixes the empty answer; DSpark, greedy-device, mask, KV precision, prefill batching and fusion are each ruled out as its cause | `measured-here` (§21.2 legs) |
+| A budget of ≥ 2 produces content on the unfixed binary, byte-identical to OpenCL at `tb=2`; 10/10 from `tb=4` up (`tb=50` is cut by the 400-token cap and scores 0/10 on both arms) | `measured-here` (`sycl-tb2-cap4000`, `sycl-tb4-cap4000`, `sycl-tb8-cap4000`, `sycl-tb50-cap400`, `sycl-tb200-cap4000`) |
+| The fix is one condition in `Sampler::observe()`; the context guard is unchanged; no kernel and no patch is touched | `code` (`bc6d6281`) |
+| The new unit case fails on the unfixed sampler and passes on the fixed one; full suites 1389/0/2 host and 1566/0/0 SYCL | `measured-here` (§21.4) |
+| **Answers gate PASSES** on the fixed candidate: 10/10 vs 10/10, p = 1.000000 | `measured-here` (`answers/run/answers-inkling.tsv`, `answers-verdict.txt`) |
+| Throughput FAIL of §18.6 stands (0.14–0.58× of OpenCL); not re-measured, no kernel touched | `measured-here` (§18.6), not re-run here |
+| `test_patches_parse` fails on 5 pre-existing draft patches; series 456/456 parse | `measured-here` (pytest on a real worktree; `git apply --numstat`) |
+
+### 21.7 What is left
+
+- **The 0/10 was a gate-harness artefact as much as a defect** (`measured-here`: the raw traces and
+  the `tb` legs of §21.2). `--think-budget 1` asks for a
+  turn whose only reasoning token is the block's own marker, and both backends then run an
+  unbounded second block. The answers driver could carry `think_budget=2`; the serve's default for
+  a thinking-off Inkling turn is a separate question.
+- **The cap-4000 shape hides the defect on OpenCL** (`measured-here`: `out/raw-ocl-cap400.jsonl`
+  against `ocl-cap4000`). At cap 400 OpenCL writes the same two-block
+  trace with empty content; only its longer run closes by itself. A gate that compared the two
+  arms at a cap where both fail the same way would have seen it.
+- **The second-block hole** (`code`: `ctx_settled_` is latched once per turn in `forced_token_`;
+  `measured-here`: the two-block raw trace). After a forced close the model can open another think
+  block, and
+  `ctx_settled_` leaves it unbounded for the rest of the turn. Not fixed here (the fix is the
+  minimal one the gate needs); it is the general form of "a budget is per turn, not per block".
+- **The SYCL/OpenCL trace divergence at token 158 is unexplained** (`measured-here`:
+  `out/seq-ids-*.json`, the `tb=4` pair) and outside this fix: the KL gate passes (§18.3) and the
+  answer gate now passes, but the two backends' greedy traces are not identical, and at `tb=4` the
+  answers differ by 85 of 1,568 characters.
+- **The probe harness's orphan fix is not in this tree** (card-host harness, not in this tree, not
+  verifiable here: `probe.py` is untracked and `git grep PDEATHSIG` finds only this line). The
+  harness on the card host sets `PR_SET_PDEATHSIG` on the server and the sampler, so a `SIGKILL`ed
+  probe cannot leave a card process behind (the orphan of the task's last request was killed by
+  hand); its `answers_driver.py`, also untracked, still stops its server with `terminate()` only.
+- **`arcint-qwen4.service` (:8092) was inactive for the whole session** (`measured-here`: the unit's
+  own status, stopped 20:04:22 CET 2026-12-29 with `status=0/SUCCESS` before this task's legs, and
+  every leg header's health line as "no answer"). It was not touched. `arcint-inkling.service` was
+  restored `loaded:true` after every leg and at the end.
+- **Where the artifacts are** (`measured-here`). Card host: legs `arcint-sycl-506/legs/*`, raw
+  traces `arcint-sycl-506/out/raw-*.jsonl`, gate `arcint-sycl-506/answers/run/`. The build tree's
+  `arcint-src-506`, `llama-506` and `build-506/arcint-test-nanbeige` were staged onto the card host
+  (from the build host, only so the SYCL `arcint-test` can read them at its compile-time paths).
