@@ -1,0 +1,333 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Thu, 31 Dec 2026 18:00:00 +0100
+Subject: [PATCH] sycl: 0752 - the graph replay path's counters and the GGML_SYCL_GRAPH_LOG line
+
+The SYCL graph path (GGML_SYCL_GRAPH, compiled in; the run-time knob
+GGML_SYCL_ENABLE_GRAPH, default off) decides per call whether a graph is
+replayed from an executable command graph or the node loop runs: the key is
+cgraph->nodes[0], the compatibility scan re-runs when the cgraph's uid changes,
+ggml_sycl_graph_update_required() re-records when a node's properties changed,
+and the cache evicts keys unused for GGML_SYCL_GRAPH_EVICTION_TIMEOUT seconds.
+Whether a served decode step lands on the replay, on a re-record, or on the
+node loop was not observable: the path's own logs are GGML_SYCL_DEBUG, which
+shares its flag with the per-op dump, and the counters that would answer it
+(key churn, update churn, warmup resets, the decline reason) did not exist.
+
+The path now counts: calls, graph_path, direct, compatible, incompatible,
+uid_reused, props_changed, warmup_done, warmup_reset, replay, recapture,
+update, update_fail, eviction, the cache's size, and the host ns spent inside
+ggml_backend_sycl_graph_compute (and inside its graph path). GGML_SYCL_GRAPH_LOG
+is the call interval of one GGML_LOG_INFO line carrying them (0, the default,
+off; a leg uses a small interval to resolve one phase); the first replay logs
+once whatever the interval. Every check_graph_compatibility() decline site
+records its reason in g_sycl_graph_incompat_reason, so the line names why a
+graph is not replayed.
+
+The counters increment unconditionally (a few ns a graph); the knob adds the
+two clock reads and the log line. No behaviour changes with the knob off, and
+no kernel, schedule or numeric path is touched.
+
+Evidence class: code. The counters and the line are the decision points of
+ggml_backend_sycl_graph_compute(), ggml_sycl_graph_update_required(),
+check_graph_compatibility() and the cache eviction sweep in common.hpp, one
+increment each; the eviction sweep is the only site outside ggml-sycl.cpp.
+
+Co-Authored-By: pi qwen4-35b-a3b <noreply@example.invalid>
+---
+diff --git a/ggml/src/ggml-sycl/common.hpp b/ggml/src/ggml-sycl/common.hpp
+index 967dc3a..f951b88 100644
+--- a/ggml/src/ggml-sycl/common.hpp
++++ b/ggml/src/ggml-sycl/common.hpp
+@@ -189,6 +189,32 @@ extern int g_ggml_sycl_fa_dpas_prefill;
+ extern int g_ggml_sycl_memtrace;
+ extern int g_ggml_sycl_memtrace_step;
+ extern int g_ggml_sycl_graph_eviction_timeout;
++extern int g_ggml_sycl_graph_log;
++
++// 0752: counters on the graph replay path (measurement). The global is defined in
++// ggml-sycl.cpp; the log line is gated on GGML_SYCL_GRAPH_LOG (a call interval, 0 = off).
++// The counter increments themselves are unconditional (a few ns a graph); only the log
++// line and the two clock reads are behind the knob.
++struct ggml_sycl_graph_stats {
++    uint64_t calls         = 0;   // ggml_backend_sycl_graph_compute calls
++    uint64_t graph_path    = 0;   // calls that entered the capture/replay path
++    uint64_t direct        = 0;   // calls that ran the node loop (knob off, incompatible, warmup)
++    uint64_t compatible    = 0;   // check_graph_compatibility() true, per uid change
++    uint64_t incompatible  = 0;   // check_graph_compatibility() false, per uid change
++    uint64_t uid_reused    = 0;   // update_required()'s uid fast path (no property scan)
++    uint64_t props_changed = 0;   // update_required()'s full scan found a change
++    uint64_t warmup_done   = 0;
++    uint64_t warmup_reset  = 0;
++    uint64_t replay        = 0;   // ext_oneapi_graph launches
++    uint64_t recapture     = 0;   // finalize(): a fresh executable graph
++    uint64_t update        = 0;   // exec_graph->update() calls
++    uint64_t update_fail   = 0;   // update() threw and the graph was re-finalized
++    uint64_t eviction      = 0;   // graph cache evictions (key churn)
++    int64_t  host_ns       = 0;   // host ns inside ggml_backend_sycl_graph_compute (knob on)
++    int64_t  host_ns_graph = 0;   // host ns of the graph path itself (knob on)
++};
++extern ggml_sycl_graph_stats g_sycl_graph_stats;
++extern char g_sycl_graph_incompat_reason[160];
+ 
+ 
+ #define CHECK_TRY_ERROR(expr)                                            \
+@@ -649,6 +675,7 @@ struct ggml_backend_sycl_context {
+             last_graph_eviction_sweep = time_now;
+             for (auto it = sycl_graphs.begin(); it != sycl_graphs.end(); ) {
+                 if (time_now - it->second->last_used_time >= eviction_timeout_us) {
++                    g_sycl_graph_stats.eviction++;   // 0752
+                     it = sycl_graphs.erase(it);
+                 } else {
+                     ++it;
+diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
+index dcea139..eef3ad7 100644
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -229,6 +229,11 @@ int g_ggml_sycl_enable_sparse_fa = 0;
+ int g_ggml_sycl_debug_sparse_fa = 0;
+ int g_ggml_sycl_sparse_fa_margin = 256;
+ int g_ggml_sycl_graph_eviction_timeout = 10;
++// 0752: the graph replay counters and the GGML_SYCL_GRAPH_LOG knob (measurement; see the
++// struct in common.hpp for what each counter names).
++int g_ggml_sycl_graph_log = 0;
++ggml_sycl_graph_stats g_sycl_graph_stats;
++char g_sycl_graph_incompat_reason[160] = "";
+ 
+ #if GGML_SYCL_DNNL
+ // ask oneDNN which matmul it picks for a small f16 problem
+@@ -545,6 +550,7 @@ static void ggml_check_sycl() try {
+             std::clamp(ggml_sycl_get_env("GGML_SYCL_XMX_GLU_MAX_COLS", GGML_SYCL_XMX_GLU_MAX_COLS), 0, GGML_SYCL_XMX_GLU_MAX_COLS);
+         g_ggml_sycl_prioritize_dmmv = ggml_sycl_get_env("GGML_SYCL_PRIORITIZE_DMMV", 0);
+         g_ggml_sycl_graph_eviction_timeout = ggml_sycl_get_env("GGML_SYCL_GRAPH_EVICTION_TIMEOUT", 10);
++        g_ggml_sycl_graph_log = ggml_sycl_get_env("GGML_SYCL_GRAPH_LOG", 0);
+         g_ggml_sycl_xmx_gather_types = ggml_sycl_get_env("GGML_SYCL_XMX_GATHER_TYPES", GGML_SYCL_XMX_GATHER_TYPES_DEFAULT);
+         g_ggml_sycl_mmid_sched = ggml_sycl_get_env("GGML_SYCL_MMID_SCHED", GGML_SYCL_MMID_SCHED_DEVICE) & 3;
+         g_ggml_sycl_xmx_gather_shapes = ggml_sycl_get_env("GGML_SYCL_XMX_GATHER_SHAPES", GGML_SYCL_XMX_GATHER_SHAPES_DEFAULT);
+@@ -682,6 +688,7 @@ static void ggml_check_sycl() try {
+ #ifdef GGML_SYCL_GRAPH
+         GGML_LOG_INFO("  GGML_SYCL_ENABLE_GRAPH: %d\n", g_ggml_sycl_enable_graph);
+         GGML_LOG_INFO("  GGML_SYCL_GRAPH_EVICTION_TIMEOUT: %d\n", g_ggml_sycl_graph_eviction_timeout);
++        GGML_LOG_INFO("  GGML_SYCL_GRAPH_LOG: %d\n", g_ggml_sycl_graph_log);
+ #else
+         GGML_LOG_INFO("  GGML_SYCL_ENABLE_GRAPH: graph disabled by compile flag\n");
+ #endif
+@@ -7923,6 +7930,7 @@ static bool ggml_sycl_graph_update_required(ggml_sycl_graph * graph, ggml_cgraph
+     bool res = false;
+ 
+     if (cgraph->uid != 0 && cgraph->uid == graph->uid) {
++        g_sycl_graph_stats.uid_reused++;   // 0752
+         GGML_SYCL_DEBUG("[SYCL-GRAPH] graph id %" PRIu64 " reused\n", cgraph->uid);
+         GGML_ASSERT((int) graph->node_props.size() == cgraph->n_nodes);
+         return false;
+@@ -7953,6 +7961,9 @@ static bool ggml_sycl_graph_update_required(ggml_sycl_graph * graph, ggml_cgraph
+         }
+     }
+ 
++    if (res) {
++        g_sycl_graph_stats.props_changed++;   // 0752
++    }
+     return res;
+ }
+ 
+@@ -8071,6 +8082,7 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
+     if (ggml_sycl_info().active_device_count > 1) {
+         // A sycl_ex::command_graph object can only be created for a single device
+         GGML_LOG_DEBUG("%s: disabling SYCL graphs due to multiple devices\n", __func__);
++        snprintf(g_sycl_graph_incompat_reason, sizeof(g_sycl_graph_incompat_reason), "multiple devices");   // 0752
+         return false;
+     }
+ 
+@@ -8089,6 +8101,8 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
+         if (!graph_node_is_in_local_device(device_buft, node)) {
+             GGML_LOG_DEBUG("%s: disabling SYCL graphs due to node %s not being device local\n", __func__,
+                            ggml_op_name(node_op));
++            snprintf(g_sycl_graph_incompat_reason, sizeof(g_sycl_graph_incompat_reason),
++                     "node %s not device local", ggml_op_name(node_op));   // 0752
+             return false;
+         }
+ 
+@@ -8108,6 +8122,8 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
+                 if (ggml_sycl_mul_mat_id_needs_sync(ctx, node)) {
+                     GGML_LOG_DEBUG("%s: disabling SYCL graphs due to host wait in %s\n", __func__,
+                                    ggml_op_name(node_op));
++                    snprintf(g_sycl_graph_incompat_reason, sizeof(g_sycl_graph_incompat_reason),
++                             "host wait in %s", ggml_op_name(node_op));   // 0752
+                     return false;
+                 }
+                 break;
+@@ -8116,6 +8132,8 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
+                 if (ggml_sycl_flash_attn_ext_uses_onednn(ctx->device, node)) {
+                     GGML_LOG_DEBUG("%s: disabling SYCL graphs due to %s using oneDNN\n", __func__,
+                                    ggml_op_name(node_op));
++                    snprintf(g_sycl_graph_incompat_reason, sizeof(g_sycl_graph_incompat_reason),
++                             "%s using oneDNN", ggml_op_name(node_op));   // 0752
+                     return false;
+                 }
+ #endif
+@@ -8130,12 +8148,16 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
+                         "oneAPI async memory allocation extension "
+                         "%s\n",
+                         __func__, ggml_op_name(node_op));
++                    snprintf(g_sycl_graph_incompat_reason, sizeof(g_sycl_graph_incompat_reason),
++                             "%s: no async memory allocation extension", ggml_op_name(node_op));   // 0752
+                     return false;
+                 }
+ #ifndef GGML_SYCL_GRAPH_DNNL_SUPPORTED
+                 if (mul_mat_uses_onednn(ctx->device, node)) {
+                     GGML_LOG_DEBUG("%s: disabling SYCL graphs due to %s using oneDNN\n", __func__,
+                                    ggml_op_name(node_op));
++                    snprintf(g_sycl_graph_incompat_reason, sizeof(g_sycl_graph_incompat_reason),
++                             "%s using oneDNN", ggml_op_name(node_op));   // 0752
+                     return false;
+                 }
+ #endif
+@@ -8146,6 +8168,8 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
+                 // these call oneMKL and wait on the host
+                 GGML_LOG_DEBUG("%s: disabling SYCL graphs due to unsupported node type %s\n", __func__,
+                                ggml_op_name(node_op));
++                snprintf(g_sycl_graph_incompat_reason, sizeof(g_sycl_graph_incompat_reason),
++                         "unsupported node type %s", ggml_op_name(node_op));   // 0752
+                 return false;
+         }
+     }
+@@ -8153,6 +8177,13 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
+ }
+ #endif
+ 
++// 0752: host ns for the graph stats (read only with the knob on)
++static int64_t ggml_sycl_graph_now_ns() {
++    return std::chrono::duration_cast<std::chrono::nanoseconds>(
++               std::chrono::steady_clock::now().time_since_epoch())
++        .count();
++}
++
+ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+     auto * sycl_ctx = static_cast<ggml_backend_sycl_context *>(backend->context);
+ 
+@@ -8160,6 +8191,12 @@ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_
+     // ggml_backend_sycl_graph_compute_impl()
+     ggml_sycl_set_main_device(sycl_ctx->device);
+ 
++    // 0752: the replay counters; the knob (GGML_SYCL_GRAPH_LOG) is a call interval and adds
++    // the two clock reads and the log line, nothing else
++    const bool    glog    = g_ggml_sycl_graph_log > 0;
++    const int64_t glog_t0 = glog ? ggml_sycl_graph_now_ns() : 0;
++    g_sycl_graph_stats.calls++;
++
+ #ifdef GGML_SYCL_GRAPH
+     bool              use_sycl_graph = false;
+     ggml_sycl_graph * graph          = nullptr;
+@@ -8175,6 +8212,7 @@ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_
+                 sycl_ctx->graph_compatible = false;
+             }
+         } else {
++            g_sycl_graph_stats.graph_path++;   // 0752
+             graph = sycl_ctx->sycl_graph(ggml_sycl_graph_get_key(cgraph));
+ 
+             // The nodes of a cgraph do not change while its uid does not, so the compatibility scan
+@@ -8182,6 +8220,11 @@ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_
+             if (cgraph->uid == 0 || cgraph->uid != graph->compatible_uid) {
+                 graph->compatible_uid = cgraph->uid;
+                 graph->compatible     = check_graph_compatibility(sycl_ctx, cgraph);
++                if (graph->compatible) {
++                    g_sycl_graph_stats.compatible++;   // 0752
++                } else {
++                    g_sycl_graph_stats.incompatible++;
++                }
+ 
+                 if (sycl_ctx->graph_compatible != graph->compatible) {
+                     if (graph->compatible) {
+@@ -8207,12 +8250,14 @@ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_
+                 graph->warmup_complete = true;
+                 replay_graph = true;
+                 sycl_graph_update_required = true;
++                g_sycl_graph_stats.warmup_done++;   // 0752
+                 GGML_SYCL_DEBUG("[SYCL-GRAPH] warmup complete\n");
+             }
+         } else {
+             // Post-warmup: replay graph while properties remain stable.
+             if (properties_changed) {
+                 graph->warmup_complete = false;
++                g_sycl_graph_stats.warmup_reset++;   // 0752
+                 GGML_SYCL_DEBUG("[SYCL-GRAPH] warmup reset\n");
+             } else {
+                 replay_graph = true;
+@@ -8231,17 +8276,21 @@ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_
+                 model_sycl_graph.end_recording();
+ 
+                 if (!graph->exec_graph || !graph_update_support) {
++                    g_sycl_graph_stats.recapture++;   // 0752
+                     auto exec_graph = graph_update_support ? model_sycl_graph.finalize(sycl_ex::property::graph::updatable{}) :
+                                                              model_sycl_graph.finalize();
+                     graph->exec_graph = std::make_unique<
+                         sycl_ex::command_graph<sycl_ex::graph_state::executable>>(exec_graph);
+                 } else {
+                     try {
++                        g_sycl_graph_stats.update++;   // 0752
+                         graph->exec_graph->update(model_sycl_graph);
+                         GGML_SYCL_DEBUG("[SYCL-GRAPH] update success\n");
+                     } catch (sycl::exception const & e) {
+                         // the executable graph cannot be updated due to violated constraints,
+                         // so finalize the recorded graph again
++                        g_sycl_graph_stats.update_fail++;   // 0752
++                        g_sycl_graph_stats.recapture++;
+                         GGML_SYCL_DEBUG("[SYCL-GRAPH] Exception when updating graph, %s\n", e.what());
+                         auto exec_graph = model_sycl_graph.finalize({sycl_ex::property::graph::updatable{}});
+                         graph->exec_graph = std::make_unique<
+@@ -8251,14 +8300,56 @@ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_
+             }
+ 
+             sycl_ctx->stream()->ext_oneapi_graph(*(graph->exec_graph));
++            g_sycl_graph_stats.replay++;   // 0752
++            if (glog && g_sycl_graph_stats.replay == 1) {
++                GGML_LOG_INFO("sycl-graph: first replay at call %" PRIu64 " (cache %zu graphs)\n",
++                              g_sycl_graph_stats.calls, sycl_ctx->sycl_graphs.size());
++            }
+         } else {
++            g_sycl_graph_stats.direct++;   // 0752
+             ggml_backend_sycl_graph_compute_impl(sycl_ctx, cgraph);
+         }
+     } else
+ #endif
+     {
++        g_sycl_graph_stats.direct++;   // 0752
+         ggml_backend_sycl_graph_compute_impl(sycl_ctx, cgraph);
+     }
++
++    // 0752: the stats line, every GGML_SYCL_GRAPH_LOG calls
++    if (glog) {
++        const int64_t host_ns = ggml_sycl_graph_now_ns() - glog_t0;
++        g_sycl_graph_stats.host_ns += host_ns;
++#ifdef GGML_SYCL_GRAPH
++        if (use_sycl_graph) {
++            g_sycl_graph_stats.host_ns_graph += host_ns;
++        }
++        const size_t cache_n = sycl_ctx->sycl_graphs.size();
++#else
++        const size_t cache_n = 0;
++#endif
++        const uint64_t interval = (uint64_t) g_ggml_sycl_graph_log;
++        if (g_sycl_graph_stats.calls % interval == 0) {
++            const double host_us = (double) g_sycl_graph_stats.host_ns / 1000.0 / (double) g_sycl_graph_stats.calls;
++            const double graph_host_us = g_sycl_graph_stats.graph_path > 0
++                ? (double) g_sycl_graph_stats.host_ns_graph / 1000.0 / (double) g_sycl_graph_stats.graph_path
++                : 0.0;
++            GGML_LOG_INFO("sycl-graph: calls=%" PRIu64 " graph_path=%" PRIu64 " direct=%" PRIu64
++                          " compatible=%" PRIu64 " incompatible=%" PRIu64 " uid_reused=%" PRIu64
++                          " props_changed=%" PRIu64 " warmup_done=%" PRIu64 " warmup_reset=%" PRIu64
++                          " replay=%" PRIu64 " recapture=%" PRIu64 " update=%" PRIu64 " update_fail=%" PRIu64
++                          " eviction=%" PRIu64 " cache=%zu host_us_per_call=%.1f graph_host_us_per_call=%.1f"
++                          " last_decline=\"%s\"\n",
++                          g_sycl_graph_stats.calls, g_sycl_graph_stats.graph_path, g_sycl_graph_stats.direct,
++                          g_sycl_graph_stats.compatible, g_sycl_graph_stats.incompatible,
++                          g_sycl_graph_stats.uid_reused, g_sycl_graph_stats.props_changed,
++                          g_sycl_graph_stats.warmup_done, g_sycl_graph_stats.warmup_reset,
++                          g_sycl_graph_stats.replay, g_sycl_graph_stats.recapture,
++                          g_sycl_graph_stats.update, g_sycl_graph_stats.update_fail,
++                          g_sycl_graph_stats.eviction, cache_n, host_us, graph_host_us,
++                          g_sycl_graph_incompat_reason);
++        }
++    }
+     return GGML_STATUS_SUCCESS;
+ }
+ 
