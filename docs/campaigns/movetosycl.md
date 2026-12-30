@@ -1773,8 +1773,9 @@ the base, untouched here).
 | — | Record | this section, committed on the branch; not pushed |
 
 The root cause of the non-reproducibility was measured (§19.6): the oneDNN route of `ggml-sycl`,
-turned off by one run-time environment variable. **Not run**: `-b 1024` KL, the Fusionator trace
-pair, and MTP at the served context (the spill guard refuses it; §19.7).
+turned off by one run-time environment variable. **Not run**: the Fusionator trace pair, and MTP at
+the served context (the spill guard refuses it; §19.7). `-b 1024` KL was captured after the record
+was first written and is in §19.6.
 
 **The window.** The operator stopped `arcint-qwen4.service` (:8092) for the night and granted a
 dedicated B70 window until 2026-12-30 08:00 CET (`B70-WINDOW-GRANTED`, mode
@@ -1990,7 +1991,20 @@ The OpenCL twin is byte-identical across runs (`ocl-decode-a/b/a2` sha `dc87a60b
 `ocl-prefill/prefill-b` sha `697f7882…`). The red case (`kl-red.py`: 64 of 1367 scored rows replaced
 by a wrong spike) gives mean KL 1.96e38 and argmax 0.9144 → **FAIL**, so the gate can fail. PPL:
 OpenCL decode 3.7762, OpenCL prefill 3.8025, SYCL decode 3.8025, SYCL prefill 3.8044, SYCL prefill
-with the oneDNN route off 3.7816. `-b 1024` was not captured.
+with the oneDNN route off 3.7816.
+
+`-b 1024` (captured after the rest of this section, `queue-507t.sh`; the OpenCL twin pair is the
+`-b 512` one, so this row compares across batch sizes):
+
+| shape | candidate | against the `-b 512` OpenCL twin (0.0159 / 0.9576) | bar |
+|---|---|---|---|
+| `-b 1024`, default | mean KL 0.0158, argmax 0.9539, PPL 3.7802 | −0.0001, **−0.0037** (0.37 pt) | **pass** (1 pt allowed) |
+| `-b 1024`, default, second run | the file differs from the first (`8df26a51…` / `1dcac6e2…`, 1361 of 1367 rows, 47 argmax changes), PPL 3.7978 | — | not a gate row |
+| `-b 1024`, `GGML_SYCL_ENABLE_DNN=0` | mean KL 0.0165, argmax 0.9590, PPL 3.7816 | +0.0006, +0.0015 | **pass** |
+
+With the oneDNN route off the `-b 1024` capture is **byte-identical to the `-b 512` one**
+(`60e76849…`): on that route the batch size does not change a single recorded log-probability, which
+is what a deterministic kernel set looks like and the opposite of what the default route does.
 
 **The finding: the SYCL forward is not reproducible run to run with the oneDNN route on, and is
 with it off.** The decode path (`-b 1`) was byte-identical twice (`ae525286…`). The batched paths
@@ -2048,12 +2062,16 @@ p < 0.05). The gate's own red case (old 10/10 perfect, new 0/10) gives `p = 0.00
 | `answers-qwen4-nodnn-rep` | **default** (same defect) | 0 perfect, 8.00 | 3 perfect, mean 4.40 | 1.000000 | PASS (mislabeled) |
 | `answers-qwen4-dnnoff-a` | `GGML_SYCL_ENABLE_DNN=0` | 0 perfect, 8.00 | **0 perfect, mean 3.00** | 1.000000 | PASS |
 | `answers-qwen4-dnnoff-b` | `GGML_SYCL_ENABLE_DNN=0` | 0 perfect, 8.00 | **0 perfect, mean 3.00** | 1.000000 | PASS |
+| `answers-qwen4-replay-dnnoff` | `LLAMA_GDN_REPLAY=1 GGML_SYCL_ENABLE_DNN=0` on **both** arms (the fixed script; the header records `extra-env`) | 0 perfect, 8.00 | **0 perfect, mean 3.00** | 1.000000 | PASS |
 
 The per-seed vectors show what the mean hides: with the oneDNN route on, four batteries of the same
 ten seeds gave four different SYCL vectors (`3 3 1 0 10 0 0 5 0 10`, `0 0 0 10 1 0 10 1 3 10`,
 `1 1 9 0 10 10 10 9 0 3`, `8 10 3 10 10 3 0 0 0 0`); with it off, two batteries gave
 `3 3 3 3 3 3 3 3 3 3` both times, and the saved answers are byte-identical. The OpenCL arm's vector
-is `8 8 8 8 8 8 8 8 8 8` in all six.
+is `8 8 8 8 8 8 8 8 8 8` in all six. The replay battery (`LLAMA_GDN_REPLAY=1` with the route off, on
+both arms) gives the same `3 3 3 3 3 3 3 3 3 3` and a saved answer whose sha256 is the **same file**
+as the two non-replay ones (`e8455359…`): on this model, with one sequence and no rollback in the
+request, the replay path does not change a single token of the answer.
 
 The gate's question — "are the candidate's perfect runs significantly fewer than the reference's?" —
 is answered **no** in every battery, because the reference never scores a perfect run on this model
@@ -2114,13 +2132,13 @@ Measured with `--llama-mtp 2` (the file's `nextn` block 40):
   for the next SYCL kernel; its cost in tokens per second is not isolated by any measurement here.
 - **MTP at the served context** needs either a smaller `--n-ctx` (the guard's 198,144) or a lighter
   compute/draft accounting on SYCL; an operator decision, with the measured numbers in §19.7.
-- **Not run**: `-b 1024` KL; the Fusionator trace pair (`0730` vs `GGML_OPENCL_FUSIONATOR_TRACE`);
-  the replay (`LLAMA_GDN_REPLAY=1`) on the SYCL arm through the answers driver (the one battery that
-  tried ran it on the OpenCL arm only — `answers-leg.sh` did not pass `LEG_ENV` to the driver at the
-  time; it does now, untested for the replay variable); the `qwen4exp_loop` artifact (not admitted).
+- **Not run**: the Fusionator trace pair (`0730` vs `GGML_OPENCL_FUSIONATOR_TRACE`); the
+  `qwen4exp_loop` artifact (not admitted). The `-b 1024` KL shape and a replay battery on both arms
+  were run after the record was first written and are in §19.6 and §19.7.
 - **Script defect found and fixed in this session**: `answers-leg.sh` did not read `LEG_ENV`, so
   three batteries ran with the default route while labelled otherwise. The fix passes the variables
-  to the driver; the two batteries measured after the fix (`dnnoff-a/b`) are the ones to trust.
+  to the driver; the three batteries measured after the fix (`dnnoff-a`, `dnnoff-b`,
+  `replay-dnnoff`, each with its `extra-env` line in the header) are the ones to trust.
 - **Card host leg root** for every path named above: `arcint-sycl-507/` — `legs/<label>/` (header,
   `server.log` or `run.log`, `sampler.log`, `done.txt`, `bench.txt`, `props.json`), `captures/*.kld`,
   `answers/run/` (rows, verdicts, saved answers), the leg scripts `serve-leg.sh`, `tbo-leg.sh`,
