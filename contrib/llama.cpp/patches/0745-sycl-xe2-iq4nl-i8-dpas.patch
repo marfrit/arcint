@@ -31,7 +31,10 @@ rows, which the activation quantizer has gathered into the int8 surface; the
 store maps each routed row back to its slot and token. A schedule tile's rows
 start at tile.n0 while its surface columns start at tile * 32, so the two are
 kept apart (reading the route map at the surface column walks off the map, which
-is a device fault, not a wrong number). IQ4_NL expert weights are never
+is a device fault, not a wrong number). The route map itself is gathered with a
+mask of the tile's live columns, as the FP16 grouped kernel does: the last tile
+of the last expert has n0 + 32 beyond the row count, and the row array holds
+exactly that many entries, so an unmasked lane reads past the allocation. IQ4_NL expert weights are never
 reordered for MoE, so the grouped path is always the canonical layout; a
 reordered dense weight is read with one transposed 2D block load.
 
@@ -42,8 +45,10 @@ GGML_SYCL_DENSE_IQ4NL_I8_MIN_WEIGHTS (default 4M values). A dense product needs
 N > MMVQ_MAX_BATCH_SIZE, M a multiple of 16, K a multiple of 32, f32 activations
 and destination, contiguous operands, and the Xe2 INT8 XMX combination on the
 device. ggml-ftrace tags the two launches sycl_mm_dense_iq4nl_i8_dpas and
-sycl_mmid_iq4nl_i8_dpas; ggml_sycl_mul_mat_id_needs_sync mirrors the grouped
-gate so graph recording stays enabled.
+sycl_mmid_iq4nl_i8_dpas; ggml_sycl_mul_mat_id_needs_sync asks the same predicate
+the launch asks (ggml_sycl_grouped_gemm_iq4nl_i8_xe2_supported, which takes the
+launch's expert_stride and src1/dst row counts), so it is true for exactly the
+calls the launch refuses and graph recording stays enabled.
 
 The two arms ship with different defaults because they measured differently on
 Arc Pro B60 (8086:e211, measured-here 2026-12-29): the routed arm is 1.07-5.16x
@@ -52,7 +57,8 @@ the FP16 grouped GEMM on the served shapes, so it is on; the dense arm is
 test-backend-ops clean (sha256 bcc2b34d): MUL_MAT type_a=iq4_nl 140/140 at the
 shipped default and 140/140 with the dense arm forced over every shape,
 MUL_MAT_ID type_a=iq4_nl 135/135 with the routed arm on and 135/135 with it
-off, no new FAIL. The red case of the dense battery with the SWAR bit3 argument
+off, no new FAIL; the same battery is clean after the masked route-map gather
+and the predicate change below (sha256 in the commit message). The red case of the dense battery with the SWAR bit3 argument
 order of this kernel's first draft (sha256 a82e4f38) fails 2/140 with ERR 0.0049
 against the 5e-4 bound, so the battery does see this kernel.
 
@@ -74,7 +80,7 @@ index 76f8bcd..77ea084 100644
  // ARC-LAB 0705: record a backend downgrade (logged once per distinct key, counted for /props).
  void ggml_sycl_downgrade(const char * fmt, ...) GGML_ATTRIBUTE_FORMAT(1, 2);
 diff --git a/ggml/src/ggml-sycl/dense-gemm-i8.hpp b/ggml/src/ggml-sycl/dense-gemm-i8.hpp
-index 6035e49..f55a553 100644
+index 6035e49..72a24b9 100644
 --- a/ggml/src/ggml-sycl/dense-gemm-i8.hpp
 +++ b/ggml/src/ggml-sycl/dense-gemm-i8.hpp
 @@ -3,6 +3,7 @@
@@ -85,7 +91,7 @@ index 6035e49..f55a553 100644
  #include "pool.hpp"
  
  // Dense Xe2 INT8 DPAS (u8 x s8 -> int32) online-dequant ESIMD GEMM for Q4_K and Q5_K.
-@@ -14,4 +15,33 @@ bool ggml_sycl_dense_gemm_i8_xe2(ggml_type src0_type, const void * src0, const f
+@@ -14,4 +15,36 @@ bool ggml_sycl_dense_gemm_i8_xe2(ggml_type src0_type, const void * src0, const f
                                   float * dst, int64_t M, int64_t N, int64_t K, bool reordered,
                                   ggml_sycl_pool & pool, dpct::queue_ptr stream);
  
@@ -111,20 +117,23 @@ index 6035e49..f55a553 100644
 +                                         ggml_sycl_pool & pool, dpct::queue_ptr stream);
 +
 +
-+// Everything ggml_sycl_grouped_gemm_iq4nl_i8_xe2 checks before it queues work; queues nothing.
++// Everything ggml_sycl_grouped_gemm_iq4nl_i8_xe2 checks before it queues work; queues nothing. It takes
++// the launch's expert_stride and src1/dst row counts, so it is true for exactly the calls the launch
++// accepts (ggml_sycl_mul_mat_id_needs_sync asks it in place of the launch).
 +// GGML_SYCL_MMID_IQ4NL_I8_DPAS gates the grouped arm (default 1: measured faster on B60),
 +// GGML_SYCL_DENSE_IQ4NL_I8_DPAS the dense one (default 0: measured slower than the FP16 ESIMD GEMM).
 +bool ggml_sycl_grouped_gemm_iq4nl_i8_xe2_supported(ggml_type src0_type, int64_t n_as, int64_t n_ids,
 +                                                   int64_t n_tokens, int64_t M, int64_t K, bool reordered,
++                                                   size_t expert_stride, int64_t src1_ne1, int64_t dst_ne1,
 +                                                   dpct::queue_ptr stream);
 +
  #endif // GGML_SYCL_DENSE_GEMM_I8_HPP
 diff --git a/ggml/src/ggml-sycl/dense-gemm-iq4nl-i8-xe2.cpp b/ggml/src/ggml-sycl/dense-gemm-iq4nl-i8-xe2.cpp
 new file mode 100644
-index 0000000..ba2a49f
+index 0000000..8a44c3d
 --- /dev/null
 +++ b/ggml/src/ggml-sycl/dense-gemm-iq4nl-i8-xe2.cpp
-@@ -0,0 +1,570 @@
+@@ -0,0 +1,577 @@
 +#include "dense-gemm-i8.hpp"
 +
 +#include "fused-gemm-esimd.hpp"
@@ -457,11 +466,14 @@ index 0000000..ba2a49f
 +
 +        if (map) {
 +            // the tile's dst rows, gathered once: a 64-bit modulo per column is emulated, so it is done as
-+            // one 32-bit vector op (as the FP16 grouped kernel does)
++            // one 32-bit vector op (as the FP16 grouped kernel does). The gather is masked to the tile's
++            // live columns: the last tile of the last expert has n0 + NL_TMM > total_rows, and the rows
++            // array holds exactly total_rows entries, so an unmasked lane would read past the allocation.
 +            const int32_t *              mp = (const int32_t *) (map + n0);
 +            const simd<uint32_t, NL_TMM> mo(0, sizeof(mmid_row_mapping));
-+            const simd<int32_t, NL_TMM>  i1 = gather<int32_t, NL_TMM>(mp, mo);
-+            const simd<int32_t, NL_TMM>  i2 = gather<int32_t, NL_TMM>(mp + 1, mo);
++            const simd_mask<NL_TMM>      cm = simd<int32_t, NL_TMM>(0, 1) < ncols;
++            const simd<int32_t, NL_TMM>  i1 = gather<int32_t, NL_TMM>(mp, mo, cm);
++            const simd<int32_t, NL_TMM>  i2 = gather<int32_t, NL_TMM>(mp + 1, mo, cm);
 +            const simd<int32_t, NL_TMM>  r1 = i1 % simd<int32_t, NL_TMM>((int32_t) dst_rows.ne1);
 +#pragma unroll
 +            for (int c = 0; c < NL_TMM; ++c) {
@@ -617,9 +629,12 @@ index 0000000..ba2a49f
 +}
 +
 +// Everything the grouped launch checks before it queues work, as one predicate the graph recorder can
-+// ask (ggml_sycl_mul_mat_id_needs_sync mirrors the launch with it). It queues nothing.
++// ask (ggml_sycl_mul_mat_id_needs_sync mirrors the launch with it). It queues nothing. expert_stride,
++// src1_ne1 and dst_ne1 are the launch's own arguments: the predicate is false for exactly the calls
++// ggml_sycl_grouped_gemm_iq4nl_i8_xe2 returns false for, so the mirror cannot disagree with the launch.
 +bool ggml_sycl_grouped_gemm_iq4nl_i8_xe2_supported(ggml_type src0_type, int64_t n_as, int64_t n_ids,
 +                                                   int64_t n_tokens, int64_t M, int64_t K, bool reordered,
++                                                   size_t expert_stride, int64_t src1_ne1, int64_t dst_ne1,
 +                                                   dpct::queue_ptr stream) {
 +    if (src0_type != GGML_TYPE_IQ4_NL || g_ggml_sycl_mmid_iq4nl_i8_dpas == 0 ||
 +        g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 ||
@@ -628,7 +643,11 @@ index 0000000..ba2a49f
 +        return false;
 +    }
 +    if (n_as <= 0 || n_as > GGML_SYCL_MMID_SCHED_MAX_EXPERTS || n_ids <= 0 || n_tokens <= 0 ||
-+        n_ids > INT32_MAX / n_tokens || M <= 0 || K <= 0 || M > INT_MAX || K > INT_MAX) {
++        n_ids > INT32_MAX / n_tokens || M <= 0 || K <= 0 || M > INT_MAX || K > INT_MAX ||
++        src1_ne1 <= 0 || dst_ne1 <= 0) {
++        return false;
++    }
++    if (expert_stride != 0 && expert_stride % (reordered ? 64 : 4) != 0) {
 +        return false;
 +    }
 +    if (!iq4nl_i8_shape_ok(M, K, reordered)) {
@@ -650,11 +669,8 @@ index 0000000..ba2a49f
 +                                         const int32_t * ids_dev, size_t ids_token_stride, int64_t n_as,
 +                                         int64_t n_ids, int64_t n_tokens, int64_t M, int64_t K, bool reordered,
 +                                         ggml_sycl_pool & pool, dpct::queue_ptr stream) {
-+    if (src1.ne1 <= 0 || dst.ne1 <= 0 ||
-+        !ggml_sycl_grouped_gemm_iq4nl_i8_xe2_supported(src0_type, n_as, n_ids, n_tokens, M, K, reordered, stream)) {
-+        return false;
-+    }
-+    if (expert_stride != 0 && expert_stride % (reordered ? 64 : 4) != 0) {
++    if (!ggml_sycl_grouped_gemm_iq4nl_i8_xe2_supported(src0_type, n_as, n_ids, n_tokens, M, K, reordered,
++                                                       expert_stride, src1.ne1, dst.ne1, stream)) {
 +        return false;
 +    }
 +
@@ -683,7 +699,7 @@ index 0000000..ba2a49f
 +}
 +
 +bool ggml_sycl_grouped_gemm_iq4nl_i8_xe2_supported(ggml_type, int64_t, int64_t, int64_t, int64_t, int64_t, bool,
-+                                                   dpct::queue_ptr) {
++                                                   size_t, int64_t, int64_t, dpct::queue_ptr) {
 +    return false;
 +}
 +
@@ -696,7 +712,7 @@ index 0000000..ba2a49f
 +
 +#endif
 diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
-index 32adf35..37fea1b 100644
+index 32adf35..b0c391e 100644
 --- a/ggml/src/ggml-sycl/ggml-sycl.cpp
 +++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
 @@ -168,6 +168,12 @@ int g_ggml_sycl_dense_esimd_kranges = -1;
@@ -797,13 +813,14 @@ index 32adf35..37fea1b 100644
      if (ggml_sycl_mul_mat_id_device_sched_eligible(dst)) {
          if (g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F32 &&
              ggml_sycl_xmx_gather_type_enabled(src0->type)) {
-@@ -7914,6 +7977,12 @@ static bool ggml_sycl_mul_mat_id_needs_sync(ggml_backend_sycl_context * ctx, con
+@@ -7914,6 +7977,13 @@ static bool ggml_sycl_mul_mat_id_needs_sync(ggml_backend_sycl_context * ctx, con
          return reordered ? !ggml_sycl_mul_mat_vec_q_id_reorder_supports_type(src0->type) :
                             !ggml_sycl_mul_mat_vec_q_id_supports_type(src0->type);
      }
 +    if (src0->type == GGML_TYPE_IQ4_NL && ggml_sycl_mul_mat_id_device_sched_eligible(dst) &&
 +        ggml_sycl_grouped_gemm_iq4nl_i8_xe2_supported(src0->type, src0->ne[2], ids->ne[0], ids->ne[1],
-+                                                      src0->ne[1], src0->ne[0], reordered, ctx->stream())) {
++                                                      src0->ne[1], src0->ne[0], reordered, src0->nb[2],
++                                                      src1->ne[1], dst->ne[1], ctx->stream())) {
 +        // 0745 runs on the device schedule and never reorders: no host wait
 +        return false;
 +    }
