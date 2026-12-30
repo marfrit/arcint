@@ -32,7 +32,12 @@ F32), the same split the OpenCL kernel (kernels/top_k_mask.cl) uses.
 
 supports_op gains the case (mask and top_k present, dst type F16/F32 and equal to the
 mask's, both rows' nb[0] == type_size, top_k I32, score F32 or null, blocks and extra I32
-or null); compute_forward dispatches GGML_OP_TOP_K_MASK to ggml_sycl_top_k_mask.
+or null); compute_forward dispatches GGML_OP_TOP_K_MASK to ggml_sycl_top_k_mask. The gate
+also requires the shapes the contract guarantees, because the kernel broadcasts only the
+mask row (modulo mask->ne[1..3]) and indexes top_k/score/extra at the full dst coordinates:
+the mask's ne[1..3] divide the destination's, top_k/score/extra carry the destination's
+ne[1..3], and blocks' ne[2..3] are 1 - a mismatch is a clean decline to the CPU, not an
+out-of-bounds read.
 
 Evidence class: code for the contract and the kernel (ggml.c ggml_top_k_mask, ggml-cpu/ops.cpp
 ggml_compute_forward_top_k_mask, ggml-sycl.cpp's supports_op and compute_forward). The
@@ -42,7 +47,7 @@ B70 are the campaign record's.
 Co-Authored-By: pi qwen4-35b-a3b <noreply@example.invalid>
 ---
 diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
-index 70699ce..88c16bf 100644
+index 70699ce..d4805a2 100644
 --- a/ggml/src/ggml-sycl/ggml-sycl.cpp
 +++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
 @@ -77,6 +77,7 @@ thread_local const char * g_sycl_ftrace_kernel = nullptr;
@@ -63,21 +68,38 @@ index 70699ce..88c16bf 100644
          case GGML_OP_TIMESTEP_EMBEDDING:
              ggml_sycl_op_timestep_embedding(ctx, dst);
              break;
-@@ -8813,6 +8817,24 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+@@ -8813,6 +8817,41 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                  ggml_is_contiguous(src0) &&
                  k > 0 && k <= src0->ne[0];
          }
 +        case GGML_OP_TOP_K_MASK: {
 +            // 0747: the op contract is ggml_top_k_mask (ggml.c) and the CPU reference
-+            // ggml_compute_forward_top_k_mask (ggml-cpu/ops.cpp)
++            // ggml_compute_forward_top_k_mask (ggml-cpu/ops.cpp). The kernel broadcasts only the
++            // mask row (modulo mask->ne[1..3]) and indexes top_k/score/extra at the full dst
++            // coordinates, so the gate requires the shapes the contract guarantees: the mask
++            // divides the destination, and top_k/score/extra carry the destination's ne[1..3].
 +            const ggml_tensor * mask   = op->src[0];
 +            const ggml_tensor * top_k  = op->src[1];
 +            const ggml_tensor * score  = op->src[2];
 +            const ggml_tensor * blocks = op->src[3];
 +            const ggml_tensor * extra  = op->src[4];
-+            return mask && top_k &&
++            if (!mask || !top_k) {
++                return false;
++            }
++            const bool rows_ok =
++                mask->ne[1] > 0 && mask->ne[2] > 0 && mask->ne[3] > 0 &&
++                op->ne[1] % mask->ne[1] == 0 && op->ne[2] % mask->ne[2] == 0 && op->ne[3] % mask->ne[3] == 0;
++            const bool top_k_ok =
++                top_k->ne[1] == op->ne[1] && top_k->ne[2] == op->ne[2] && top_k->ne[3] == op->ne[3];
++            const bool score_ok = !score ||
++                (score->ne[1] == op->ne[1] && score->ne[2] == op->ne[2] && score->ne[3] == op->ne[3]);
++            const bool extra_ok = !extra ||
++                (extra->ne[1] == op->ne[1] && extra->ne[2] == op->ne[2] && extra->ne[3] == op->ne[3]);
++            const bool blocks_ok = !blocks || (blocks->ne[2] == 1 && blocks->ne[3] == 1);
++            return rows_ok && top_k_ok && score_ok && extra_ok && blocks_ok &&
 +                (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32) &&
 +                op->type == mask->type &&
++                op->ne[0] == mask->ne[0] &&
 +                mask->nb[0] == ggml_type_size(mask->type) &&
 +                op->nb[0] == ggml_type_size(op->type) &&
 +                top_k->type == GGML_TYPE_I32 &&

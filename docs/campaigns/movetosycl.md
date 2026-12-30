@@ -1747,14 +1747,15 @@ is 8 s. The §13.5 DSpark-at-262144 negative is fixed. No GTT eviction.
 ## 19. TQ #512 — Qwen4-35B-A3B SYCL (B70) blockers: the oneDNN determinism mechanism (`0746`), `TOP_K_MASK` (`0747`), `TOP_K` ordered (`0748`), `measured-here`
 
 **Date 2026-12-30. Evidence class `measured-here` unless a row says `code`. Card B70 `8086:e223`
-(PCI `0000:0f:00.0`), the second card of the card host; the B60 `8086:e211` was not touched.**
-Branch `feat/qwen4-b70-fixes` off `3b8a61a5`. Numbering note: §18 (TQ #491) is the last section on
-the branch base and §19 was taken by #504/#507 on their branches, so this entry takes the next free
-number, **§19** here (the branch base carries no §19; on the merged `movetosycl` tip the two records
-must be renumbered by the integrator — this record is §19 relative to `3b8a61a5`, and the #504/#507
-records are the ones that carry the same number on their own branches).
-Patch numbering: `0746`, `0747`, `0748` are the branch's own numbers; the integration coordinator
-renumbers on merge (a sibling task's branch carries its own `0746` and another its own `0747`).
+(PCI `0000:0f:00.0`) for §19.1–§19.4 and the B70 half of §19.5; the B60 `8086:e211` was not
+touched in that window and was used for §19.4a (the complete 459-patch tree's ops battery and the
+served smoke). The B70 was not touched in §19.4a.**
+Branch `feat/qwen4-b70-fixes` off `3b8a61a5`. Numbering note: this record is written as **§19** on
+the branch (the branch base `3b8a61a5` ends at §18); sibling tasks #504, #506, #507 and #503 carry
+their own §19 on their own branches, so the integration coordinator renumbers on merge. Branch
+patch numbers `0746`, `0747`, `0748` collide with sibling branches on `movetosycl` (#511 carries
+`0746`, #513 carries `0747`), so the coordinator renumbers this branch's three to `0748`, `0749`,
+`0750` on integration.
 `EXPECTED_PATCHES` is bumped **456 → 459** (three new patches, `0746`, `0747`, `0748`): the four
 lints pass on the record commit (`test_patch_series_order` 4/4 with 1 skip,
 `test_patch_attribution_lint` 20/20, `test_downgrade_check` 7/7, `test_patches_parse` rc=0), and the
@@ -1797,10 +1798,19 @@ shape that was already deterministic (`diff_vs_det0 = 0` on all 18 shapes tested
 wide-column f16/f32 and the bf16 ones) and makes every split-K shape byte-identical across repeats
 (`diff 0` on all nine rows above).
 
+**Coverage of the attribute (`code`).** `primitive_attr` in the applied tree appears in two places
+only: `gemm.hpp` (this patch's `DnnlGemmWrapper::gemm`, the only executed matmul primitive) and
+`ggml-sycl.cpp:229` (the small `ggml_sycl_dnnl_detect_optimized_gemm` probe, which only reads
+`impl_info_str()` and never executes). The oneDNN flash-attention path (`fattn-onednn.cpp`) builds a
+`dnnl::graph::graph` (the graph API: MatMul/Divide/Add/SoftMax/MatMul compiled as one SDPA
+partition) and sets **no** `primitive_attr` of its own, so `0746` does not touch it — consistent
+with the #507 probes, which already ruled the FA routes out of the non-determinism.
+
 **The price (`measured-here`, per distinct capture shape, 100 iterations, weighted by the
 `DNNL_VERBOSE` call count).** Matmul time per `-b 512` capture 122.1 ms → 154.6 ms: **+32.5 ms
-(+26.6 % of the matmul time, ~2 % of the capture's ~1.7 s prefill)**. Decode shapes are unchanged
-(f16 n=1..8 ratio 0.99–1.02; f32 n=2..8 ratio 1.20–1.22 on shapes that were already deterministic).
+(+26.6 % of the matmul time, ~2 % of the capture's ~1.7 s prefill)**. f16 decode shapes are
+unchanged (n=1..8 ratio 0.99–1.02); f32 n=2..8 run +20 % on shapes that were already deterministic
+(ratio 1.20–1.22, absolute 12.1 → 14.5 us).
 The largest single contributor is `f16 m=2048 n=512 k=4096` (18.2 → 36.3 ms weighted) and
 `f16 m=260 n=512 k=8192` (14.0 → 26.2 ms weighted).
 
@@ -1965,19 +1975,21 @@ op=FLASH_ATTN port=off reason=layer-backend device=SYCL0` lines the #491 gate re
 | oneDNN SYCL GEMM split-K reduction is non-deterministic for wide-K shapes (f16 m=260 n=512 k=8192: 127339 of 399360 elements differ across repeats, max abs 1.53e-5; f32 m=2048 n=8 k=2048: 29759 of 49152, 1.53e-5); wide-column shapes (n=512/1024) and all bf16 shapes are identical | `measured-here` (standalone oneDNN probe, B70, this session) |
 | `-b 512` capture issues those shapes as the bulk of its matmul work (397 calls of 1x1x260x8192:1x1x8192x512 f16, 200 of 1x1x2048x4096:1x1x4096x512 f16, ...) | `measured-here` (`DNNL_VERBOSE=1` dump, leg `kl-sycl-512-verbose`) |
 | `primitive_attr.set_deterministic(true)` makes every split-K shape byte-identical and is a no-op (diff 0) on every already-deterministic shape | `measured-here` (the same probe with the attribute) |
-| the attribute costs +32.5 ms per `-b 512` capture (+26.6 % of matmul time, ~2 % of prefill); decode unchanged | `measured-here` (weighted per-shape timing, B70) |
+| the attribute costs +32.5 ms per `-b 512` capture (+26.6 % of matmul time, ~2 % of prefill); f16 decode unchanged (0.99–1.02), f32 n=2..8 +20 % on already-deterministic shapes (12.1 → 14.5 us) | `measured-here` (weighted per-shape timing, B70) |
 | `MOE_GU` q4_K/q5_K/q6_K FAIL is a test-bound mismatch: fused 5.05e-5 against a 1e-7 bound, unfused twin `MUL_MAT_ID` 2.49e-5 against its 5e-4 bound and passes; the case's comment says the twin's bound is 1e-7 but `test_mul_mat_id`'s default is 5e-4 | `measured-here` + `code` |
 | `TOP_K_MASK` has no SYCL case (supports_op declines, count 200 on the served graph); the new kernel mirrors the CPU reference and the OpenCL kernel | `code` (`ggml.c`, `ggml-cpu/ops.cpp`, `kernels/top_k_mask.cl`, new `topk-mask.cpp`) |
 | `ggml_top_k_ordered` was accepted but `op_params[0]` never read (6 FAILs); the new ordered kernel mirrors the CPU total order | `code` (`ggml.c`, `ggml-cpu/ops.cpp`, new `topk-radix.cpp`) |
 | the 459-patch series applies zero-fuzz on a fresh `74e7f44` extract; four lints green | `measured-here` (this session) |
 | the pre-fix red case: a binary built from the incomplete tree (no `set_deterministic`) gives two different `-b 512` captures (`a1c00687…` PPL 3.7854, `53433830…` PPL 3.8013) and the `DNNL_VERBOSE` dump shows no `attr-deterministic` on 2819 matmul calls | `measured-here` (legs `det512`, `vdet`, card host `arcint-sycl-512/`) |
-| the green case (byte-identical `-b 512` pair on the fixed 459-patch binary) is **not measured** — the fixed binary was not built before the window closed | `measured-here` (negative, this session) |
+| the green case (byte-identical `-b 512` pair on the fixed 459-patch binary) is **not measured on the B70** — the complete tree is built (§19.4a) and the B70 run is §19.6 | `measured-here` (negative, this session) |
 | the complete 459-patch tree builds (`test-backend-ops`, `llama-perplexity`, `arcint`, `arcint-test`) and the built objects carry 0746/0747/0748 (`nm` `ggml_sycl_top_k_ordered`, `ggml_sycl_top_k_mask`, `GGML_SYCL_DNN_DETERMINISTIC` in the binary) | `measured-here` (this session, B60 build host) |
-| `TOP_K_MASK` on SYCL: **38/38 passed, rc=0** on the fixed binary; the 0708 base runs **0/0** (38 not supported) | `measured-here` (leg `tbo-512-topk-mask`, `tbo-base-512-topk-mask`) |
+| `TOP_K_MASK` on SYCL: **38/38 passed, rc=0** on the fixed binary (and again after the review-round-1 shape gate, sha `3f74a33b…`, leg `tbo-512r1-topk-mask`); the 0708 base runs **0/0** (38 not supported) | `measured-here` (legs `tbo-512-topk-mask`, `tbo-512r1-topk-mask`, `tbo-base-512-topk-mask`) |
 | `TOP_K,ARGSORT`: **641/641** on the fixed binary; the 0708 base 635/641 (the same 6 ordered FAILs) | `measured-here` (legs `tbo-512-sort`, `tbo-base-512-sort`) |
 | no new FAIL with `0746` default on: MUL_MAT q4_K 155/155, f16 385/385, q8_0 326/328 (= base); MUL_MAT_ID q4_K 147/147, q5_K/q6_K 13/13, iq4_xs 30/30, q8_0 204/204; CPY/SET_ROWS/GET_ROWS 1302/1302; GDN 135/135; TOPK_QSA/MOE_GU/MOE_LAYER/MOE_REDUCE 14/17 (= base) | `measured-here` (legs `tbo-512-*`, `tbo-base-512-*`) |
 | one `MUL_MAT q8_0 m=2,n=1,k=2304` FAIL (nmse 0.00217) seen once in a full battery, not reproduced in 16 further runs (8 isolated per binary, 3 further batteries on the fixed binary and 1 on the base, all 326/328) | `measured-here` (legs `tbo-512-mulmat-q8`, `-b/-c/-d`, `flake-new`, `flake-base`) |
 | the 459-patch `arcint` boots the served Inkling-2 config on the B60: healthy 8 s, 7.2 s load, peak 23,936 MiB, `17*23` → `391`, `/props` `downgrades: []`, unit restored `loaded:true` | `measured-here` (leg `smoke-512-inkling`) |
+| `0747`'s `supports_op` gate was widened (review round 1): the mask's `ne[1..3]` divide the destination's, `top_k`/`score`/`extra` carry the destination's `ne[1..3]`, `blocks`' `ne[2..3]` are 1, and `op->ne[0] == mask->ne[0]`; the kernel broadcasts only the mask row and indexes the rest at full dst coordinates, so a mismatch is now a clean decline instead of an out-of-bounds read. `test-backend-ops` rebuilt (`3dc62e52…`), `TOP_K_MASK` **38/38 rc=0** | `code` (0747 `supports_op`) + `measured-here` (leg `tbo-512r1-topk-mask`) |
+| `primitive_attr` outside `gemm.hpp`: only the `ggml_sycl_dnnl_detect_optimized_gemm` probe (`ggml-sycl.cpp:229`, no execute); the oneDNN FA/SDPA path (`fattn-onednn.cpp`) builds a `dnnl::graph::graph` and sets no `primitive_attr` of its own — `0746` does not cover it, and the #507 probes already ruled the FA routes out | `code` (grep of the applied tree) |
 
 ### 19.6 What is left (hand-off)
 

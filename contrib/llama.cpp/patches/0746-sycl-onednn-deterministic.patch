@@ -45,9 +45,9 @@ makes every split-K shape reproducible (diff 0 on all of the list above).
 
 The cost is measured on the B70 per distinct capture shape (100 iterations each, weighted by
 the DNNL_VERBOSE call count): 122.1 ms -> 154.6 ms of matmul time per -b 512 capture, +32.5
-ms (+26.6 % of the matmul time, ~2 % of the capture's 1.7 s prefill). Decode shapes are
-untouched (f16 n=1..8 ratio 0.99-1.02; f32 n=2..8 ratio 1.20-1.22 on shapes that were
-already deterministic, i.e. det0's own 12.1 us against det1's 14.5 us).
+ms (+26.6 % of the matmul time, ~2 % of the capture's 1.7 s prefill). f16 decode shapes are
+unchanged (n=1..8 ratio 0.99-1.02); f32 n=2..8 run +20 % on shapes that were already
+deterministic (ratio 1.20-1.22, absolute 12.1 -> 14.5 us).
 
 Evidence class: code for the mechanism (gemm.hpp primitive_attr; the oneDNN header's
 set_deterministic and its GEMMStrategy::nondeterministic), measured-here for the shape sweep
