@@ -4966,3 +4966,207 @@ What is left for the integrator: nothing on the card side. The patch is slot 075
 SYCL wall time: post-collapse the trace's device_us sums to 107 ms/ubatch while the real wall is
 1,230–1,638 ms/ubatch, and OpenCL on the identical host runs the same host path faster (34.1 s vs
 59.0 s at pp32k) — so the gap is not host tokenization; it is followed up in TQ #523.
+
+## 31. TQ #521 — the DPAS FA wide prefill tile (`0754`): NR16 = 4, the SLM-bound key tile, and 3.81 -> 5.37 TFLOPS (1.41×; card host, `measured-here`)
+
+**Date 2026-12-31. Evidence class `measured-here` throughout unless marked. Card B60 `8086:e211`
+(DRM `card0`, 24480 MiB, 128 KiB SLM a work-group). Branch `feat/sycl-fa-prefill-wide-521` off
+`movetosycl` `ea30e903` (466 patches), integrated onto the 467-patch tree (`0753` at §30) as
+`0754`. Patch `contrib/llama.cpp/patches/0754-sycl-fa-dpas-prefill-wide.patch` (120 lines, 1
+file, `ggml/src/ggml-sycl/fattn-dpas.cpp`; zero-fuzz on a fresh `74e7f44` extract: 468/468
+applied, 0 fuzz lines, 0 reject/orig files; `EXPECTED_PATCHES` 467 -> 468 on the integrated
+tree).**
+
+### 31.1 The gap (`code` + `measured-here`)
+
+`0747` (§25) admitted the prefill rows (`Q > 31`) to the 0744 DPAS kernel but on the decode-sized
+tile: `p.nq = min(ne01, 16 * NR16 / G)` (`fattn-dpas.cpp`, `fattn_dpas_case`), so a work-group took
+`NR16 = 1` (16 query-head rows, 5 query tokens at GQA 3) when `ne01 * G <= 16` and `NR16 = 2`
+(32 rows, 10 tokens at GQA 3) otherwise. At the served Inkling FA shape (hsk=128, nh=8,
+nr23=[3,1], q8_0:q8_0, indexed bias, nb=512, kv=1536) the `q8_0` K path runs the `ST = 2` (SLM
+staging) kernel at `NR16 = 2, KG = 8, TC = 2`, and each staged K/V tile is reused over only 10
+query tokens. Measured in the same window as the arm below: **2261.21 us/run, 4.27 TFLOPS**
+(`f-perf-off`, `GGML_SYCL_FA_DPAS_WIDE=0`) — the §25.5 figure reproduced.
+
+### 31.2 `0754` — the wide tile, the switch, the two instruments (`code`)
+
+A wide prefill variant takes the prefill rows of the head-size-128 `q8_0` K (`aligned4`) path:
+`fattn_dpas_case<128, 4, 2, 1, 2, QK8, QV8>` — **NR16 = 4** (64 query-head rows, up to 21 query
+tokens at GQA 3), **KG = 2** (TK = 32 keys a tile), **TC = 1** (one 8-row tile a job, the 8 row
+tiles spread over the 16 sub-groups), **ST = 2** (the 0744 SLM staging unchanged). Nothing in the
+kernel is new: the existing `fattn_dpas_kernel` template is instantiated at the wider geometry, so
+the per-tensor block geometry (`QK8`/`QV8`, `BBK/BBV`, `NQK/NQV`, `RWK/RWV`, `ODDK/ODDV`, `SW`)
+carries over byte-for-byte, and the 0709 indexed-bias and 0708 `kv_rows` forms are **not excluded
+by the gate** — a prefill shape that holds the gate (Q > 31, hsk = 128, q8_0 K, aligned4) with
+`kv_rows` or a bias enters the wide tile through the same template (`KR = true`, the bias-set
+instantiation), with the same `kv_row()` clamp (out-of-range keys read row 0, score `-INFINITY`)
+and the same `ok = jv && c < p.ne01` bias/bin gate the 0747 path used. The build log shows the
+four wide instantiations (`fattn_dpas_case<128, 4, 2, 1, 2, true, {true,false}>` and
+`fattn_dpas_kernel<128, 4, 2, 1, 2, {true,false}, true, {true,false}, {true,false}>`). Three
+case-level changes: the wave rule counts one wide work-group per Xe core (`NR16 >= 4 ? 1`), the
+256-register file is taken from 4K keys like the 32-row tile (`NR16 == 2 || NR16 >= 4`), and the
+gate — `QK8 && D == 128 && aligned4 && ne01 > FA_DPAS_MAX_Q && GGML_SYCL_FA_DPAS_WIDE` (default
+1). The decode rows (`Q <= 31`), other head sizes, `q4_0` K and `WIDE = 0` keep the 0747 path
+unchanged.
+`GGML_SYCL_FA_DPAS_LOG` now names the tile (`wide=1/0` in its counted prefill line), and
+`GGML_SYCL_FA_DPAS_WIDE_BREAK=1` is a red-case instrument (halves the Q scale host-side only in
+the NR16 >= 4 case), so every wide-tile case must FAIL while `WIDE = 0` passes. `docs/switches.md`
+carries the `GGML_SYCL_FA_DPAS_WIDE` row.
+
+### 31.3 The tile sweep — the 128 KiB SLM binds at 64 rows (`measured-here`)
+
+`test-backend-ops perf` on the served Inkling shape (`hsk=128, nh=8, nr23=[3,1], q8_0:q8_0,
+bias=1, nb=512, kv=1536`), one binary, one window, the tile shape selected by the knob (`WIDE`
+values during the sweep; the shipped patch is the best row):
+
+| tile (NR16, KG, TC) | rows a WG | keys a tile | us/run | TFLOPS | vs 0747 |
+|---|---:|---:|---:|---:|---:|
+| 2, 8, 2 (0747, `WIDE=0`) | 32 | 128 | 2261.21 | 4.27 | 1.00× |
+| **4, 2, 1 (0754, shipped)** | **64** | **32** | **1607.81** | **6.01** | **1.41×** |
+| 4, 4, 1 | 64 | 64 | 1899.73 | 5.09 | 1.19× |
+| 4, 4, 2 | 64 | 64 | 2081.73 | 4.64 | 1.09× |
+| 4, 8, 2 | 64 | 128 | 4480.35 | 2.16 | 0.51× |
+| 4, 8, 1 | 64 | 128 | 4635.96 | 2.08 | 0.49× |
+| 8, 4, 2 | 128 | 64 | 4153.40 | 2.33 | 0.55× |
+| 4, 2, 2 | 64 | 32 | 2400.43 | 4.03 | 0.94× |
+
+The sweep rows come from three binaries of the sweep (`test-backend-ops` sha `3f4a1242…`,
+`f648ee2b…`, `e53e4b99…`, the last one the shipped source `73ab5da6…`); the shipped-source pair in
+its own window is **2261.21 -> 1607.81 us/run (4.27 -> 6.01 TFLOPS, 1.41×)** (legs `f-perf-off` /
+`f-perf-wide`), and the final-binary pair reads **2539.47 -> 1799.47 us/run (3.81 -> 5.37 TFLOPS,
+1.41×)** (legs `z-perf-off` / `z-perf-wide`). The ratio is 1.41× in both windows; the absolute
+numbers differ because the card was busier in the second (`z-*`) window. The patch message and
+`docs/switches.md` cite the shipped-source pair; the §31 header cites the final-binary pair.
+
+**The wide tile is bounded by the 128 KiB SLM, not by the DPAS throughput.** At NR16 = 4
+(`RMAX = 64`, `RTMAX = 8`, `NB = 4`, `PS = TK + 16`, `SW = 35` for q8_0 K, `fattn-dpas.cpp:250-277`)
+the kernel's SLM is `sQ8` (RTMAX × NB × 16 `short8` = 8 KiB) + `sDQ` (RTMAX × NB `float8` = 1 KiB) +
+`sS` (64 × TK × 4 B) + `sP` (64 × (TK + 16) × 2 B) + `sKV` (TK × SW × 4 B) + `sM`/`sL`/`sA`
+(3 × 64 × 4 B = 0.75 KiB):
+
+| TK | sQ8 | sDQ | sS | sP | sKV | sM+sL+sA | total | 128 KiB / total | measured |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 128 (KG 8) | 8 | 1 | 32 | 18 | 17.5 | 0.75 | **77.25 KiB** | 1 WG a core | 2.08 / 2.16 TFLOPS |
+| 64 (KG 4) | 8 | 1 | 16 | 10 | 8.75 | 0.75 | **44.5 KiB** | 2 WG a core | 4.64 TFLOPS |
+| 32 (KG 2) | 8 | 1 | 8 | 6 | 4.375 | 0.75 | **28.1 KiB** | 4 WG a core | 6.00 / 6.01 TFLOPS |
+
+(All figures KiB.) The occupancy falls 1/2/4 work-groups a core exactly as the measured order
+does — the reuse count follows the occupancy, not the other way round. NR16 = 8 (128 rows) is
+worse still (2.33 TFLOPS, half the wave). `TC = 1` beats `TC = 2` at the same geometry (6.00 vs
+4.03 at KG = 2; 5.09 vs 4.64 at KG = 4): with 64 rows the 8 row tiles spread over the 16
+sub-groups one a job.
+
+### 31.4 The served Inkling-2 bench, paired (`measured-here`)
+
+The served config (`--n-ctx 262144 --llama-swa-window --prefill-ubatch 1024 --llama-kv q8_0:q4_0
+--tool-grammar --llama-dflash 3`), `bench-503.py` (warmup / pp693 / pp4k / tg_d0 / pp32k / tg32k,
+`pp32k` = 32000), one process a leg, 3 interleaved rounds (off then on, ports 19601/19602), each
+leg sampler-first (peak `vram0` 23997 MiB, peak `gtt` 1927 MiB), 4 GiB watchdog, the shared B60
+flock, `arcint-inkling` restored after every leg:
+
+| metric (median of 3 rounds) | `GGML_SYCL_FA_DPAS_WIDE=0` (0747) | **wide tile (0754)** | delta |
+|---|---:|---:|---:|
+| pp693 | 678.2 | **695.8** | +2.6 % |
+| pp4k | 737.4 | **770.7** | +4.5 % |
+| pp32k | 569.1 | **621.1** | **+9.1 %** |
+| tg d0 | 22.5 | 22.6 | flat |
+| tg32k | 25.9 (accept 41.3 %, 71/172) | 23.9 (accept 35.5 %, 66/186) | accept spread |
+
+**The wide tile fires on the served prefill** (`GGML_SYCL_FA_DPAS_LOG=1`, `-v`): every leg's
+server log carries the counted prefill line with `wide=1` (`fires=1 q=812 n_kv=1024 hsk=128 kvh=8
+wide=1`, `fires=100 q=1024 n_kv=2048`, `fires=200 q=442 n_kv=2048`, … — 21 lines a leg), and the
+off arm logs `wide=0` on the same lines. The `dpas-fire lines: 21` count is the same both arms.
+
+**tg32k is the DSpark acceptance spread, and the prefill accumulation order is what moved it:**
+`KG = 2` walks the keys in 32-key tiles instead of 64/128, so the online-softmax accumulation
+order of the prefill changes in the last bits; the draft chain then accepts 66 of 186 drafts
+(35.5 %) against 71 of 172 (41.3 %), a deterministic per-arm difference (the same numbers in all
+3 rounds each). tg d0 (22.5 vs 22.6) is flat — the decode rows are untouched by construction
+(`ne01 > FA_DPAS_MAX_Q`). The KL pair below is the measurement of that numeric distance.
+
+### 31.5 Ops battery (`measured-here`)
+
+The shipped patch (final `fattn-dpas.cpp` sha256 `73ab5da6…`; `test-backend-ops` sha `e53e4b99…`,
+AOT `bmg-g21`, `BUILD_SHARED_LIBS=OFF`), B60 `SYCL0`, every leg sampler-first on the leg's own
+binary, 4 GiB `MemAvailable` watchdog, the shared B60 flock:
+
+| filter (`-o … [-p …]`) | result | wide tile fired? | leg |
+|---|---:|---|---|
+| `FLASH_ATTN_EXT` (all) | **5111/5111, 0 FAIL** | yes — `fires=1 q=512 n_kv=1536 hsk=128 kvh=8 wide=1` and `fires=1 q=64 n_kv=2048 hsk=128 kvh=2 wide=1` | `f-fa-all` |
+| `-p hsk=128` | **940/940** | yes (`fires=1 q=512 n_kv=1025` and `q=512 n_kv=1536`, `wide=1`) | `f-hsk128` |
+| `-p hsk=128.*type_K=q8_0.*type_V=q4_0` | **19/19** | yes (`fires=1 q=512 n_kv=1536 hsk=128 kvh=8 wide=1 kg=2`) | `f-q8q4` |
+| `-p kv_rows=` | **56/56** | **no** — the filter matches both the `kv_rows=0` and the `kv_rows=1` cases of the indexed-bias battery; its one `wide=1` fire is `fires=1 q=64 n_kv=2048 hsk=128 kvh=2 wide=1`, the indexed-bias `kv_rows=0` case, not a `kv_rows=1` case | `f-kvrows` |
+| `-p hsk=128.*nh=8,nr23=[3,1],kv=1536,nb=512` (green) | **5/5** | yes — both q8_0 cases (`q8_0:q8_0`, `q8_0:q4_0`, indexed bias `bias=1`, `port=2`) fired `wide=1` | `f-green-wide` |
+| **red** `GGML_SYCL_FA_DPAS_WIDE_BREAK=1`, same filter | **3/5, 2 FAIL** (the two q8_0 wide cases) | yes | `f-red-wide` |
+
+The red case proves the battery exercises the wide tile: the same filter is 5/5 without the
+instrument and 3/5 with it — the two q8_0 cases FAIL (ERR 0.0322 and 0.0321 against the 0.0005
+bound) and the three f16 cases (which run TILE, `WIDE_BREAK` does not touch them) pass. The log
+line names it (`fattn-dpas: GGML_SYCL_FA_DPAS_WIDE_BREAK=1: the Q scale is halved on the wide
+prefill tile (NR16 = 4)`). The fires counter names the tile: `fattn-dpas: prefill fires=1 q=512
+n_kv=1536 hsk=128 kvh=8 wide=1` with the wide tile, `wide=0` at `WIDE=0`.
+
+**Which battery cases ran the wide tile with `kv_rows` or indexed bias (the B1 coverage
+question):** the wide tile fired in two `f-fa-all` / `f-kvrows` filters (`q=512 n_kv=1536 hsk=128
+kvh=8` and `q=64 n_kv=2048 hsk=128 kvh=2`), and both are indexed-bias cases (`bias=1`, `bins=1025`
+/ `33`) with `kv_rows=0` — **the indexed-bias form on the wide tile is exercised and passes**. **No
+battery case exercises the wide tile with `kv_rows` set (`KR = true`):** every `kv_rows=1` case in
+the battery has `nb = 1`, `7` or `65` (the `hs=128, nh=2, gqa=3, kv=768, n_stream=2, kv_rows=1,
+type_KV=q8_0` indexed-bias cases are `nb = 1` and `7`; the `test_flash_attn_ext_kv_rows` cases have
+`nb <= 3` at `hs=128`, and the only `kv_rows=1` case with `nb = 65` is `type_KV = f16`), so none
+has `Q > 31` at `hsk = 128` with q8_0 K — the `KR` wide instantiation is compiled and reaches the
+gate, but the battery never runs it. Recorded as a coverage gap; the
+kernel path itself is the 0747 `KR` path (`kv_row()` clamp, `ok = jv && c < p.ne01`) at the wider
+geometry, code-read only.
+
+### 31.6 What is left, and the honest verdict (`measured-here`)
+
+**The arm ships on (default `GGML_SYCL_FA_DPAS_WIDE=1`) for the head-size-128 q8_0 K prefill rows.
+The settlement is read against the task's target metric — prefill throughput at the served shape:
+`test-backend-ops perf` 1.41× (2261.21 -> 1607.81 us/run, 4.27 -> 6.01 TFLOPS in the shipped-source
+window; 2539.47 -> 1799.47, 3.81 -> 5.37 in the final-binary window), served pp4k **+4.5 %** and
+pp32k **+9.1 %**; **pp693 +2.6 % is below the 3 % line** and is not counted as a win. Against the
+target metric the arm wins on pp4k/pp32k and the perf cell, at a visible cost: **tg32k −7.7 %**
+(25.9 -> 23.9 t/s) with the DSpark acceptance 41.3 % -> 35.5 % — the KG 2 prefill accumulation order
+(§31.4), deterministic per arm; the decode rows themselves are untouched (tg d0 22.5 -> 22.6).
+Still 0.25× of the card's ~24.5 TFLOPS XMX ceiling.** The remaining 4× is the per-lane gather in the S and P.V loops (the
+same `load_block`/`fa_dpas_split_block` gather the decode tile has) and the 64-row `o[NR16][XT]`
+register pressure, not the tile width; a further lift needs a 2D block-load gather and a
+double-buffered SLM stage, which is a new kernel, not a template instantiation.
+
+**The KL pair (§18.3 prefill shape) passes, and its capture is byte-identical across the arms.**
+`llama-perplexity -c 4096 -b 512 --chunks 4 -ngl 99 -ctk q8_0 -ctv q4_0 --kl-divergence-base` on
+the Inkling-2 corpus (`corpus.txt` sha `02bb47e3…`), `capture_vs_capture.py` (twin mode,
+`--window 0`) against the CPU f32 reference `inkling-ref.kld` (PPL 2.6582): the `WIDE=0` twin
+(`kl-521-b512-off-a/b.kld`, PPL 2.1545) and the wide-tile candidate (`kl-521-b512-cand.kld`, PPL
+2.1545) all carry sha256 `f68083c8…` (3,276,280,868 B), the report reads mean KL **+0.0000**
+(twin 0.0096, argmax 0.9741) — **PASS**, inside the twin's own 0.0000 spread. **The harness does
+not exercise the FA kernel:** the log carries `DOWNGRADE src=llama op=FLASH_ATTN port=off
+reason=layer-backend`, so `llama-perplexity` runs FA disabled and the captures are the same bytes
+for every arm (the `GGML_SYCL_FA_DPAS_LOG=1` counter reads 0 fires in that leg). The KL pair is
+therefore a floor check, not an arm difference; the §25.8 record's −0.0000 was the same mechanism.
+The correctness verdict for the wide tile rests on `test-backend-ops` (5111/5111, 940/940, 19/19,
+56/56, green 5/5, red 0/5) and the DSpark acceptance spread at tg32k (§31.4) records the prefill
+accumulation-order change honestly.
+
+Not measured in this window (recorded, not hidden):
+- **A KL capture that runs the FA kernel** needs an FA-enabled perplexity path (the downgrade is a
+  layer-backend rule of the tool, not this patch); the decode rows are untouched, so the §25.8
+  decode KL carries over.
+- **The Qwen3.8-27B hsk=256 shape** is unchanged by construction: the gate is head size 128 only
+  (`QK8 && D == 128`), so the 27B's hsk=256 prefill (MKL first, DPAS when MKL declines, §25.7)
+  takes no code path of this patch.
+- **The 4096 cap and the `kv_rows` prefill rows** are unchanged from §25.
+
+### 31.7 Dispositions (evidence class on every row)
+
+| Finding | Evidence class |
+|---|---|
+| 0747 runs the prefill rows on the decode tile (`nq = 16 * NR16 / G`, 10 tokens a WG at GQA 3, NR16 = 2 KG = 8 TC = 2); served shape 2261.21 us/run, 4.27 TFLOPS | `code` (`fattn_dpas_case`) + `measured-here` (`f-perf-off`) |
+| `0754` instantiates `fattn_dpas_kernel<128, 4, 2, 1, 2>` (NR16 = 4, 64 rows, KG = 2, TK = 32, TC = 1) for the prefill rows of the hsk=128 q8_0 K path, behind `GGML_SYCL_FA_DPAS_WIDE` (default 1); decode rows, other head sizes, q4_0 K and `WIDE=0` keep 0747 | `code` (`0754-sycl-fa-dpas-prefill-wide.patch`) |
+| The wide tile measures **1607.81 us/run, 6.01 TFLOPS (1.41×)** on the served Inkling shape; the tile sweep KG 8 2.08 / KG 4 4.64 / KG 2 6.00 and NR16 = 8 2.33 shows the 128 KiB SLM occupancy, not the reuse count, binds at 64 rows | `measured-here` (`f-perf-wide`, `perf-c-*`, `perf-d-*`) |
+| Ops: `FLASH_ATTN_EXT` 5111/5111, `hsk=128` 940/940, `q8_0:q4_0` 19/19, `kv_rows=` 56/56; green 5/5, red 3/5 (the two q8_0 wide cases FAIL, the three f16 cases pass) with `GGML_SYCL_FA_DPAS_WIDE_BREAK=1` | `measured-here` (`f-fa-all`, `f-hsk128`, `f-q8q4`, `f-kvrows`, `f-green-wide`, `f-red-wide`) |
+| The wide tile fires with the indexed-bias form (`bias=1`, `port=2`, `q=512 n_kv=1536 hsk=128 kvh=8 wide=1`; `q=64 n_kv=2048 kvh=2 wide=1`) and passes; **no battery case exercises the wide tile with `kv_rows` set** (every `kv_rows=1` case has `nb <= 7` or `hs != 128`/`q4_0`), so the `KR = true` wide instantiation is compiled but unexercised — coverage gap recorded | `measured-here` (`f-green-wide`, `f-kvrows` logs) + `code` (build instantiations) |
+| The fires line names the tile (`wide=1/0`); the wide tile is the one that ran at the served shape | `measured-here` (`f-perf-wide` server log) |
+| Served Inkling-2 bench, 3 interleaved rounds, median: pp693 678.2 -> 695.8 (+2.6 %), pp4k 737.4 -> 770.7 (+4.5 %), pp32k 569.1 -> 621.1 (+9.1 %), tg d0 22.5 -> 22.6 (flat); tg32k 25.9 -> 23.9 with the DSpark accept 41.3 % -> 35.5 % (the KG 2 prefill accumulation order, deterministic per arm); peak `vram0` 23997 MiB, `gtt` 1927 MiB; `wide=1` counted 21 fire lines a leg | `measured-here` (`bench-521-r{1,2,3}-{off,on}`) |
+| KL pair (§18.3 prefill shape): `WIDE=0` twin and wide-tile candidate captures are byte-identical (`f68083c8…`, PPL 2.1545), mean KL +0.0000, argmax 0.9741 — PASS, but the tool runs FA disabled (`DOWNGRADE op=FLASH_ATTN port=off reason=layer-backend`), so it is a floor check, not an arm difference | `measured-here` (`kl-521-b512-off-a/b`, `kl-521-b512-cand`) |
