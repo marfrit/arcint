@@ -5511,3 +5511,141 @@ this task does not touch.
    measurement that passed a gate), under the task's dropped-candidate directory, with the decline
    instrument still in it; its header says so. The work directory on the card host keeps the two gate
    legs (`qk2-526-off`, `qk2-526-on`) and the fire lines.
+
+## 35. TQ #524 — the N<=4 decode/verify graph replay bypass: the premise is refuted on the 467-patch tree, and the replay is already there (`measured-here`)
+
+**Section number: §35** — written as provisional §33 on the task branch; the integrated tree carries
+§19–§34, so this entry is §35 after the TQ #523/#526 sections. **No patch lands**: the lever
+failed its Quick Kill-Gate and is dropped (no parked switch, no new env knob, no code change). The
+branch carries 467 patches — `EXPECTED_PATCHES` is unchanged.
+
+**Rig.** One B60 (`8086:e211`, SYCL, `ZE_AFFINITY_MASK=0000:06:00.0`), the served Inkling-2-Mini config
+(262144 ctx, swa-window, ub1024, q8_0:q4_0, tool-grammar, DSpark 3/512/6), the 467-patch tree
+(`0753` tip), JIT dev build (`-fsycl-targets=spir64`, no AOT — a per-iteration dev binary; the card
+host's Level Zero caches it after the first run). Every card leg on the shared B60 flock; one process
+a leg; `bench-503.py` warmup/pp693/pp4k/tg_d0/tg32k.
+
+### 35.1 The premise this TQ was handed, and what the tree actually does (`code` + `measured-here`)
+
+The brief's premise (§29.3, `measured-here` on the 466-patch tree): the served decode/verify graphs
+decline `check_graph_compatibility()` on a f32 MUL_MAT at or above `SYCL_F32_DNNL_MIN_GEMM_FLOPS`, so
+replay coverage of the served config is zero and `GGML_SYCL_ENABLE_GRAPH=1` only pays the scan and
+capture churn. The fix named: bypass oneDNN for N<=4 decode/verify graphs so the graph records and
+replays.
+
+**Re-measured on the 467-patch tree, the premise does not hold for the decode/verify graph.** An
+instrumented dev binary (a temporary `t524-decline` INFO line at the oneDNN MUL_MAT decline site, a
+`t524-scan` line per compatibility scan, a `t524-replay` / `t524-direct-graphpath` line per graph
+path, all removed again — no patch) logged, on the served config:
+
+| graph (by `n_nodes`) | role | scans | compatible | what declined it |
+|---|---|---|---|---|
+| 8796 | target prefill / dspark-verify, N<=8 rows | 27 | 19 | q8_0 MUL_MAT at **N > 8** (`[1024,12]`, `[1024,812]`, `[1024,442]`, `[1024,1024]`) — prefill ubatch rows only |
+| 10110 | the 1024-row prefill graph | 4 | 4 | nothing |
+| 244 | the DSpark drafter | 82 | 0 | **bf16** src0 MUL_MAT (`[2304,3072] x [2304,8]`, flops 56.6 M) |
+| 53 | the drafter's verify/aux graph | 101 | 4 | **bf16** src0 MUL_MAT (`[2304,1024] x [2304,N]`, N = 2..64) |
+
+`mul_mat_uses_onednn()` returns true for a **bf16** src0 unconditionally (the `GGML_SYCL_HAS_BF16`
+branch, before the f32 threshold test), and for a quantized src0 above `MMVQ_MAX_BATCH_SIZE` (8). The
+**f32** GEMM branch is not what declines the decode graphs: every f32 MUL_MAT in the N<=4 verify graph
+is below `SYCL_F32_DNNL_MIN_GEMM_FLOPS` (the largest is `[1025,24,4,1]` at 393,600 MACs per slice,
+six orders below the 16.7 M threshold) and takes the oneMKL `column_major::gemm` direct path, which is
+graph-compatible.
+
+**The verify graph already replays at N<=4.** In the tg_d0 decode window of one leg, the graph path
+replayed the 8796-node verify graph **68 times** (69 replays in the window, 1 of the 53-node aux
+graph) and ran it direct 7 times (the warmup/property-change transitions). The counters agree:
+`calls=320 graph_path=320 direct=261 compatible=23 incompatible=159 replay=59` in the graph-on leg.
+The 159 declines are the 82+97 scans of the drafter's **bf16** graphs (244 and 53 nodes) plus the 8
+prefill-graph scans whose ubatch rows push a q8_0 MUL_MAT past N=8 — not the target's decode graph.
+
+### 35.1a The oneDNN dispatch audit of the served config (`code` + `measured-here`)
+
+Every oneDNN call site in the SYCL backend, and whether it can decline a decode/verify graph:
+
+| oneDNN call site | dispatch condition (`code`) | declines an N<=4 graph? (`measured-here`) |
+|---|---|---|
+| `ggml_sycl_op_mul_mat_sycl()` → `DnnlGemmWrapper::row_gemm` | f32 src0 at/above `SYCL_F32_DNNL_MIN_GEMM_FLOPS` (256³ MACs); **bf16** src0 unconditionally; f16/quantized src0 at `GGML_PREC_UNDEFINED`; quantized src0 past `MMVQ_MAX_BATCH_SIZE` (8) | **yes, two classes**: the drafter's **bf16** src0 MUL_MATs (`[2304,1024] x [2304,N]`, `[2304,3072] x [2304,8]`) and the prefill ubatch's **q8_0** MUL_MATs at N>8. The f32 branch does **not** fire at N<=4 (the largest N<=4 f32 MUL_MAT is 393,600 MACs a slice) |
+| `ggml_sycl_flash_attn_ext_uses_onednn()` (oneDNN Graph SDPA) | `Q->ne[1] >= 32` (decode is below it) and the 0742 staging cap | **no** — zero FA declines in every leg (`GGML_SYCL_FA_ONEDNN_MIN_Q = 32`) |
+| `MUL_MAT_ID` → oneDNN? | none: `ggml_sycl_mul_mat_id()` never calls oneDNN; its paths are the fused MMVQ, the IQ4_NL DPAS grouped GEMM (0745) and the per-expert loop | **no** — zero MUL_MAT_ID declines |
+| SOFT_MAX / RMS_NORM / the rest | native SYCL kernels, no library | **no** |
+
+The decline reason is one string for every declined graph in the whole leg:
+`disabling SYCL graphs due to MUL_MAT using oneDNN` — 187 times, zero other reasons (no
+`FLASH_ATTN_EXT using oneDNN`, no `host wait in MUL_MAT_ID`, no `no async memory allocation`).
+
+### 35.2 The Quick Kill-Gate: three interleaved rounds, graph off vs on (`measured-here`)
+
+Clean binary (no instrumentation), one process a leg, three interleaved rounds, `GGML_SYCL_GRAPH_LOG=64`
+on both arms, served config, pp32k=0 (tg_d0/tg32k only — the target regime):
+
+| round | tg_d0 off (t/s) | tg_d0 on (t/s) |
+|---|---|---|
+| 1 | 22.4 | 21.7 |
+| 2 | 22.4 | 21.6 |
+| 3 | 22.4 | 21.8 |
+
+(The three clean rounds ran pp32k=0 — tg_d0/tg32k only. The single earlier pp32k pair put tg32k at
+26.9 off vs 25.7 on, but its graph-on leg hit the `DEVICE_LOST` below; recorded as an observation,
+not a measured tg32k delta.)
+
+**tg_d0: off 22.4 / 22.4 / 22.4, on 21.7 / 21.6 / 21.8 — a −3.1 % regression** (median off 22.4, on
+21.7). Prefill is unchanged within noise (pp693 679.1/689.3/696.6 off vs 675.6/691.2/694.7 on, pp4k 785.9–786.9 both arms).
+The fire counts prove the lever fired in its own regime: graph-on `graph_path=320 compatible=23
+incompatible=159 replay=59`, `last_decline="MUL_MAT using oneDNN"`; graph-off `graph_path=0
+direct=320` (no replay, as designed). `fires > 0` holds — the measurement is valid, and it is
+negative.
+
+A single pp32k leg on the graph-on arm died with `UR_RESULT_ERROR_DEVICE_LOST` (the driver's
+`level_zero backend failed with error: 20`, at `ggml_backend_sycl_synchronize`) after the 53-node
+bf16 drafter graph declined at a 51-row prefill ubatch; a re-run of the same leg on the clean binary
+completed (`pp32k 597.2 t/s`, `tg32k 25.7 t/s`, zero `DEVICE_LOST`), so the crash is not a stable
+reproducer and is recorded as an observation, not a disposition.
+
+### 35.3 The upper bound: what full graph coverage would buy (`measured-here`)
+
+To separate "the bypass did not fire" from "replay does not help this regime", the existing
+`GGML_SYCL_ENABLE_DNN=0` knob (no new code) removes every oneDNN dispatch — the prefill f32/q8_0
+GEMMs and the bf16 drafter GEMMs alike — so `check_graph_compatibility()` declines **nothing**:
+
+| arm | counters (320 calls) | tg_d0 | pp4k |
+|---|---|---|---|
+| `ENABLE_DNN=0`, graph off | `graph_path=0 direct=320` | 20.1 | 780.1 |
+| `ENABLE_DNN=0`, graph on | `compatible=182 incompatible=0 replay=261` (82 % coverage) | **19.5** | 778.7 |
+
+**Even with zero declines and 82 % replay coverage the graph-on arm is still slower on tg_d0** (19.5
+vs 20.1 t/s) — and the `DNN=0` baseline itself is below the shipped 22.4 t/s (the oneDNN GEMMs are
+worth more than the replay saves). This closes the question for the whole-graph bypass: on the quiet
+host of this rig the decode step is device-bound (§29.3's 48 ms verify device time), the node-loop
+submit already overlaps the drain (the submit p50 1.30 ms sits an order of magnitude below the wall),
+and the replay path's own host work (the property scan, `props_changed=23`, `update_fail=2`, the
+compatibility scan over 8796 nodes at ~36 µs a scan) is a net cost it cannot recover. This is §29.6's
+settle confirmed on the 467-patch tree with the decode graph actually replaying.
+
+### 35.4 Dispositions (evidence class on every row)
+
+| item | disposition | evidence class |
+|---|---|---|
+| f32 MUL_MAT at/above `SYCL_F32_DNNL_MIN_GEMM_FLOPS` declines the N<=4 decode/verify graph | **refuted** on the 467-patch tree — the verify graph is `compatible=1` at N<=4 and replays 68× in the tg_d0 window | `measured-here` (the `t524-decline`/`t524-scan`/`t524-replay` instrumented leg) + `code` (`mul_mat_uses_onednn()`: the f32 branch is the threshold test, the bf16 branch is unconditional) |
+| what declines the decode/verify config's graphs | the DSpark drafter's **bf16** src0 MUL_MATs (244-node and 53-node graphs, 82+97 scans) and the prefill ubatch's **q8_0** MUL_MATs at N>8 (8 scans of the 8796-node graph) | `measured-here` (the decline lines name `src0=bf16 ne=[2304,1024] src1=f32 ne=[2304,N]`, `src0=q8_0 … ne=[2304,812]`) |
+| bypassing oneDNN for N<=4 so the graph replays | **negative, dropped** — tg_d0 −3.1 % (22.4 → 21.7 t/s), prefill unchanged, fires > 0 | `measured-here` (3 interleaved rounds, the clean binary, `GGML_SYCL_GRAPH_LOG=64` on both arms) |
+| full graph coverage would flip the sign | **negative** — `ENABLE_DNN=0` graph-on `incompatible=0 replay=261` still tg_d0 19.5 vs 20.1 off | `measured-here` (the `ENABLE_DNN=0` pair, one round) |
+| the decode step is device-bound on the quiet host, so replay cannot win the wall clock | **confirmed** on the 467-patch tree | `measured-here` (§35.2-35.3) + §29.3's 48 ms verify device time |
+| `UR_RESULT_ERROR_DEVICE_LOST` at pp32k on one graph-on leg | observation, not a disposition — not reproducible (the clean re-run completed) | `measured-here` (one leg, `level_zero backend failed with error: 20`) |
+
+Every disposition row above names its evidence class: `measured-here` for the card legs and the
+instrumented leg, `code` for the `mul_mat_uses_onednn()` branch order.
+
+### 35.5 The settle
+
+**Nothing to settle: no lever, no patch, no switch.** The task's slot (0756) is unused; the branch
+carries 467 patches, `EXPECTED_PATCHES` unchanged, and no `docs/switches.md` row is added (no new env
+knob). Per the Lever & Switch Discipline the negative is recorded and the code path is dropped rather
+than parked. The existing `GGML_SYCL_ENABLE_GRAPH` row (§29.6) stands: default-off, and §35 now
+records that the decode/verify graph *does* replay at N<=4 and that the price is −3.1 % on tg_d0 —
+so the enable path is still the oneDNN ≥ 3.12.3 upgrade, and even that only pays under CPU
+contention (the quiet-host decode is device-bound).
+
+**What is left for the coordinator.** Nothing to renumber (integrated as §35); no code merge, no patch renumber, no card leg. The drafter's **bf16** MUL_MATs are the one
+remaining oneDNN decline class on this config — a separate lever (a native bf16 GEMM or a bf16→f16
+conversion before the oneDNN route), not part of this slot and not measured here.
