@@ -4790,7 +4790,7 @@ ports moved to a disjoint range (19581-19589, disjoint from the regate campaign'
 flock is the serialization point and releases on leg exit. The race-corrupted legs are preserved aside;
 the A/B re-ran clean on the new lock (§29.4).
 
-## 30. TQ #520 — the broadcast f32 MUL_MAT collapses into one flat 2D GEMM (`0753`, provisional number; card host, `measured-here`)
+## 30. TQ #520 — the broadcast f32 MUL_MAT collapses into one flat 2D GEMM (`0753`, card host, `measured-here`)
 
 **Section number: §30** — written as provisional §30 on the task branch (the integrated tree carried §19–§27; #514 took §28, #518 §29); on integration onto `movetosycl` this entry stays §30, with #521 (§31, wide-tile prefill FA), #522 (§32, decode/verify tail fusion) and #523 (§33, the prefill wall-clock gap) following.
 Patch slot 0753 on `feat/sycl-bcast3d-mulmat-f32-520` (467 patches; the series is 0001-0753).
