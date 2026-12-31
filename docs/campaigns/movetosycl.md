@@ -5900,3 +5900,289 @@ recorded about it stands, with one correction this section's measurement forces 
 straight as the DPAS B operand, no SLM" claim was read as agreeing with the wide tile's 21.90 TFLOPS
 "bias-free" arm; that arm was MKL, so the agreement was between two things that were never the same
 kernel.
+
+
+## 37. TQ #512 (MVP 2e follow-up) — Qwen4-35B-A3B on the B70: the 469-patch paired table, the drain-and-clock per-op table, and the top obstacles (`measured-here`)
+
+**Date 2026-12-31. Evidence class `measured-here` unless a row says `code`. Card B70 `8086:e223`
+(PCI `0000:0f:00.0`, `level_zero:1`, 32 Xe2 cores = 256 XVEs, 602.8 GB/s measured read bandwidth),
+the operator-approved dedicated window (`B70-WINDOW-GRANTED`, 13:35 CET). Branch
+`feat/qwen4-b70-blockers-512` off `movetosycl` `d23362cd` (469 patches).** The section was written
+as provisional §36 on the task branch (it was the next free number after §35); on the integrated
+tree §36 is TQ #528, so this entry is §37. **No patch is added by this task — the task branch
+carried 469 patches and the integrated tree is 471**, the four lints pass on the record commit.
+The task's throughput item ends **negative at the Quick Kill-Gate** (the one structural lever
+tried — `GGML_SYCL_ENABLE_MKL_FA=0` — moves pp4k −0.9 % and pp32k −6.8 %); what ships is the
+measurement and the named obstacles.
+
+**Binaries (`measured-here`).** The 469-patch tree was extracted zero-fuzz from a fresh `74e7f44`
+extract (`apply-series: 469 patches applied`, 0 `.rej`/`.orig`) and built on the build host with the
+JIT dev inner loop (`-DGGML_SYCL_DEVICE_ARCH=` → `-fsycl-targets=spir64`, Level Zero caches on the
+card host): `arcint-469` sha256 `2453e3050e2e912fce65a4b1bb1754bd07b6e6ffc6e5c01e6d8462a8aadcd253`
+(182,951,600 B), `test-backend-ops-469` `a66356a1…` (173,744,952 B), `llama-perplexity-469`
+`99871f14…` (181,386,720 B). The instrumentation build (`GGML_SYCL_FTRACE_HOSTCLOCK` +
+`GGML_SYCL_WALL_ACCT` restored from the `llama-520` scratch tree, never in the series; the
+FTRACE_HOSTCLOCK name is 0731's legacy alias of `GGML_SYCL_FTRACE_DRAIN`) is
+`arcint-469-acct` `b5a6bdd9…`; the 462-patch AOT `bmg-g21` arm is `arcint-512` `5f82e658…` (§24.1);
+the OpenCL reference is `/usr/bin/arcint` package 2.0.1-1. The tree check in the build script
+refused to build unless `gemm.hpp` had `set_deterministic`, `ggml-sycl.cpp` had `MUL_MAT_F32_FLAT`,
+`fattn-dpas.cpp` had `FA_DPAS_WIDE`, `inkling2-ops.cpp` had `LOOP_CONTROL_GEMM`.
+
+### 37.1 Item 1 — the paired throughput table on the 469-patch tree (`measured-here`)
+
+Served qwen4 flags verbatim (`--n-ctx 332032 --prefill-ubatch 2048 --llama-kv q8_0 --llama-threads 8
+--device B70`), `bench.py` metrics, one process a leg, the card unit stopped only for the leg's
+length and restored + verified `:8092 loaded:true` before `B70.lock` was released, the B60 unit never
+touched. **Three interleaved rounds at a quiet host** (load 1.3–4.6, legs
+`bench-512-r{4,5,6}-{ocl,sycl}`; the earlier `r1..r3` ran at load 4–10 and are recorded as
+contaminated, §37.1a). Median of the three rounds:
+
+| metric | OpenCL 2.0.1-1 | SYCL 469 (JIT) | ratio | §24.5 SYCL 462 ratio |
+|---|---:|---:|---:|---:|
+| pp693 | 2153.0 t/s | 1721.5 | **0.800×** | 0.720× |
+| pp4k | 3075.3 | 2351.2 | **0.765×** | 0.821× |
+| pp32k | 2498.2 | 1985.4 | **0.795×** | 0.865× |
+| tg d0 | 115.4 | 83.2 | **0.721×** | 0.726× |
+| tg32k | 111.2 | 70.7 | **0.636×** | 0.641× |
+| warm load | 24–36 s | 3–4 s | 0.1× | 0.09× |
+
+Round spreads are tight: SYCL pp4k 2351.2 / 2366.8 / 2328.4, pp32k 1978.8 / 1985.4 / 1986.2, tg d0
+83.2 / 83.6 / 82.3, tg32k 70.7 / 70.9 / 70.1; OpenCL pp4k 3107.6 / 3071.2 / 3075.3, pp32k
+2506.4 / 2498.2 / 2496.0, tg d0 115.5 / 115.4 / 115.4. The `0749` fusion is on: `/props`
+`downgrades` is `[]` on both arms, 0 `DOWNGRADE` lines, compute buffer 2557 MiB (the OpenCL arm's
+own figure) against 3269 MiB on the 462-patch AOT build (§24.6) — **the 469 tree's compute buffer is
+712 MiB smaller than §24.6's 3269 MiB**. **The §5.4 bar (≤ 5 %) still FAILS** at 0.64–0.80×.
+
+**The JIT-vs-AOT comparison is confounded and is recorded as such.** In one window
+(`aotcmp3-{ocl,512aot,469jit}`, load 4.5–6.5): OpenCL pp4k 3097.6, the **462-patch AOT `bmg-g21`**
+binary pp4k 2514.2 / pp32k 2162.9 / tg d0 82.8 (matching §24.5's 2551.7 / 2168.9 / 83.9), the
+469-patch JIT binary pp4k 2340.6 / pp32k 1988.0 / tg d0 64.2 (a low tg outlier). pp693 is unstable
+on both SYCL arms in that window (1086.6 AOT, 1618.4 JIT, against 2153 OpenCL). The JIT arm's pp32k
+reads 8 % below the AOT arm in the same window, and the 462-patch tree does **not** carry 0753 (the
+f32 broadcast collapse), 0754 (wide prefill FA) or 0756 (LOOP_CONTROL prefill arm) — the 469 tree's
+`pp4k` is not expected to match the 462 AOT arm's until the AOT gate build of 469 is measured. The
+per-op table below is taken on the 469 **acct** JIT binary; the AOT gate build of 469 is not built
+in this window (the Quick Kill-Gate was not passed, §37.4).
+
+#### 37.1a The contaminated rounds (`measured-here`, negative)
+
+The first three interleaved rounds (`bench-512-r{1,2,3}-{ocl,sycl}`) ran at load 4.1–9.9 (other
+workers' legs on the same host: a `test-backend-ops` on `arcint-sycl-528` at 237 % CPU for 16 min,
+the B60 unit cycling). SYCL read pp693 775.2 / 1316.2 / 1645.0, pp4k 2040.6 / 2134.8 / 2272.3,
+pp32k 1016.9 / 1971.8 / 1984.1, tg d0 74.8 / 63.7 / 77.0 — a 2× spread on pp693/pp32k — while
+OpenCL stayed within ±3 % (pp693 2109.4 / 2049.5 / 2145.7, pp4k 3071.5 / 3083.6 / 3099.1, pp32k
+2512.1 / 2501.2 / 2498.2, tg d0 114.8 / 113.8 / 113.3). This is §19.5.1's finding reproduced: the
+SYCL arm is the host-bound one. The `queue-bench2.sh` rerun was refused at first (`REFUSED:
+arcint-qwen4.service is still failed` — the unit had hit `StartLimitBurst` 5/10 min because the
+leg's restore-and-stop cycle raced the service's own start; `reset-failed` added to the restore
+path) and the clean rounds above were taken after it.
+
+### 37.2 Item 1b — the drain-and-clock per-op table, and the Laminar Flow arithmetic (`measured-here`)
+
+The 0730 trace's `device_us` is host-submit time (§33.1); the true instrument is
+`GGML_SYCL_FTRACE_HOSTCLOCK=1` (the c3 instrumentation; 0731's `GGML_SYCL_FTRACE_DRAIN` accepts it
+as a legacy alias), which forces 0701's per-node wait so each `device_us` is that node's serialized
+device time. Traces on the B70 with the **469 acct** binary:
+`trace-512-acct-pp4k` (14336 chars → 3839 tokens, 2044-row ubatch graphs), `trace-512-acct-pp4k-mkloff`
+(same + `GGML_SYCL_ENABLE_MKL_FA=0`), `trace-512-tg` (8 decode steps). The header's probe on this
+card: **602.8 GB/s** read bandwidth, 2.91 µs a launch (median of 9) — the floor calibration is
+`t_floor = 2.91 µs`. The Laminar roof uses the **Xe2 hardware count: 32 Xe2 cores** (BMG-G31 =
+256 XVEs / 8, not the Xe1 16-EU divisor) and the task brief's ~90 TFLOPS XMX DPAS ceiling;
+`ideal_ms = max(bytes / 602.8 GB/s, FLOPs / 90 TFLOPS)` per op and per step.
+
+**The 90 TFLOPS roof is the brief's number, not measured here (`brief`).** Only the 602.8 GB/s and
+the 2.91 µs launch are the card's probe. Every DPAS rate this campaign measured is far lower — the
+MKL FA arm here reads 13.2 TFLOPS, the DPAS FA cells 5.2-9.6 (§31/§36), the FP16 ESIMD grouped
+GEMM 36.7 TFLOPS (§38.2). The FLOP-bound rows' `ideal_ms` and `excess` scale as `1/roof`: at the
+measured 36.7 TFLOPS the `sycl_MUL_MAT_ID` ideal is **109 ms against 182 ms actual** (excess
+73 ms, still the top FLOP-bound row), and at the MKL FA arm's own 13.2 TFLOPS `sycl_fa_mkl_q8_0`'s
+ideal equals its 52 ms actual (no excess). The memory-bound rows (gdn, the HC pair, rms_norm, the
+indexer, MUL, CONCAT) do not depend on the roof, and the ranking below is read off the measured
+`cal ms`, not off the roof.
+
+**Per-op table, 2044-row prefill graph (step 2, mean per graph, floor-calibrated; `%cal` of the
+725.0 ms calibrated total):**
+
+| kernel | n | cal ms | GB | TFLOP | ideal ms | excess ms | ×ideal |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `sycl_MUL_MAT_ID` (q4_K/q5_K/q6_K/iq4_xs experts, 256×8) | 117 | **182.03** | 7.84 | 4.012 | 44.58 | **137.45** | 4.08 |
+| `sycl_mm_dequant_f16_dnnl_q8_0` (dense q8_0, oneDNN f16) | 405 | **117.90** | 10.89 | 7.112 | 79.03 | **38.87** | 1.49 |
+| `sycl_gdn_cache_fused` (GDN chunk, 30 layers) | 30 | **81.21** | 1.07 | — | 1.77 | **79.44** | 45.9 |
+| `sycl_fa_mkl_q8_0` (hsk=256, 16 heads, 2044 rows) | 10 | **52.04** | 0.33 | 0.685 | 7.61 | **44.43** | 6.84 |
+| `sycl_DSV4_HC_POST` | 78 | 42.90 | 5.22 | — | 8.67 | 34.23 | 4.95 |
+| `sycl_rms_norm_mul_fused` | 152 | 39.93 | 6.92 | — | 11.48 | 28.46 | 3.48 |
+| `sycl_LIGHTNING_INDEXER` | 10 | 38.82 | 0.08 | — | 0.13 | **38.69** | 298 |
+| `sycl_MUL` | 303 | 29.60 | 14.28 | — | 23.68 | 5.91 | 1.25 |
+| `sycl_DSV4_HC_PRE` | 79 | 25.16 | 1.32 | — | 2.19 | 22.97 | 11.5 |
+| `sycl_add_add_fused` | 117 | 16.20 | 1.96 | — | 3.25 | 12.95 | 4.98 |
+| `sycl_IM2COL` | 1 | 13.59 | 0.27 | — | 0.44 | 13.15 | 30.9 |
+| `sycl_MUL_MAT_f32` | 118 | 11.67 | 0.84 | 0.144 | 1.60 | 10.07 | 7.29 |
+| `sycl_CONCAT` | 41 | 11.53 | 2.10 | — | 3.48 | 8.05 | 3.31 |
+| `sycl_UNARY` | 290 | 9.19 | 1.26 | — | 2.08 | 7.11 | 4.42 |
+| `sycl_ssm_conv_silu_fused` | 30 | 9.08 | 2.01 | — | 3.33 | 5.75 | 2.73 |
+| `sycl_GLU` | 78 | 8.33 | 1.47 | — | 2.44 | 5.90 | 3.41 |
+| *others* (27 kernels: `CONT` 3.99, `rms_norm_scale_fused` 4.28, `ADD` 7.69, `TOP_K` 2.16, `ARGSORT` 2.22, `mm_bf16_dnnl_bf16` 3.06, …, plus the zero-cal view/reshape/transpose/permute/silu rows) | | 35.78 | | | 88.73 | −52.95 | |
+| **total** | | **725.0** | | | **284.5** (BW 183.4, DPAS 134.4) | **440.5** | **2.55×** |
+
+**The table reconciles: the 16 named rows sum to 689.2 ms, the 27 remaining kernels to 35.8 ms, the
+total to 725.0 ms (the step-2 wall, 43 kernels over 4,873 nodes).** The named rows' `excess` sums
+to 493.3 ms against the total's 440.5 ms because the `others` row carries **−52.95 ms** of excess:
+the view/reshape/transpose/permute/silu rows measure 0.00 ms of calibrated device time (they are
+no-op or folded into their producers) yet the roof model counts their bytes and FLOPs (34.7 + 24.4
++ 3.4 + 0.7 + 3.3 ms of ideal). The `×ideal` column is `cal / ideal`; `298×` is
+`38.82 / 0.13 = 298.6`.
+
+The pp4k wall is 4 graphs: step 1 786 ms, step 2 725 ms, step 3 (3-row tail) 218 ms, plus the cold
+step 0 (115 s, oneDNN JIT). The MKL-off arm (same binary, same window): `sycl_fa_dpas_q8_0` 61.2 ms
+(1.18× the MKL 52.0 ms), `sycl_MUL_MAT_ID` 181.2 ms, `sycl_mm_dequant_f16_dnnl_q8_0` 114.9 ms — the
+FA swap changes one op by +9 ms and nothing else.
+
+**Fire counts on the served Qwen4 graph (`fires-512-469`, `-v`, `GGML_SYCL_MUL_MAT_F32_FLAT_LOG=1 GGML_SYCL_FA_DPAS_LOG=1 GGML_SYCL_LOOP_CONTROL_LOG=1`):** `GGML_SYCL_FA_DPAS_LOG` logs `fattn-dpas: prefill fires=1 q=691 n_kv=768 hsk=256 kvh=2 wide=0` (one line, the fires=1 line; the wide tile is hsk=128 only so `wide=0`), while the 0753 f32-flat log and the 0756 LOOP_CONTROL log emit **0 lines** — the Qwen4 graph has neither the Inkling-2 relative-position-bias f32 broadcast node (0753's shape) nor a LOOP_CONTROL node (0756's op), so on this model those two levers are structurally inert and the 462→469 tree delta is not their effect. (The leg ran at load 16, so its bench rows are not used; only the fire lines are.)
+
+**Decode graph (1 token, step 4, 6.1 ms calibrated):** `sycl_mm_dmmv_q8_0` 333 nodes 1.06 ms,
+`sycl_MUL_MAT_f32` 120 nodes 0.84 ms, `sycl_MUL_MAT_ID` 120 nodes 0.60 ms, `sycl_rms_norm_mul_fused`
+0.42 ms, `sycl_UNARY` 0.32 ms, `sycl_add_add_fused` 0.32 ms, `sycl_SCALE` 0.23 ms, `sycl_ADD` 0.22 ms,
+`sycl_mul_mat_glu_fused_q8_0` 0.17 ms, `sycl_DSV4_HC_PRE/POST` 0.14 ms each, `sycl_SOFT_MAX` 0.13 ms,
+`sycl_fa_dpas_q8_0` 10 nodes 0.10 ms. **Decode's calibrated device time is 6.1 ms a step against
+83.2 t/s = 12.0 ms a step wall — the other ~5.9 ms is per-launch drain floor + host submit**
+(the trace's raw span is **12.5 ms** against the 12.0 ms wall: the 2.91 µs header probe subtracts
+more than half the span, because it is the launch-cost probe and not this graph's own tiny-op
+median — §33.1's B60 figure was 9.0 µs from the graph's own 4,675 tiny ops — so the calibrated
+6.1 ms undercounts the launch-overhead cost; the wall says the decode step is launch-bound, not
+compute-bound).
+
+**The named top-3 obstacles, in `(actual_ms − ideal_ms)` order:**
+
+1. **`sycl_MUL_MAT_ID` — 182.0 ms, 4.08× its 44.6 ms DPAS roof (excess 137.4 ms, 19 % of the
+   graph).** All 117 routed-expert nodes are q4_K (48 nodes, 75.4 ms), q5_K (46, 70.9 ms), q6_K (7,
+   10.7 ms) and iq4_xs (16, 25.4 ms) at `M=512/2048, N=512/2048, tokens=2044, slots=8`; they run
+   the **FP16 grouped-dequant GEMM** (`ggml_sycl_grouped_dequant_gemm_device`), not an INT8 DPAS
+   kernel — only IQ4_NL has an Xe2 INT8 DPAS grouped arm (`0745`). **This is the largest single
+   obstacle and the one to build next for #517**: a Xe2 INT8 DPAS grouped GEMM for q4_K/q5_K/q6_K
+   (the `dense-gemm-iq4nl-i8-xe2.cpp` tile already carries the schedule, the masked route-map
+   gather and the per-tile activation quantizer; the block formats are the work).
+2. **`sycl_gdn_cache_fused` — 81.2 ms, 45.9× its 1.8 ms memory roof (excess 79.4 ms, 11 % of the
+   graph).** The 30 GDN layers run the **one-token-at-a-time ESIMD recurrence**
+   (`launch_gated_delta_net_esimd`, `gated_delta_net.cpp:11-79`: a work-group per (seq, head), a
+   `for t in 0..n_tokens` loop with two `simd<float,128>` reduces per token, 128 `block_load`s of
+   the state per token) — the OpenCL arm runs the chunked XMX DPAS rule (`gdn_chunk_x`,
+   `~/src/inferzero-dec31/zero/kernels/gdn_x.cl`: 32-token chunks, three DPAS products a chunk,
+   the hi/lo f16 split, a state tile per 16 sub-groups). The SYCL tree has no chunked GDN kernel
+   (`gated_delta_net.cpp:565` carries the TODO). At 2,044 tokens × 128 state columns this is the
+   second boulder; a chunked XMX GDN is the #517 lever with the largest relative excess.
+3. **`sycl_fa_mkl_q8_0` — 52.0 ms, 6.84× its 7.61 ms roof (excess 44.4 ms, 6 % of the graph).**
+   `Q=2044, 16 heads, hsk=256, q8_0:q8_0` takes the oneMKL GEMM arm (`BEST_FATTN_KERNEL_MKL`,
+   `fattn.cpp:219-226`: `standard_shape`, `Q>=32`, `n_kv>=1024`, `gqa>=2`), not the XMX DPAS kernel.
+   With `GGML_SYCL_ENABLE_MKL_FA=0` the DPAS arm takes it (`prefill fires=1 q=1778 n_kv=1792
+   hsk=256 kvh=2 wide=0`, the NR16=2 KG=8 tile) at **61.2 ms — 1.18× slower than MKL**, so the
+   dispatch order is right; the gap is the DPAS kernel's hsk=256 prefill tile (the 0754 wide tile is
+   hsk=128 only) and the MKL arm's own efficiency (0.685 TFLOP / 52 ms = 13.2 TFLOPS, 15 % of the
+   90 TFLOPS roof). **The one lever tried this window (`MKL_FA=0`) is negative and was killed at the
+   Quick Kill-Gate** (§37.4).
+
+Beside these: `sycl_LIGHTNING_INDEXER` 38.8 ms at 298× its 0.13 ms roof — the one-row-per-16-lane
+loop `for h in 0..n_head` with `sycl::reduce_over_group` per head (`lightning-indexer.cpp:154-170`,
+16 heads × 2044 tokens × 960 keys), a register-tiled / DPAS form would be the obvious rewrite;
+`sycl_DSV4_HC_PRE/POST` 25.2 + 42.9 ms at 11.5×/4.95× (five-node hc combine, the OpenCL arm fuses
+the row block); `sycl_IM2COL` 13.6 ms one node (30.6×); `sycl_mm_dequant_f16_dnnl_q8_0` 117.9 ms at
+1.49× its roof (the dense q8_0 GEMMs run the FP16 oneDNN dequant GEMM; the 0746 INT8 DPAS arm needs
+the reorder layout, `reordered` only — canonical q8_0 stays on oneDNN; the two big weights
+M=3072/2304 are reordered and do take it).
+
+**A code finding for #517 (`code`, one line):** `ggml-sycl.cpp:336` sets
+`info.devices[i].nsm = prop.get_max_compute_units() / 16;` — an Xe1 divisor. On Xe2 one Xe2 core is
+8 XVEs, so `max_compute_units` (256) / 16 reports **16** where the card has **32** Xe2 cores.
+Two readers compensate: `fattn-dpas.cpp:773` sets `xe_cores = nsm * 2` (= 32, and 0754's own
+comment names the divisor) and `topk-radix.cpp:217-232` multiplies by a named
+`SYCL_TOP_K_RADIX_GROUPS_PER_NSM = 2` whose comment says the field reads half the cores. The
+**bare** readers are `fattn-common.hpp:1144/1149/1170` (`max_blocks = max_blocks_per_sm * nsm`,
+`blocks_per_wave = nsm * max_blocks_per_sm`), which size the TILE/VEC FA wave on half the card's
+cores. Flagged for #517; not changed here.
+
+### 37.3 Item 2 — the `MOE_GU` bound contradiction: disposition (`measured-here` + `code`)
+
+§23.3 already recorded this disposition on the 507b binary; this re-measures it on the 469 JIT tree
+and finds the same answer, the same order and a few per cent apart (5.51 / 4.91 / 5.53e-5 against
+5.05 / 5.29 / 5.36e-5, twin 2.58e-5 against 2.49e-5).
+
+On the 469 JIT binary on the B70 (`GGML_TEST_PRINT_NMSE=1`, legs `tbo-512-moe-gu`,
+`tbo-512-mmid-twin`): **`MOE_GU` 0/3** (q4_K nmse 5.51e-5, q5_K 4.91e-5, q6_K 5.53e-5 against a
+**1e-7** bound — 500× over), and the **unfused twin**
+`MUL_MAT_ID(type_a=q4_K,type_b=f32,n_mats=16,n_used=8,b=0,m=512,n=1,k=2048)` **1/1 PASS, nmse
+2.58e-5 against its own 5e-4 bound**. `code`: `tests/test-backend-ops.cpp:9985-9996` holds the fused
+case to `max_nmse_err() { return 1e-7; }` with a comment that says the twin's bound is "the default
+1e-7", while `test_mul_mat_id::max_nmse_err()` (`:9465`) is **5e-4**. **Disposition: the test's
+bound, not a SYCL arithmetic defect** — the fused case's error (5e-5) is the same order as its
+unfused twin's error against the CPU product (2.6e-5), and the unfused twin is held to 5e-4 and
+passes. **No re-bounding was done** (the bound's own comment states the 1e-7 intent and the
+contradiction belongs to whoever owns `test_moe_gate_up_swiglu`); the row is reported, not fixed.
+Also confirmed on the B70 469 binary: `TOP_K_MASK` **38/38**, `TOP_K,ARGSORT` **641/641** (legs
+`tbo-512-topk-mask`, `tbo-512-sort`), no new FAIL class.
+
+### 37.4 Item 3 — the Quick Kill-Gate: `GGML_SYCL_ENABLE_MKL_FA=0` (`measured-here`, negative)
+
+One round, served config, legs `mklfa-on` / `mklfa-off` (load 3.3–4.8):
+
+| metric | default (MKL FA) | `GGML_SYCL_ENABLE_MKL_FA=0` | Δ |
+|---|---:|---:|---:|
+| pp693 | 1698.7 | 1503.9 | −11.5 % |
+| pp4k | 2370.3 | 2349.6 | **−0.9 %** |
+| pp32k | 1995.2 | 1859.5 | **−6.8 %** |
+| tg d0 | 82.5 | 84.9 | +2.9 % (noise) |
+| tg32k | 70.4 | 69.1 | −1.8 % |
+
+The lever **fired** — `fattn-dpas: prefill fires=1 q=1778 n_kv=1792 hsk=256 kvh=2 wide=0` in the
+`mklfa-off` server log (fires > 0) — and the drain-and-clock trace confirms the swap
+(`sycl_fa_dpas_q8_0` 61.2 ms against `sycl_fa_mkl_q8_0` 52.0 ms). pp4k moves **< 3 %** and pp32k
+regresses: **Quick Kill-Gate STOP**. No patch, no switch parked; the MKL-first dispatch stands.
+Per the rule, no KL / needle / AOT / perplexity ceremony follows.
+
+### 37.5 Item 4 — MTP at the served context (`measured-here`)
+
+The §19.7 refusal was at compute 3878 MiB; the 469 tree's compute buffer is **2557 MiB** (−1321 MiB).
+Of that, §24.6 measured the `0749` fusion at **−609 MiB** (3878 → 3269); the other **−712 MiB**
+against §24.6's 3269 MiB is not attributed to any patch in 462 → 469 (0753, 0754 and 0756 are
+inert on the Qwen4 graph per §37.2's fire counts) and is recorded as unexplained. `--llama-mtp 2`
+at the served `n_ctx 332032` on the
+469 JIT binary (`mtp2-332k-469`): **starts** — spill guard `weights 22224 + context 4375 + compute
+2557 + draft/head 1096 + margin 422 = 30674 of 31023 MiB (98.9 %)`, `start fits`, load line
+`… 1 lane x 332032 ctx; MTP drafts up to 2`, `/props` `mtp: {enabled: true, policy: off, requested:
+on}`. The §19.7 refusal is **closed** by the smaller compute buffer (a boot-only probe; no MTP
+acceptance or throughput leg was run).
+
+### 37.6 Dispositions (evidence class on every row)
+
+| finding | evidence class |
+|---|---|
+| paired throughput on the 469 JIT tree (quiet host, 3 interleaved rounds, median): pp693 1721.5 (0.800×), pp4k 2351.2 (0.765×), pp32k 1985.4 (0.795×), tg d0 83.2 (0.721×), tg32k 70.7 (0.636×) against OpenCL 2.0.1-1; `/props` `downgrades` `[]`, compute 2557 MiB | `measured-here` (legs `bench-512-r{4,5,6}-{ocl,sycl}`) |
+| the r1–r3 rounds at load 4–10 are contaminated (SYCL pp693 775–1645, pp32k 1017–1984; OpenCL stable ±3 %); the SYCL arm is the host-bound one | `measured-here` (legs `bench-512-r{1,2,3}-*`) |
+| the JIT-vs-AOT comparison is confounded by the tree delta (462 AOT lacks 0753/0754/0756); in one window 462 AOT pp32k 2162.9 / 469 JIT 1988.0, pp4k 2514.2 / 2340.6; the AOT gate build of 469 was not built | `measured-here` (legs `aotcmp3-*`, `aotcmp2-*`) |
+| drain-and-clock per-op table on the 469 acct binary, 2044-row prefill graph: total 725.0 ms calibrated, ideal 284.5 ms (602.8 GB/s measured, the 90 TFLOPS roof is the `brief`'s, 32 Xe2 cores), 2.55× the roof; the 16 named rows sum 689.2 ms + 27 others 35.8 ms = 725.0 ms; top-3 excess: `sycl_MUL_MAT_ID` 182.0 ms (4.08×), `sycl_gdn_cache_fused` 81.2 ms (45.9×), `sycl_fa_mkl_q8_0` 52.0 ms (6.84×); then `sycl_LIGHTNING_INDEXER` 38.8 ms (298×), `sycl_DSV4_HC_PRE/POST` 25.2/42.9 ms, `sycl_IM2COL` 13.6 ms (30.6×), `sycl_mm_dequant_f16_dnnl_q8_0` 117.9 ms (1.49×) | `measured-here` (legs `trace-512-acct-pp4k`, `trace-512-acct-pp4k-mkloff`, `trace-512-tg`; `laminar.py`, `trace-parse.py`; the 90 TFLOPS roof is `brief`) |
+| decode graph calibrated 6.1 ms a step against 12.0 ms wall at 83.2 t/s; the trace's raw span is 12.5 ms (the 2.91 µs header probe subtracts more than half of it — it is the launch-cost probe, not the graph's own tiny-op median) — the decode step is launch-bound, not compute-bound | `measured-here` (leg `trace-512-tg`) |
+| `sycl_MUL_MAT_ID` on the Qwen4 experts (q4_K/q5_K/q6_K/iq4_xs, M=512/2048, N=512/2048, tokens=2044, slots=8) runs the FP16 grouped-dequant GEMM — only IQ4_NL has the Xe2 INT8 DPAS grouped arm (0745) | `measured-here` (trace kernel names) + `code` (`ggml_sycl_mul_mat_id`, `fused-gemm.cpp`) |
+| `sycl_gdn_cache_fused` runs the one-token ESIMD recurrence (`launch_gated_delta_net_esimd`, `gated_delta_net.cpp:11-79`); no chunked XMX GDN kernel exists in SYCL (`:565` TODO); the reference runs `gdn_chunk_x` (32-token chunks, DPAS, `~/src/inferzero-dec31/zero/kernels/gdn_x.cl`) | `code` + `measured-here` (trace) |
+| `sycl_fa_mkl_q8_0` takes the Qwen4 hsk=256 prefill FA (0.685 TFLOP / 52 ms = 13.2 TFLOPS, 15 % of the roof); `MKL_FA=0` hands it to the DPAS kernel at 61.2 ms (1.18× slower) — the dispatch order is right, the DPAS hsk=256 prefill tile is the gap | `measured-here` (legs `trace-512-acct-pp4k`, `-mkloff`, `mklfa-*`) + `code` (`fattn.cpp:219-226`) |
+| `ggml-sycl.cpp:336` `nsm = max_compute_units / 16` under-reports the B70's Xe2 cores 2× (16 vs 32); `fattn-dpas.cpp:773` (`xe_cores = nsm * 2`) and `topk-radix.cpp:232` (`GROUPS_PER_NSM = 2`) compensate, the bare `fattn-common.hpp:1144/1149/1170` wave sizing (`max_blocks_per_sm * nsm`) does not | `code` |
+| `MOE_GU` 0/3 (nmse 5.51/4.91/5.53e-5 vs 1e-7); unfused twin `MUL_MAT_ID` 1/1 PASS at 2.58e-5 vs its 5e-4 bound; the fused case's comment says the twin's bound is 1e-7 but `test_mul_mat_id::max_nmse_err` is 5e-4 → **test-bound mismatch, not a SYCL arithmetic defect**; not re-bounded | `measured-here` (legs `tbo-512-moe-gu`, `tbo-512-mmid-twin`) + `code` (`test-backend-ops.cpp:9985-9996, 9465`) |
+| `TOP_K_MASK` 38/38, `TOP_K,ARGSORT` 641/641 on the B70 469 binary | `measured-here` (legs `tbo-512-topk-mask`, `tbo-512-sort`) |
+| Quick Kill-Gate: `GGML_SYCL_ENABLE_MKL_FA=0` fired (`prefill fires=1 q=1778 n_kv=1792 hsk=256 kvh=2 wide=0`) and moved pp4k −0.9 %, pp32k −6.8 % → **STOP, negative, dropped** | `measured-here` (legs `mklfa-on`, `mklfa-off`) |
+| MTP 2 at the served 332,032 context now **starts** on the 469 tree (spill guard 30,674 of 31,023 MiB = 98.9 %, compute 2557 MiB, `MTP drafts up to 2`) — §19.7's refusal closed | `measured-here` (leg `mtp2-332k-469`) |
+
+### 37.7 What is left for #517 (hand-off)
+
+The per-op table (§37.2) is the hand-off. In excess order: (1) a Xe2 INT8 DPAS grouped GEMM for the
+q4_K/q5_K/q6_K/iq4_xs experts (`sycl_MUL_MAT_ID`, 137 ms excess); (2) a chunked XMX GDN kernel
+(`sycl_gdn_cache_fused`, 79 ms excess — the reference's `gdn_x.cl` is the model); (3) the DPAS
+prefill FA at hsk=256 (52 ms excess, the MKL arm is 13.2 TFLOPS); then the lightning indexer (39 ms,
+298× its roof), the hc combine pair (68 ms), IM2COL (13 ms). The `nsm / 16` divisor is a one-line
+finding. The 469 AOT gate build (`-DGGML_SYCL_DEVICE_ARCH=bmg-g21`, as the 462 binaries were) is
+not built; the JIT dev binary was used for every leg here. Card host root: `arcint-sycl-512/` —
+`legs/`, `bin/` (`arcint-469`, `arcint-469-acct`, `test-backend-ops-469`, `llama-perplexity-469`,
+the env wrappers), `lib.sh`, `sampler.sh`, `serve-leg.sh`, `tbo-leg.sh`, `trace-leg.sh`,
+`trace-parse.py`, `laminar.py`, `bench.py`, `queue-*.sh`; the build host:
+`~/movetosycl-work/build-469.sh`, `build-469-acct.sh`, `~/llama-469`, `~/build-469`,
+`~/build-469-ops`. Teardown: every leg held and released `B70.lock`, restored and verified
+`arcint-qwen4.service` `:8092 loaded:true` before releasing it (a `reset-failed` was added to the
+restore path after the unit hit its `StartLimitBurst` 5/10 min during the r1–r3 leg cycle); the B60
+unit was never stopped or restarted by this session; the lock at the end of the window is held by
+the #517 worker (`w1-tbo-trace`), whose script restores the unit on exit.
