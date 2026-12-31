@@ -4789,3 +4789,180 @@ parallel regate campaign (TQ #514) share — in addition to its own per-worker l
 ports moved to a disjoint range (19581-19589, disjoint from the regate campaign's 19551-19559). The
 flock is the serialization point and releases on leg exit. The race-corrupted legs are preserved aside;
 the A/B re-ran clean on the new lock (§29.4).
+
+## 30. TQ #520 — the broadcast f32 MUL_MAT collapses into one flat 2D GEMM (`0753`, provisional number; card host, `measured-here`)
+
+**Section number: §30** — written as provisional §30 on the task branch (the integrated tree carried §19–§27; #514 took §28, #518 §29); on integration onto `movetosycl` this entry stays §30, with #521 (§31, wide-tile prefill FA), #522 (§32, decode/verify tail fusion) and #523 (§33, the prefill wall-clock gap) following.
+Patch slot 0753 on `feat/sycl-bcast3d-mulmat-f32-520` (467 patches; the series is 0001-0753).
+
+### 30.1 The mechanism: 1024 tiny GEMMs a node, 48 nodes a prefill graph
+
+The served Inkling-2 relative-position-bias GEMM (`blk.N.attn_rel_bias.weight`, PAD'd to `[16, 1025]`,
+f32) is a MUL_MAT with a broadcast src0: `src0 ne=[16, 1025, 1, 1]` (ne02 = ne03 = 1), `src1
+ne=[16, 24, 1024, 1]`, dst `ne=[1025, 24, 1024, 1]`, all contiguous. The device loop
+(`ggml_sycl_op_mul_mat`, `ggml/src/ggml-sycl/ggml-sycl.cpp`) runs one GEMM per `i0` in `0..ne13*ne12`:
+1024 slices of 1025 x 24 x 16 = 393,600 MACs each (the gate's `gemm_flops` is `row_diff * src1_ncols *
+ne10` — MACs, 2 FLOPs each). The f32 branch of `ggml_sycl_op_mul_mat_sycl`
+computes `gemm_flops = row_diff * src1_ncols * ne10` per call — 393,600, below
+`SYCL_F32_DNNL_MIN_GEMM_FLOPS` (256^3 = 16.7 M — MACs, the same convention) — so every slice goes to
+`oneapi::mkl::blas::column_major::gemm` directly: **1024 tiny launches a node, 48 nodes a 1,024-row
+prefill graph = 49,152 launches a ubatch**.
+
+The smoking gun is #514's post-0747 trace (`trace-514-pp4k`, prefill step 2, ubatch=1024, re-parsed
+from the raw `trace.jsonl` for this TQ): the 48 `sycl_MUL_MAT_f32` nodes of `ne=[1025, 24, 1024, 1]`
+take **1082.2 ms of the 1213.8 ms step (89.2 %)**; per node median 22.61 ms (min 10.01, max 30.63).
+Steps 1/3/5 read 83.6-89.6 %; the 442-row tail step (step 4, `ne=[1025, 24, 442, 1]`) 495.9 ms. The
+warm leg's dspark-verify steps carry the same op at `ne=[1025, 24, {2,3,4}, 1]`: 3.86-7.60 ms, 8.4-13.2 %
+of a 41.7-57.8 ms verify step (the #520 brief's "14-19 %" is above this re-parse; the raw file is the
+record). The flat 2D f32 MUL_MAT nodes beside it (`ne=[128, 24576, 1, 1]` etc.) take 8-27 us each —
+the same op class at the oneDNN threshold runs two orders of magnitude faster per node.
+
+### 30.2 The collapse (`0753`)
+
+In `ggml_sycl_op_mul_mat`, when all of: non-split single device, `src0->ne[2] == 1 && src0->ne[3] == 1`
+(the existing `GGML_ASSERT(ne12 >= ne02 && ne12 % ne02 == 0)` then forces ne13 == 1 for the served
+shape; the gate keeps `ne12*ne13 > 1`), `src1_is_contiguous && ggml_is_contiguous(dst)`, the op is the
+f32 fallback (`op == ggml_sycl_op_mul_mat_sycl`, `src0->type == GGML_TYPE_F32`), and the switch is on —
+the slice loop runs once with `src1_ncols_call = ne11*ne12*ne13`. The equivalence is the offset
+arithmetic itself: `src1_ddf_i = src1 + (i0*ne11 + col0)*ne10*ts` and `dst_dd_i = dst + (i0*ne1 +
+col0)*ne0` are exactly the flat row/column offsets of one GEMM over N = ne11*ne12 columns (src0's
+block is the same for every i0 because ne02 == ne03 == 1; f32 has no reorder). The served node becomes
+one 1025 x 24576 x 16 = 403.0 M MACs = 806 MFLOP GEMM — above the oneDNN threshold, `row_gemm`, one launch.
+
+**f32 src0 only.** The quantized per-slice paths (mmvq/mmq) keep their per-type staging; the collapse
+is not proven for them and the measured mechanism is f32. The multi-device split path is untouched
+(the gate requires `!split`).
+
+Instruments (`docs/switches.md`): `GGML_SYCL_MUL_MAT_F32_FLAT` (default 1, the lever),
+`GGML_SYCL_MUL_MAT_F32_FLAT_BREAK` (red-case: the collapsed GEMM computes only the first slice's
+columns — every broadcast 3D case must FAIL), `GGML_SYCL_MUL_MAT_F32_FLAT_LOG` (fire count, first +
+every 100th, INFO). The fire counter makes fires == 0 visible: a lever A/B that never fired is invalid,
+never "no speedup".
+
+### 30.3 The red/green case
+
+`tests/test-backend-ops.cpp` gains two f32 broadcast cases: the served geometry exactly
+(`m=1025, n=24, k=16, bs={1,1}, nr={1024,1}` → src0 `[16, 1025, 1, 1]`, src1 `[16, 24, 1024, 1]`,
+dst `[1025, 24, 1024, 1]`) and a smaller one (`8, 3, 16, nr={5,1}`). Prior art checked first: 0441's
+`test_mul_mat_f32k16("inkling_rel_table", 1025, 24, 16, t)` family (t = 1..5, 8, 1024) already carries
+the served geometry as a tagged subclass — the new cases are the plain `test_mul_mat` form the brief
+names plus a smaller m/n the family does not cover, and the red leg counts both (8 broadcast failures
+under BREAK: the two new + the family's t = 2..8, 1024; t = 1 keeps passing, ne12 = 1 never fires).
+Green with the collapse ON,
+red with `GGML_SYCL_MUL_MAT_F32_FLAT_BREAK=1` (exactly these cases fail; the 2D and decode shapes keep
+passing), and the old path (`GGML_SYCL_MUL_MAT_F32_FLAT=0`) passes them too — the collapse equals the
+per-slice GEMMs to the battery's tolerance.
+
+A permuted-src0 companion was tried and dropped (`measured-here` + `code`): `per={1,0,2,3}` makes src0
+transposed, which the graph builder forbids for MUL_MAT — `ggml_mul_mat_ext`'s
+`GGML_ASSERT(!ggml_is_transposed(a))` (ggml.c:3555) aborts the test process at graph build (the crash
+is the card row: the first battery run died there after the served-geometry and small-broadcast cases
+passed, `fires=1 m=1025 n=24576 k=16 slices=1024` logged). `per={0,2,1,3}` — the permutation class the
+enabled battery does use (all of them n=1 decode shapes, where the MMV path runs, not the GEMM
+fallback) — at a GEMM-fallback shape would exercise the f32 branch's pre-existing contiguous-src0
+assumption: the leading dimension is hardcoded `ne00` at the oneMKL call site and `stra1=k` at the
+oneDNN `row_gemm` call site (`code`, `gemm.hpp`'s `row_gemm` → `gemm`), so a non-contiguous f32 src0
+would misbehave with or without 0753 — the collapse passes the identical `src0_dd_i` pointer to the
+identical op as the per-slice loop and changes only `src1_ncols_call` and the loop count. Out of
+scope; recorded as the negative.
+
+### 30.4 The card row
+
+**Ops battery (card host, B60, `measured-here`, 2026-12-31).** The `-o MUL_MAT` filter carries 3689
+cases on the 467-patch tree (3687 on the 466 tree — the two new cases). Five legs, one process a leg,
+each on the shared B60 flock:
+
+| leg | arm | result | FAILs |
+|---|---|---|---|
+| `tbo-520-green` | `FLAT` default ON + `LOG` | 3687/3689 | the known q8_0 big NaN pair only |
+| `tbo-520-red` | `FLAT_BREAK=1` | 3659/3689 | 28 broadcast-3D cases + the q8_0 pair |
+| `tbo-520-equiv` | `FLAT=0` (old slice loop) | 3687/3689 | the q8_0 pair only; zero fire lines |
+| `tbo-520-base466` | the 466-patch binary | 3685/3687 | the q8_0 pair — the identical set #514's battery logged |
+| `tbo-520-i2ops` | `FLAT` ON, served-config ops subset | 212/212 | none |
+
+The red leg is wider than the two new cases: **28 broadcast-3D f32 cases fail under BREAK** — the two
+new ones plus 26 the battery already carried (the 0441 `inkling_rel_table` family at t = 2..8 and 1024,
+the m = 16 t = 2 family at type_b f32/f16, the m = 2304 nb = 512/2048 family, the m = 1056/1057
+`per=[0,2,1,3]` family, the weights-buffer n2 = 2 family) — and all 28 pass with the collapse ON and
+with the old slice loop. The t = 1 case keeps passing under BREAK (ne12 = 1, the gate never fires).
+So the collapse is numerically equal to the per-slice GEMMs across every broadcast layout the battery
+contains (contiguous, permuted-src1, weights-buffer), and the BREAK instrument reds exactly the
+broadcast-3D set and nothing else. The fire line proves the mechanism on the served geometry:
+`ggml-sycl: mul_mat f32 flat fires=1 m=1025 n=24576 k=16 slices=1024`.
+
+**Paired served-config bench (card host, B60, `measured-here`, 2026-12-31).** One process a leg,
+three interleaved rounds, OFF (`FLAT=0`) vs ON (default), served Inkling-2 config (`--prefill-ubatch
+1024 --llama-kv q8_0:q4_0 --llama-dflash 3`), `bench-503.py` warmup/pp693/pp4k/tg_d0/pp32k/tg32k.
+Medians of three; per-round spread within an arm is under 0.2 % on every phase:
+
+| phase | OFF tps | ON tps | Δ |
+|---|---|---|---|
+| pp693 | 680.6 | 734.0 | **+7.8 %** |
+| pp4k | 735.9 | 822.4 | **+11.8 %** |
+| pp32k | 569.8 | 619.4 | **+8.7 %** |
+| tg_d0 | 22.5 | 22.6 | +0.4 % (no regression) |
+| tg32k | 25.8 | 26.0 | +0.8 % |
+
+The OFF arm reproduces the 466-patch tree's own numbers (pp32k 569.8 vs the 466-patch battery's
+569.0), so the pair is anchored, not relative. **Fires:** 0 fire lines in every OFF leg (the gate is
+off — nothing fires, as designed); 128 fire lines in every ON leg (the line fires at fires == 1 or fires % 100 == 0, so 128 lines ⇒
+fires ∈ [12,700, 12,799] — ≥ 12,700 fired collapses per leg across prefill ubatches and dspark-verify
+steps). **Residency/guard:** peak
+drm_resident 23,990–23,997 MiB both arms (under the 24,212 MiB guard), gtt flat at 1,927 MiB, zero
+eviction events in any server log. `accept_pct` identical per phase across arms (71.4/62.5/44.4/25.1/
+44.4/41.3) — sampling behaviour unchanged, consistent with the bit-identical captures below.
+
+The wall-clock deltas are smaller than the node-level win × ubatch count would suggest. The phase
+delta is the removed device tail diluted by the rest of the request's wall time. **The host-bound
+reading is refuted:** OpenCL 2.0.1-1 on the identical host runs the same host tokenization path and
+finishes pp32k in 34.1 s and pp4k in 3.62 s (against SYCL's 59.0 s / 6.6 s in the bench), so the
+remaining wall is not per-request host work. The 0730 trace's `device_us` total (107 ms/ubatch)
+under-reports real wall (1,230–1,638 ms/ubatch — the trace exporter's own caveat), and the gap
+(~900–1,100 ms/ubatch) is **unattributed SYCL wall time**, opened as follow-up TQ #523.
+
+**KL pair (§18.3, card host, `measured-here`).** b = 512, chunks = 4, window 0, scored with
+`capture_vs_capture.py` against the f32 reference capture. Baseline = two OFF runs (twins),
+candidate = ON run. The three b512 captures are **bit-identical** (sha256
+`f68083c8dd8bf972e013a1bfb254f497d26eb0d2763d2e475b344d9c9e8527cc` for a, b and cand) — and that sha
+is the 466-patch tree's own SYCL capture sha from the #514 row: the OFF arm of the 467-patch tree is
+byte-for-byte the pre-patch tree, and the collapsed GEMM did not flip a single recorded logit bit at
+b512. The b1024 pair (chunks = 2) is likewise bit-identical across arms (sha
+`919ab87b88221a8774186cebfe7456c700f19b06c65e5d4a53c3258e66394a58`). Twin scoring: baseline-twin mean
+KL 0.0096 (spread 0.0000), candidate mean KL 0.0096, **difference +0.0000, argmax +0.0000 — pass**
+(bar ≤ +0.03 nats; argmax agreement 0.9741 both arms). The collapse changes the summation order of
+the rel-bias GEMM, and the change is below the capture's uint16 log_softmax resolution at both batch
+sizes — the answer-level KL is exactly the baseline's.
+
+**Trace leg (card host, `measured-here`).** pp4k request, FLAT ON, `trace.jsonl` 34 MB, 9 fire lines (≥ 800 fires; the shape census below lists
+528 fired rel-bias nodes across the leg, so the fire counter's trace-leg figure and the census do not
+square exactly — recorded as a discrepancy, not reconciled). The 48 per-layer `sycl_MUL_MAT_f32` rel-bias nodes at the served geometry
+(ne = [1025, 24, 1024, 1]) now cost **2.0 ms per 1024-row ubatch** (42 µs/node — 806 MFLOP at ≈ 19
+TFLOPS, one launch each) against the 466-patch trace's **1082.2 ms** (22.55 ms/node = 1024 tiny-GEMM
+launches each): **541× on the op, 11.3× on the ubatch step** (step total 1213.8 → 107.4 ms; the op's
+share of the step 89.2 % → 1.9 %). Shape census across the leg: (1025,24,1024,1) × 192 (four full
+ubatches), (1025,24,442,1) × 48 (the 442-token tail), dspark-verify shapes (1025,24,{2,3,4},1) × 240
+and (1025,24,12,1) × 48 — the collapse fires on the verify steps too (one launch per node instead of
+ne12); verify-step rel-bias total 21.4 ms over four steps ≈ 5.4 ms/step against the 6–9 ms/step the
+466-patch trace logged. Step 0 (5,955 ms) is the first-graph compile, present in every trace leg.
+
+### 30.5 The settle
+
+**Default-ON** (the code default is 1; the card row above is the settle evidence). The lever fired in
+its exact regime — served Inkling-2 prefill ubatch=1024 and dspark-verify steps, ≥ 12,700 collapses
+per bench leg, 0 in every OFF leg — so the fires > 0 precondition is met, not assumed. The red leg
+reds exactly the 28 broadcast-3D cases and nothing else; the equiv leg (FLAT=0) is bit-identical to
+the 466-patch tree; the KL pair is bit-identical; the bench is +7.8–11.8 % on the pp phases with no
+decode regression and no residency change. Per the lever & switch discipline (settle binary, no
+parking): the shipping default is ON, and the three env knobs stay as **test instruments**, not as a
+parked off-switch — `GGML_SYCL_MUL_MAT_F32_FLAT=0` (A/B baseline / equiv leg),
+`GGML_SYCL_MUL_MAT_F32_FLAT_BREAK=1` (red leg: keeps the collapse but sets `src1_ncols_call = ne11`, so only the first slice's columns are computed — every broadcast 3D case fails),
+`GGML_SYCL_MUL_MAT_F32_FLAT_LOG=1` (harvests the fire line; the counter increments unconditionally —
+one `std::atomic<int64_t>::fetch_add` per fired collapse, a static in the `no_quantize_q8_1`
+instantiation only, estimated at a few ns a node, not measured; the log only under LOG). Rows in
+`docs/switches.md`.
+
+What is left for the integrator: nothing on the card side. The patch is slot 0753, the branch carries
+467 patches, and the renumbering on integration is the coordinator's. The open item is the unattributed
+SYCL wall time: post-collapse the trace's device_us sums to 107 ms/ubatch while the real wall is
+1,230–1,638 ms/ubatch, and OpenCL on the identical host runs the same host path faster (34.1 s vs
+59.0 s at pp32k) — so the gap is not host tokenization; it is followed up in TQ #523.
