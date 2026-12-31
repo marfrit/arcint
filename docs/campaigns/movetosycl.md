@@ -5174,9 +5174,9 @@ Not measured in this window (recorded, not hidden):
 ## 32. The prefill FA boulder: where the 4x actually is, and two negatives (card host, `measured-here`)
 
 **Date 2026-12-31. Evidence class on every row. Card B60 `8086:e211` (DRM `card0`), SYCL0. This section
-records the measurement campaign of the 0755 slot; the 0755 patch itself is not in this tree (see
-§32.5). All numbers are `test-backend-ops perf` on one binary per row, one window, the served Inkling
-FA shape unless the row says otherwise.**
+records the measurement campaign of the 0757 slot; the patch that fills it is §36's `0757`
+(`0757-sycl-fa-dpas-wide-128grf.patch`). All numbers are `test-backend-ops perf` on one binary per
+row, one window, the served Inkling FA shape unless the row says otherwise.**
 
 ### 32.1 The question §31 left open
 
@@ -5200,7 +5200,9 @@ tree, AOT `bmg-g21`), B60, one leg:
 | `nh=2,nr23=[16,1],kv=4096,nb=1024` | 1024 | 4096 | **none** | 2888.03 | **23.79** |
 
 **The 0754 wide tile reaches 21.90-23.79 TFLOPS on a q8_0 prefill shape without the indexed bias - 0.89-0.97x
-of the card's XMX ceiling - in the same binary and window that reads 6.02 on the served shape.** So the
+of the card's XMX ceiling - in the same binary and window that reads 6.02 on the served shape.**
+(→ §36.2: these two rows are the MKL FA kernel, not the wide tile - the shapes meet the MKL gate, and with
+the routing forced the same binary reads 5.20-7.66 TFLOPS. The paragraph below is left as it was written.) So the
 DPAS math, the SLM staging and the `o[NR16][XT]` register pressure of the wide tile are *not* the 4x:
 they are already at the ceiling on the bias-free shape. What the served shape adds is the indexed-bias
 and mask read of the S writeback (§32.3), plus the short key count (1536 keys, 48 tiles of 32, against
@@ -5260,10 +5262,10 @@ would be a label, not evidence.
 
 ### 32.5 The disposition (`code` + `measured-here`)
 
-**No patch ships from this section.** The 0755 slot is free: this tree is the 468-patch series
-(`EXPECTED_PATCHES` 468) with §32 as the record, so the four lints stay green without a new patch, and
-the experiment instruments (`GGML_SYCL_FA_DPAS_DIAG`, `GGML_SYCL_FA_DPAS_LG_FORCE`) exist only in the
-experiment builds on the build host, never in the series.
+**No patch ships from this section.** The section is the record only (it was written on the 468-patch
+tree, `EXPECTED_PATCHES` 468); the slot it measured is filled by §36's `0757`, and the experiment
+instruments (`GGML_SYCL_FA_DPAS_DIAG`, `GGML_SYCL_FA_DPAS_LG_FORCE`) exist only in the experiment
+builds on the build host, never in the series.
 
 | Finding | Evidence class |
 |---|---|
@@ -5649,3 +5651,252 @@ contention (the quiet-host decode is device-bound).
 **What is left for the coordinator.** Nothing to renumber (integrated as §35); no code merge, no patch renumber, no card leg. The drafter's **bf16** MUL_MATs are the one
 remaining oneDNN decline class on this config — a separate lever (a native bf16 GEMM or a bf16→f16
 conversion before the oneDNN route), not part of this slot and not measured here.
+
+
+## 36. TQ #528 — the wide tile's register file (0757): the 2.8x was the MKL path, and the 256-register file is the DPAS tile's own tax (card host, `measured-here`)
+
+**Date 2026-12-31. Evidence class on every row. Card B60 `8086:e211` (DRM `card0`), SYCL0. This
+section records the 0757 slot. Every number is `test-backend-ops perf` on one binary per block, one
+window, unless the row says otherwise; the served shape is hsk=128, nh=8, nr23=[3,1], q8_0:q8_0,
+indexed bias 1025 bins, the model's layout.**
+
+### 36.1 The question, and the arm that answered it wrongly
+
+§32.2 read 21.90 / 23.79 TFLOPS on the "bias-free" shapes `nh=2,nr23=[16,1],kv=4096,nb=512/1024`
+against 6.02 on the served shape, in one binary and one window, and concluded that the wide tile's
+DPAS math, SLM staging and register pressure "are already at the ceiling" and that the served shape's
+missing 2.8x is the bias, the short key count and the GQA-3 packing. E2 below runs that arm's own
+matrix with the kernel held fixed.
+
+### 36.2 E2 — the key-count x GQA matrix, with the DPAS kernel held fixed (`measured-here`)
+
+The bias-free shapes of §32.2 are `mask && !sinks && !bias && GQA >= 2 && Q >= 32 && n_kv >= 1024`,
+which is the MKL FA gate (`ggml_sycl_get_best_fattn_kernel`, `fattn.cpp:203-209`). **They never ran the
+DPAS kernel.** Forcing the DPAS path (`GGML_SYCL_ENABLE_MKL_FA=0 GGML_SYCL_FA_ONEDNN=0`, confirmed by
+`GGML_SYCL_MKL_FA_DEBUG=1`: 7,660 + 521 `DPAS` dispatch lines, 0 MKL) gives, one binary (`d1d4dd80…`,
+JIT `spir64`), nb=512, bias-free, sinks off:
+
+| GQA | keys | us/run | TFLOPS |
+|---:|---:|---:|---:|
+| 3 | 1536 | 1261 | 7.66 |
+| 16 | 1536 | 1736 | 7.42 |
+| 3 | 4096 | 4789 | 5.38 |
+| 16 | 4096 | 6582 | 5.20 |
+
+**The wide tile reads 5.2-7.7 TFLOPS at every GQA and key count; it is 1.4x *slower* at 4096 keys than
+at 1536.** The "2.8x structural loss" of §32 is MKL against DPAS, not the GQA-3 row packing and not the
+key count. §32.2's 21.90/23.79 rows are an MKL measurement mislabelled as the wide tile. The same
+matrix with the default routing reads 20.24 (G 16, kv 4096), 18.11 (G 3, kv 4096), 16.69 (G 16, kv
+1536), 15.33 (G 3, kv 1536): the GQA-3 shape is the slowest of the four under MKL too, and the 1536-key
+rows there read 15.33 (G 3) and 16.69 (G 16), against 15.12/15.44 for the same shapes with the kernels
+forced: a mixed-routing table, which is why the matrix above is read with the routing forced.
+
+### 36.3 E3 — what the served shape carries besides the bias and the mask (`measured-here`)
+
+One factor at a time at the served shape (G 3, kv 1536, nb 512), the default routing, binary `d1d4dd80…`:
+
+| sinks | bias | layout | us/run | TFLOPS |
+|---:|---:|---|---:|---:|
+| 0 | 0 | plain | 626 | 15.4 |
+| 0 | 0 | twin (port 2, window 1024) | 622 | 15.5 |
+| 1 | 0 | plain | 1258 | 7.68 |
+| 1 | 0 | twin | 1258 | 7.68 |
+| 0 | 1 | plain | 1668 | 5.79 |
+| 1 | 1 | twin (the served shape) | 1638 | 5.90 |
+
+The indexed bias is the only factor that moves the shape: with the DPAS kernel forced, the sinks-only
+cell reads 1261 us and the bias+sinks cell 1636 us - **1.30x, a cost of 375 us**; the sink tensor and
+the twin layout are free (sinks off/on 1261 / 1258 us, plain/twin 1258 / 1258). The bias-free sink-free
+row (626 us, 15.4 TFLOPS) is the **MKL** FA kernel (§36.2's gate), not the DPAS tile, and is why it is
+not the baseline of the ratio: the DPAS tile's bias-free floor at this shape is 1261 us. §32.3's 31 %
+(1662 -> 1144 us) is the same bias measured against a baseline whose `sinks=0` rows were a different
+kernel; the bias's own cost is 375 us here.
+
+### 36.4 The obstacle the Laminar Flow arithmetic names, and the fix (`measured-here`)
+
+`ideal_ms` for the served shape (hsk=128, nh=8, nr23=[3,1], kv=1536, nb=512: Q.K + P.V =
+2 x nh x nr23[0] x nb x (hsk+hsv) x kv = 2 x 8 x 3 x 512 x 256 x 1536 = **9.66 GFLOP**, the op's own
+`op_flops` in the perf log): 9.66 GFLOP at 24.5 TFLOPS = 0.394 ms; 3.35 MB at 600 GB/s = 0.0056 ms;
+ideal = 0.394 ms, actual 1.64 ms (1636 us, the served bias+sinks cell with the DPAS kernel forced),
+excess 1.24 ms. The excess ranked by the arms above and below:
+
+| rank | obstacle | excess (us) | named physical obstacle |
+|---:|---|---:|---|
+| 1 | the 256-register file on the wide tile from 4096 keys (occupancy: 2 work-groups a core instead of 4) | 0 at 1536 keys; 3791 at 4096 keys (nb=1024) | GRF spill / mode switch |
+| 2 | the indexed-bias gather (bins + table, per (token, head, key)) | 375 | unfused intermediate / scalar gather |
+| 3 | the 128-register wide tile's own floor (1261 us at 1536 keys against the 394 ideal) | 867 | SLM staging + per-lane gather |
+| | **total** | **1242** | = actual 1636 - ideal 394 |
+
+Rank 1 does not fire at the served shape - 0754's rule already kept the 128-register file at 1536 keys
+(`ne11 >= 4096` for the 256-register file, `fattn-dpas.cpp`) - so its point value there is 0 and the
+two remaining ranks partition the 1242 us exactly (375 + 867). Its 3791 us point value is the deep-key
+cell the served prefill calls do reach: 4096 keys at nb=1024 reads 9208 us with the 256-register file
+and 5417 us with the 128-register one (§36.4's table). The 626 us row of §36.3 is the MKL FA kernel,
+not the DPAS tile, so the tile's own floor is the DPAS-forced 1261 us, not 626.
+
+§32.4's E1 forced the large file at 1536 keys and read 1.43x slower, which is the same effect the
+other way round. The served prefill calls do
+reach 4096 keys and beyond (the fire lines of every bench leg: `n_kv=7424`, `13568`, `19712`, `26880`,
+`33024` against `n_kv=2048` for the short calls), and there the wide tile was on the large file.
+
+`0757` (`contrib/llama.cpp/patches/0757-sycl-fa-dpas-wide-128grf.patch`, 36 insertions / 4 deletions,
+1 file, `ggml/src/ggml-sycl/fattn-dpas.cpp`; zero-fuzz: 470/470 applied to a fresh `74e7f44` extract, 0
+reject or orig files) makes the wide tile keep the 128-register file at every key count. The 32-row tile's
+rule, the decode rows, the other head sizes and q4_0 K are untouched. `GGML_SYCL_FA_DPAS_WIDE_LG=1`
+(default) is the new rule, `=0` restores 0754's; `GGML_SYCL_FA_DPAS_LOG`'s counted line names the
+register file the launch took (`lg=0/1`); `GGML_SYCL_FA_DPAS_WIDE_LG_BREAK=1` is the red-case
+instrument.
+
+**The cell, with MKL and oneDNN off so the DPAS kernel is the one that runs** (binary `bd47b5a4…`,
+JIT `spir64`, nb=1024, G 3):
+
+| keys | bias / sinks | `WIDE_LG=0` (0754) | **`WIDE_LG=1` (0757)** | ratio |
+|---:|---|---:|---:|---:|
+| 4096 | none | 9208 us, 5.60 TFLOPS | **5417 us, 9.51 TFLOPS** | 1.70x |
+| 16384 | none | 36196 us, 5.70 TFLOPS | **21479 us, 9.60 TFLOPS** | 1.68x |
+| 8192 | indexed bias, sinks | 23084 us, 4.47 TFLOPS | **13619 us, 7.57 TFLOPS** | 1.69x |
+| 32768 | indexed bias, sinks | 90725 us, 4.54 TFLOPS | **53702 us, 7.68 TFLOPS** | 1.69x |
+
+At 1536 keys the two arms are the same launch (the rule never fired there): 1636 us either way.
+
+**The AOT (`bmg-g21`) binary, the same two arms** (binary `583d9037…`, the 470-patch tree,
+`GGML_SYCL_ENABLE_MKL_FA=0 GGML_SYCL_FA_ONEDNN=0`): the battery's own deep-key wide shapes
+`nh=2,nr23=[16,1],kv=4096` read **6317 -> 4452 us at nb=512 (5.44 -> 7.72 TFLOPS, 1.42x)** and
+**11809 -> 7810 us at nb=1024 (5.82 -> 8.80 TFLOPS, 1.51x)**; the served shape (kv 1536, nb 512, indexed
+bias) reads 1606.53 -> 1605.75 us (6.02 TFLOPS both arms), and the kv 2048 / 3072 indexed shapes are
+level (6974.65 -> 6973.25, 10367.49 -> 10388.84 us), as the rule says. The AOT ratio is smaller than the
+JIT table's 1.69x and both are far from the 1.70x the JIT binary reads on the experiment shapes; the
+direction and the order are the same in both builds, the magnitude is build- and shape-dependent.
+
+### 36.5 Ops battery (`measured-here`)
+
+JIT `spir64` binary `277d144c…` (the 470-patch tree, no experiment cases), B60 `SYCL0`, every
+leg sampler-first on the leg's own binary, 4 GiB `MemAvailable` watchdog, the shared B60 flock:
+
+| filter | result | the deep-key wide tile fired? | leg |
+|---|---:|---|---|
+| `FLASH_ATTN_EXT` (all) | **5111/5111, 0 FAIL** | yes — `fires=1 q=64 n_kv=2048 hsk=128 kvh=2 wide=1 lg=0`, `q=512 n_kv=1536 hsk=128 kvh=8 wide=1 lg=0` | `g1-fa-all` |
+| `-p hsk=128` | **940/940** | yes | `g2-hsk128` |
+| `-p hsk=128.*type_K=q8_0.*type_V=q4_0` | **19/19** | yes | `g3-q8q4` |
+| `-p kv_rows=` | **56/56** | — (unchanged path) | `g4-kvrows` |
+| `-p hsk=128.*nh=8,nr23=[3,1],kv=1536,nb=512` (green) | **5/5** | yes (`wide=1 lg=0`) | `g6-green` |
+| **red** `GGML_SYCL_FA_DPAS_WIDE_LG_BREAK=1`, `-p hsk=128.*type_K=q8_0` | **48/51, 3 FAIL** | yes | `g5-red` |
+
+The same six legs on the **AOT (`bmg-g21`) binary** `583d9037…` (legs `k1-aot-fa-all` .. `k6-aot-green`):
+`FLASH_ATTN_EXT` **5111/5111**, `hsk=128` **940/940**, `q8_0:q4_0` **19/19**, `kv_rows=` **56/56**,
+green **5/5**, red **48/51** (the same three deep-key wide cases, ERR 0.0308 / 0.0323 / 0.0321).
+
+The red case proves the battery exercises the arm: the three deep-key wide cases FAIL (`kv=16448 nb=128`
+q8_0:q8_0 ERR 0.0305; `kv=4096 nb=512` q8_0:q8_0 ERR 0.0323 and q8_0:q4_0 ERR 0.0321, bound 0.0005) and
+the 48 short-key cases pass. As in §31.5, **no battery case exercises the wide tile with `kv_rows` set**;
+the `KR` wide instantiation is compiled and reaches the gate, and the register-file rule applies to it
+as to the other instantiation, by construction only.
+
+### 36.6 The served Inkling-2 bench, paired (`measured-here`)
+
+The served config (`--n-ctx 262144 --llama-swa-window --prefill-ubatch 1024 --llama-kv q8_0:q4_0
+--tool-grammar --llama-dflash 3`), `bench-503.py` (warmup / pp693 / pp4k / tg_d0 / pp32k / tg32k), one
+process a leg, 3 interleaved rounds (off then on, ports 19641-19646), each leg sampler-first, 4 GiB
+watchdog, the shared B60 flock, `arcint-inkling` restored after every leg. One binary
+(`468b8a5d…`, JIT `spir64`), the arms by `GGML_SYCL_FA_DPAS_WIDE_LG=0` / `=1`:
+
+| metric (median of 3 rounds) | `WIDE_LG=0` (0754) | **`WIDE_LG=1` (0757)** | delta |
+|---|---:|---:|---:|
+| pp693 | 834.2 | 836.0 | +0.2 % |
+| pp4k | 999.0 | 1006.6 | +0.8 % |
+| pp32k | 760.4 | **849.2** | **+11.7 %** |
+| tg d0 | 22.35 | 22.4 | flat |
+| tg32k | 23.2 (accept 34.9 %, 65/186) | 23.2 (accept 34.9 %, 65/186) | flat |
+
+Round 1's off arm is excluded from the medians: its warmup took 206.8 s (a cold host, pp693 841.4, pp4k
+266.6, pp32k 760.4 t/s) and its fire lines are identical to rounds 2-3. Rounds 2 and 3 read 999.5 / 998.4
+(pp4k) and 760.4 / 760.4 (pp32k) off, 1006.2 / 1006.6 and 849.2 / 849.0 on: the pp32k delta is +11.7 % in
+every round. The DSpark acceptance at tg32k is 65 of 186 drafts in **both** arms and all three rounds -
+0757 changes no accumulation order (the tile, KG and the key walk are the same), and the §31.4 spread is
+absent here by construction.
+
+**The AOT (`bmg-g21`) binary, the same two arms, 2 interleaved rounds** (binary `de03b2db…`, ports
+19647-19650, legs `aot528-r{1,2}-{off,on}`):
+
+| metric (median of 2 rounds) | `WIDE_LG=0` (0754) | **`WIDE_LG=1` (0757)** | delta |
+|---|---:|---:|---:|
+| pp693 | 883.1 | 885.0 | +0.2 % |
+| pp4k | 1051.7 | 1061.1 | +0.9 % |
+| pp32k | 790.4 | **889.9** | **+12.6 %** |
+| tg d0 | 22.5 | 22.65 | flat |
+| tg32k | 23.4 (accept 34.9 %, 65/186) | 23.45 (accept 34.9 %, 65/186) | flat |
+
+pp32k reads 790.4 / 790.4 off and 889.7 / 890.1 on - the same +12.6 % in both rounds; peak residency
+23991 MiB, gtt 1927 MiB, 21 fire lines a leg, the deep-key ones `lg=1` off and `lg=0` on. The JIT
+binary's pp4k / pp32k absolute numbers are lower than the AOT binary's (999.5 / 760.4 against
+1051.7 / 790.4 off), and the delta is the same in both builds.
+
+**The arm fires where it should.** 21 counted fire lines a leg in both arms; the deep-key lines read
+`lg=1` off and `lg=0` on (`n_kv=7424`, `13568`, `19712`, `26880`, `33024`), the short ones `lg=0` in both
+(`n_kv=1024`, `1280`, `2048`). Peak residency 24001 MiB, gtt 1927 MiB, both arms; `/props` before and
+after each leg.
+
+**Why pp4k is flat while pp32k is not:** the prefill calls of a 4,096-token prompt are at `n_kv = 1024,
+2048, 3072` - below the old rule's threshold, so both arms run the same launch; the 32k prompt's calls
+run from 4,096 to 33,024 keys, which is where the register file changes. The 6.02 -> 22 TFLOPS target of
+the task's title is a served-throughput target; the cell reaches +11.7 % on pp32k and the kernel cell
+1.69x on the deep-key shapes, and the 4k rung does not move.
+
+### 36.7 The KL pair (§18.3), and what it does not measure (`measured-here`)
+
+`llama-perplexity -c 4096 -b 512 --chunks 4 -ngl 99 -ctk q8_0 -ctv q4_0 --kl-divergence-base` on the
+Inkling-2 corpus (`02bb47e3…`), `capture_vs_capture.py` (twin mode, `--window 0`) against the CPU f32
+reference: the `WIDE_LG=0` twin (two runs, both sha `0b5289d5…`, PPL 2.1556) and the `WIDE_LG=1`
+candidate (the same sha `0b5289d5…`, PPL 2.1556) read mean KL **+0.0000**, argmax 1.0000, 2047 rows -
+**PASS**, inside the twin's own 0.0000 spread. **The harness does not exercise the FA kernel:** every
+leg's log carries `DOWNGRADE src=llama op=FLASH_ATTN port=off reason=layer-backend` and the DPAS fire
+counter reads 0. The capture is therefore a floor check of the 470-patch tree, not an arm difference
+(the §31.6 mechanism, unchanged); the arm's correctness rests on §36.5 and on the identical DSpark
+acceptance of §36.6. (The captures differ from the 468-patch tree's `f68083c8…`: PPL 2.1556 against
+2.1545, a different build of the same source, not an arm difference - both arms of this section are the
+same bytes.)
+
+### 36.8 Negatives (`measured-here`)
+
+- **E7 — the register file at depth without MKL off.** The first deep-key arms ran with the default
+  routing, which sends every bias-free `sinks=0` shape to MKL: 4096 keys 2589 us, 16384 keys 9619 us in
+  *both* arms. The arm that isolates the DPAS tile needs `GGML_SYCL_ENABLE_MKL_FA=0
+  GGML_SYCL_FA_ONEDNN=0`; without it the measurement is of MKL. Every cell of §36.2 and §36.4 carries
+  the routing in its row.
+- **E10 — reusing the mask value and the bin across the rows of a query token.** The mask value and the
+  bin of key j depend on (query token, key) only, and the 8 rows of a tile walk the token in ascending
+  order, so a row with the same token as the one before it can reuse both reads (8 gathers -> 3 at GQA
+  3). Measured: 1679.8 -> 1715.9 us on the served shape (bias on), 1684.0 -> 1743.4 (bias on, plain
+  layout), 1261.4 -> 1224.4 (bias off, sinks on, -2.9 %). The branch costs more than the gathers it
+  saves on the shape the bias makes expensive, and the 2.9 % it wins on the other is inside the window's
+  own noise. Not shipped; the experiment lived in a build on the build host only.
+- **The bias as a fused operand.** The reference source's f16 DPAS bias needs a 16-key group's bins to
+  be a run (`b0 + r - l`); the battery's `scramble` cases (1-4) exist to fail exactly that assumption,
+  and no shape test on the served call says the bins are a run. Not attempted, as §32.6 said.
+- **An analytical causal/SWA mask.** The mask read is 5 % of the served shape at most (§32.3), and the
+  served mask is a general f16 tensor with a padded ring tail; a kernel that derives it from positions
+  would have to prove the pattern first. Not attempted.
+
+### 36.9 Dispositions (evidence class on every row)
+
+| Finding | Evidence class |
+|---|---|
+| The §32.2 "bias-free 21.90 / 23.79 TFLOPS" rows are the MKL FA kernel, not the 0754 wide tile: the shapes meet the MKL gate (`fattn.cpp:203-209`), and with MKL and oneDNN off the same binary reads 5.20-7.66 TFLOPS at every GQA x key-count cell | `code` (the gate) + `measured-here` (legs `e6-dpas-only`, `e2-*`) |
+| The "2.8x structural loss" is MKL against DPAS, not the GQA-3 row packing or the short key count: G 3 / 1536 keys 7.66, G 16 / 1536 7.42, G 3 / 4096 5.38, G 16 / 4096 5.20 TFLOPS, DPAS forced | `measured-here` (leg `e6-dpas-only`, binary `d1d4dd80…`) |
+| At the served shape the indexed bias is the only factor that moves the DPAS tile: with the DPAS kernel forced the sinks-only cell reads 1261 us and the bias+sinks cell 1636 us (1.30x, 375 us; default routing 1258 -> 1638); the sink tensor and the twin layout are free | `measured-here` (legs `e3-factors`, `e6-dpas-only`) |
+| The wide tile on the 256-register file is 1.69x slower than on the 128-register file at 4096-32768 keys (5.60 -> 9.51, 5.70 -> 9.60, 4.47 -> 7.57, 4.54 -> 7.68 TFLOPS, JIT `spir64`), the same effect §32.4 measured at 1536 keys in the other direction; the AOT `bmg-g21` binary reads 1.42x / 1.51x on the battery's own `nh=2,nr23=[16,1],kv=4096` shapes and level at 1536-3072 keys | `measured-here` (legs `f1-new`, `f1-old`, `e9-*`, `e11-*`, `h1-aot-*`, `h2-aot-*`) |
+| `0757` keeps the wide tile on the 128-register file at every key count, behind `GGML_SYCL_FA_DPAS_WIDE_LG` (default 1), with `lg=` in the counted fire line and `GGML_SYCL_FA_DPAS_WIDE_LG_BREAK` as the red instrument; the 32-row tile, the decode rows, other head sizes and q4_0 K are untouched | `code` (`0757-sycl-fa-dpas-wide-128grf.patch`) |
+| Ops, JIT and AOT binaries alike: `FLASH_ATTN_EXT` 5111/5111, `hsk=128` 940/940, `q8_0:q4_0` 19/19, `kv_rows=` 56/56, green 5/5; red 48/51 (the three deep-key wide cases FAIL, the 48 short-key cases pass) | `measured-here` (legs `g1-fa-all` .. `g6-green` JIT, `k1-aot-fa-all` .. `k6-aot-green` AOT) |
+| Served Inkling-2 bench, JIT binary, 3 interleaved rounds, median: pp693 834.2 -> 836.0, pp4k 999.0 -> 1006.6, pp32k 760.4 -> 849.2 t/s (+11.7 %), tg d0 22.3 -> 22.4, tg32k 23.2 -> 23.2 with the DSpark accept 34.9 % in both arms; 21 fire lines a leg, the deep-key ones `lg=1` -> `lg=0`; peak 24001 MiB, 0 evictions. AOT binary, 2 interleaved rounds: pp693 883.1 -> 885.0, pp4k 1051.7 -> 1061.1, pp32k 790.4 -> 889.9 t/s (+12.6 %), tg d0 22.5 -> 22.65, tg32k 23.4 -> 23.45, accept 34.9 % both arms | `measured-here` (legs `ab528-r{1,2,3}-{off,on}`, `aot528-r{1,2}-{off,on}`) |
+| KL pair (§18.3): `WIDE_LG=0` twin and `WIDE_LG=1` candidate are byte-identical (`0b5289d5…`, PPL 2.1556), mean KL +0.0000 — PASS, but the tool runs FA disabled (`DOWNGRADE op=FLASH_ATTN port=off reason=layer-backend`), so it is a floor check, not an arm difference | `measured-here` (legs `kl-528-b512-off-a/off-b/on`) |
+| Reusing the mask value and the bin across a token's rows: 1679.8 -> 1715.9 us on the served shape; not shipped | `measured-here` (legs `e10-base`, `e10-reuse`) |
+| The bias as a fused f16 DPAS operand (the reference source's form) and an analytical mask: not attempted - the first needs a run of bins the `scramble` cases forbid assuming, the second a pattern proof on a general f16 mask | `code` (§32.6; the battery's `scramble` cases) - not tried |
+
+### 36.10 The reference source, again (`code`)
+
+The Apache-2.0 `rizagp/arcinferzero` checkout read in §32.6 was not re-read for this section and nothing
+from it is copied: the fix here is a launch-rule change in this repository's own kernel. What §32.6
+recorded about it stands, with one correction this section's measurement forces - its "K rows consumed
+straight as the DPAS B operand, no SLM" claim was read as agreeing with the wide tile's 21.90 TFLOPS
+"bias-free" arm; that arm was MKL, so the agreement was between two things that were never the same
+kernel.
