@@ -4497,7 +4497,7 @@ the A/B re-ran clean on the new lock (§29.4).
 
 ## 30. TQ #520 — the broadcast f32 MUL_MAT collapses into one flat 2D GEMM (`0753`, provisional number; card host, `measured-here`)
 
-**Provisional section number** — #514's branch takes §28 and the coordinator renumbers on integration.
+**Section number: §30** — written as provisional §30 on the task branch (the integrated tree carried §19–§27; #514 took §28, #518 §29); on integration onto `movetosycl` this entry stays §30, with #521 (§31, wide-tile prefill FA), #522 (§32, decode/verify tail fusion) and #523 (§33, the prefill wall-clock gap) following.
 Patch slot 0753 on `feat/sycl-bcast3d-mulmat-f32-520` (467 patches; the series is 0001-0753).
 
 ### 30.1 The mechanism: 1024 tiny GEMMs a node, 48 nodes a prefill graph
@@ -4506,9 +4506,10 @@ The served Inkling-2 relative-position-bias GEMM (`blk.N.attn_rel_bias.weight`, 
 f32) is a MUL_MAT with a broadcast src0: `src0 ne=[16, 1025, 1, 1]` (ne02 = ne03 = 1), `src1
 ne=[16, 24, 1024, 1]`, dst `ne=[1025, 24, 1024, 1]`, all contiguous. The device loop
 (`ggml_sycl_op_mul_mat`, `ggml/src/ggml-sycl/ggml-sycl.cpp`) runs one GEMM per `i0` in `0..ne13*ne12`:
-1024 slices of 1025 x 24 x 16 = 393,600 FLOPs each. The f32 branch of `ggml_sycl_op_mul_mat_sycl`
+1024 slices of 1025 x 24 x 16 = 393,600 MACs each (the gate's `gemm_flops` is `row_diff * src1_ncols *
+ne10` — MACs, 2 FLOPs each). The f32 branch of `ggml_sycl_op_mul_mat_sycl`
 computes `gemm_flops = row_diff * src1_ncols * ne10` per call — 393,600, below
-`SYCL_F32_DNNL_MIN_GEMM_FLOPS` (256^3 = 16.7 MFLOP) — so every slice goes to
+`SYCL_F32_DNNL_MIN_GEMM_FLOPS` (256^3 = 16.7 M — MACs, the same convention) — so every slice goes to
 `oneapi::mkl::blas::column_major::gemm` directly: **1024 tiny launches a node, 48 nodes a 1,024-row
 prefill graph = 49,152 launches a ubatch**.
 
@@ -4531,7 +4532,7 @@ the slice loop runs once with `src1_ncols_call = ne11*ne12*ne13`. The equivalenc
 arithmetic itself: `src1_ddf_i = src1 + (i0*ne11 + col0)*ne10*ts` and `dst_dd_i = dst + (i0*ne1 +
 col0)*ne0` are exactly the flat row/column offsets of one GEMM over N = ne11*ne12 columns (src0's
 block is the same for every i0 because ne02 == ne03 == 1; f32 has no reorder). The served node becomes
-one 1025 x 24576 x 16 = 401 MFLOP GEMM — above the oneDNN threshold, `row_gemm`, one launch.
+one 1025 x 24576 x 16 = 403.0 M MACs = 806 MFLOP GEMM — above the oneDNN threshold, `row_gemm`, one launch.
 
 **f32 src0 only.** The quantized per-slice paths (mmvq/mmq) keep their per-type staging; the collapse
 is not proven for them and the measured mechanism is f32. The multi-device split path is untouched
@@ -4609,20 +4610,20 @@ Medians of three; per-round spread within an arm is under 0.2 % on every phase:
 
 The OFF arm reproduces the 466-patch tree's own numbers (pp32k 569.8 vs the 466-patch battery's
 569.0), so the pair is anchored, not relative. **Fires:** 0 fire lines in every OFF leg (the gate is
-off — nothing fires, as designed); 128 fire lines in every ON leg (first + every 100th → ≥ 12,800
-fired collapses per leg across prefill ubatches and dspark-verify steps). **Residency/guard:** peak
+off — nothing fires, as designed); 128 fire lines in every ON leg (the line fires at fires == 1 or fires % 100 == 0, so 128 lines ⇒
+fires ∈ [12,700, 12,799] — ≥ 12,700 fired collapses per leg across prefill ubatches and dspark-verify
+steps). **Residency/guard:** peak
 drm_resident 23,990–23,997 MiB both arms (under the 24,212 MiB guard), gtt flat at 1,927 MiB, zero
 eviction events in any server log. `accept_pct` identical per phase across arms (71.4/62.5/44.4/25.1/
 44.4/41.3) — sampling behaviour unchanged, consistent with the bit-identical captures below.
 
-The wall-clock deltas are smaller than the node-level win × ubatch count would suggest, and the
-reason is measured, not assumed: the bench pp phases are **host-bound** — the client-measured pp_ms
-covers the whole request, and the server's per-request host path (tokenization, PLE/n-gram, KV setup;
-~55 s at 36.5k tokens, ~5 s at 4.5k) overlaps the device prefill. In the OFF arm the device prefill
-(≈ 1.2 s per 1024-row ubatch) was the critical-path tail; in the ON arm (≈ 0.107 s per ubatch) it is
-fully hidden under the host path, so the phase wall lands at the host bound. The collapse's win is the
-removed device tail (+4.7–11.8 % at phase level); a purely device-bound route would see the node-level
-factor below, not the diluted phase-level one.
+The wall-clock deltas are smaller than the node-level win × ubatch count would suggest. The phase
+delta is the removed device tail diluted by the rest of the request's wall time. **The host-bound
+reading is refuted:** OpenCL 2.0.1-1 on the identical host runs the same host tokenization path and
+finishes pp32k in 34.1 s and pp4k in 3.62 s (against SYCL's 59.0 s / 6.6 s in the bench), so the
+remaining wall is not per-request host work. The 0730 trace's `device_us` total (107 ms/ubatch)
+under-reports real wall (1,230–1,638 ms/ubatch — the trace exporter's own caveat), and the gap
+(~900–1,100 ms/ubatch) is **unattributed SYCL wall time**, opened as follow-up TQ #523.
 
 **KL pair (§18.3, card host, `measured-here`).** b = 512, chunks = 4, window 0, scored with
 `capture_vs_capture.py` against the f32 reference capture. Baseline = two OFF runs (twins),
@@ -4637,8 +4638,9 @@ KL 0.0096 (spread 0.0000), candidate mean KL 0.0096, **difference +0.0000, argma
 the rel-bias GEMM, and the change is below the capture's uint16 log_softmax resolution at both batch
 sizes — the answer-level KL is exactly the baseline's.
 
-**Trace leg (card host, `measured-here`).** pp4k request, FLAT ON, `trace.jsonl` 34 MB, 9 fire lines
-(≥ 900 fires). The 48 per-layer `sycl_MUL_MAT_f32` rel-bias nodes at the served geometry
+**Trace leg (card host, `measured-here`).** pp4k request, FLAT ON, `trace.jsonl` 34 MB, 9 fire lines (≥ 800 fires; the shape census below lists
+528 fired rel-bias nodes across the leg, so the fire counter's trace-leg figure and the census do not
+square exactly — recorded as a discrepancy, not reconciled). The 48 per-layer `sycl_MUL_MAT_f32` rel-bias nodes at the served geometry
 (ne = [1025, 24, 1024, 1]) now cost **2.0 ms per 1024-row ubatch** (42 µs/node — 806 MFLOP at ≈ 19
 TFLOPS, one launch each) against the 466-patch trace's **1082.2 ms** (22.55 ms/node = 1024 tiny-GEMM
 launches each): **541× on the op, 11.3× on the ubatch step** (step total 1213.8 → 107.4 ms; the op's
@@ -4651,19 +4653,21 @@ ne12); verify-step rel-bias total 21.4 ms over four steps ≈ 5.4 ms/step agains
 ### 30.5 The settle
 
 **Default-ON** (the code default is 1; the card row above is the settle evidence). The lever fired in
-its exact regime — served Inkling-2 prefill ubatch=1024 and dspark-verify steps, ≥ 12,800 collapses
+its exact regime — served Inkling-2 prefill ubatch=1024 and dspark-verify steps, ≥ 12,700 collapses
 per bench leg, 0 in every OFF leg — so the fires > 0 precondition is met, not assumed. The red leg
 reds exactly the 28 broadcast-3D cases and nothing else; the equiv leg (FLAT=0) is bit-identical to
 the 466-patch tree; the KL pair is bit-identical; the bench is +7.8–11.8 % on the pp phases with no
 decode regression and no residency change. Per the lever & switch discipline (settle binary, no
 parking): the shipping default is ON, and the three env knobs stay as **test instruments**, not as a
 parked off-switch — `GGML_SYCL_MUL_MAT_F32_FLAT=0` (A/B baseline / equiv leg),
-`GGML_SYCL_MUL_MAT_F32_FLAT_BREAK=1` (red leg: forces the old slice loop under the flat gate),
-`GGML_SYCL_MUL_MAT_F32_FLAT_LOG=1` (harvests the fire line; the counter increments unconditionally,
-the log only under LOG). Rows in `docs/switches.md`.
+`GGML_SYCL_MUL_MAT_F32_FLAT_BREAK=1` (red leg: keeps the collapse but sets `src1_ncols_call = ne11`, so only the first slice's columns are computed — every broadcast 3D case fails),
+`GGML_SYCL_MUL_MAT_F32_FLAT_LOG=1` (harvests the fire line; the counter increments unconditionally —
+one `std::atomic<int64_t>::fetch_add` per fired collapse, a static in the `no_quantize_q8_1`
+instantiation only, estimated at a few ns a node, not measured; the log only under LOG). Rows in
+`docs/switches.md`.
 
 What is left for the integrator: nothing on the card side. The patch is slot 0753, the branch carries
-467 patches, and the renumbering on integration is the coordinator's. The one open observation,
-recorded as an observation and not a claim: the bench pp phases are host-bound at 32k (~55 s of
-per-request host work against ~4 s of device prefill post-collapse), so the phase-level delta dilutes
-the node-level win; a route that is device-bound on prefill would see the 541×/11.3× factors directly.
+467 patches, and the renumbering on integration is the coordinator's. The open item is the unattributed
+SYCL wall time: post-collapse the trace's device_us sums to 107 ms/ubatch while the real wall is
+1,230–1,638 ms/ubatch, and OpenCL on the identical host runs the same host path faster (34.1 s vs
+59.0 s at pp32k) — so the gap is not host tokenization; it is followed up in TQ #523.
