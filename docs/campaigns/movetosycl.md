@@ -5170,3 +5170,125 @@ Not measured in this window (recorded, not hidden):
 | The fires line names the tile (`wide=1/0`); the wide tile is the one that ran at the served shape | `measured-here` (`f-perf-wide` server log) |
 | Served Inkling-2 bench, 3 interleaved rounds, median: pp693 678.2 -> 695.8 (+2.6 %), pp4k 737.4 -> 770.7 (+4.5 %), pp32k 569.1 -> 621.1 (+9.1 %), tg d0 22.5 -> 22.6 (flat); tg32k 25.9 -> 23.9 with the DSpark accept 41.3 % -> 35.5 % (the KG 2 prefill accumulation order, deterministic per arm); peak `vram0` 23997 MiB, `gtt` 1927 MiB; `wide=1` counted 21 fire lines a leg | `measured-here` (`bench-521-r{1,2,3}-{off,on}`) |
 | KL pair (§18.3 prefill shape): `WIDE=0` twin and wide-tile candidate captures are byte-identical (`f68083c8…`, PPL 2.1545), mean KL +0.0000, argmax 0.9741 — PASS, but the tool runs FA disabled (`DOWNGRADE op=FLASH_ATTN port=off reason=layer-backend`), so it is a floor check, not an arm difference | `measured-here` (`kl-521-b512-off-a/b`, `kl-521-b512-cand`) |
+
+## 32. The prefill FA boulder: where the 4x actually is, and two negatives (card host, `measured-here`)
+
+**Date 2026-12-31. Evidence class on every row. Card B60 `8086:e211` (DRM `card0`), SYCL0. This section
+records the measurement campaign of the 0755 slot; the 0755 patch itself is not in this tree (see
+§32.5). All numbers are `test-backend-ops perf` on one binary per row, one window, the served Inkling
+FA shape unless the row says otherwise.**
+
+### 32.1 The question §31 left open
+
+§31.6 ended with a diagnosis: the 0754 wide prefill tile reads 6.01 TFLOPS (1607.81 us/run) against the
+card's ~24.5 TFLOPS XMX ceiling, and the record attributed the missing 4x to "the per-lane gather in the
+S and P.V loops and the 64-row `o[NR16][XT]` register pressure, not the tile width; a further lift needs
+a 2D block-load gather and a double-buffered SLM stage, which is a new kernel, not a template
+instantiation". That attribution was made from the tile sweep alone: no arm of it isolated the gather.
+
+### 32.2 What the sweep never measured: the same tile, the same binary, without the indexed bias (`measured-here`)
+
+`test-backend-ops perf -o FLASH_ATTN_EXT -p 'hsk=128.*type_K=q8_0'`, binary `7fd09061` (the 468-patch
+tree, AOT `bmg-g21`), B60, one leg:
+
+| shape | query rows | keys | bias | us/run | TFLOPS |
+|---|---:|---:|---|---:|---:|
+| `nh=8,nr23=[3,1],kv=1536,nb=512` (the served shape) | 512 | 1536 | indexed (`bias=1`, 1025 bins) | 1604.38 | **6.02** |
+| `nh=8,nr23=[3,1],kv=2048,nb=2048` | 2048 | 2048 | indexed | 6968.32 | 7.40 |
+| `nh=8,nr23=[3,1],kv=3072,nb=2048` | 2048 | 3072 | indexed | 10364.38 | 7.46 |
+| `nh=2,nr23=[16,1],kv=4096,nb=512` | 512 | 4096 | **none** | 1569.08 | **21.90** |
+| `nh=2,nr23=[16,1],kv=4096,nb=1024` | 1024 | 4096 | **none** | 2888.03 | **23.79** |
+
+**The 0754 wide tile reaches 21.90-23.79 TFLOPS on a q8_0 prefill shape without the indexed bias - 0.89-0.97x
+of the card's XMX ceiling - in the same binary and window that reads 6.02 on the served shape.** So the
+DPAS math, the SLM staging and the `o[NR16][XT]` register pressure of the wide tile are *not* the 4x:
+they are already at the ceiling on the bias-free shape. What the served shape adds is the indexed-bias
+and mask read of the S writeback (§32.3), plus the short key count (1536 keys, 48 tiles of 32, against
+4096 keys and 128 tiles), plus the GQA-3 row packing (64 rows = 21 query tokens, of which the last chunk
+of a 512-row batch is partial).
+
+### 32.3 The isolation: how much of the served shape is the bias and the mask (`measured-here`)
+
+The 0747/0754 kernel was instrumented (an experiment build, not shipped) with a host-side mask
+`GGML_SYCL_FA_DPAS_DIAG`: bit 0 skips the indexed-bias read, bit 1 skips the mask read, bit 2 keeps the
+bin gather but not the table read. Binary `760f3d07` (JIT `spir64`, the 468-patch tree), the served
+shape, one leg each:
+
+| arm | us/run | TFLOPS | vs baseline |
+|---|---:|---:|---:|
+| baseline (`DIAG=0`) | 1661.99 | 5.81 | 1.00x |
+| no mask read (`DIAG=2`) | 1578.66 | 6.12 | 1.05x |
+| no bias read (`DIAG=1`) | 1309.54 | 7.38 | 1.27x |
+| bin gather only, no table read (`DIAG=5`) | 1258.27 | 7.68 | 1.32x |
+| neither (`DIAG=3`) | 1144.17 | 8.45 | 1.45x |
+
+**The bias read is 21 % of the served shape's time, the mask 5 %, together 31 % (1661.99 -> 1144.17 us).**
+The table read is half of the bias cost: the bins gather alone (`DIAG=5`) costs 114 us, the table read
+another 51 us. The table read is a 4-byte gather per (query token, head, key): 512 tokens x 24 heads x
+1536 keys = 18.9 M gathers, in the S writeback loop where each sub-group writes its 8 rows x 16 keys.
+
+**And the honest limit of this arm:** with both reads off the shape is still 8.45 TFLOPS, not 22. So the
+bias is a real 1.45x boulder, and it is not the whole 4x. The remaining distance is the short key count
+(1536 keys a work-group walks against 4096 in the bias-free case), the wave and split rule (48 tiles
+against 128), and the GQA-3 partial chunks - none of which is the gather. That is the next thing to
+measure, not this section's claim.
+
+### 32.4 Two negatives (`measured-here`)
+
+**E1 - the 256-register file at the served key count: slower, not faster.** The bias-free shapes that
+reach 21.90/23.79 TFLOPS all have `kv >= 4096`, and the 0747 rule gives the 256-register file
+(`grf_size<256>`) only at `ne11 >= 4096`; the served shape (1536 keys) runs 128 registers, and the AOT
+build log carries IGC's "Compiling kernel with spill code may degrade performance". An experiment build
+(`GGML_SYCL_FA_DPAS_LG_FORCE=1` takes the 256-register file for the wide tile at every key count) reads,
+binary `22ba63d3`, the served shape:
+
+| arm | us/run | TFLOPS |
+|---|---:|---:|
+| `LG_FORCE=0` (shipped rule) | 1693.54 | 5.71 |
+| `LG_FORCE=1` (256 registers at 1536 keys) | 2425.94 | 3.98 |
+| `LG_FORCE=1`, bias read off | 1877.27 | 5.15 |
+
+**The large register file is 1.43x slower at 1536 keys** - the occupancy loss (one work-group a core
+instead of two) costs more than the spills do. The spill warning is therefore not the boulder; the
+`ne11 >= 4096` rule is right as it stands. Not shipped.
+
+**E2 - the key-count arm is unmeasured.** The 2048/3072-key indexed shapes (7.40/7.46 TFLOPS) differ
+from the served shape in both the key count and the batch shape, and the bias-free 4096-key shapes
+differ in GQA too, so the arm that isolates "1536 keys against 4096 keys, everything else equal" was
+not run in this window. It is the first measurement the next step needs; a claim about the key count
+would be a label, not evidence.
+
+### 32.5 The disposition (`code` + `measured-here`)
+
+**No patch ships from this section.** The 0755 slot is free: this tree is the 468-patch series
+(`EXPECTED_PATCHES` 468) with §32 as the record, so the four lints stay green without a new patch, and
+the experiment instruments (`GGML_SYCL_FA_DPAS_DIAG`, `GGML_SYCL_FA_DPAS_LG_FORCE`) exist only in the
+experiment builds on the build host, never in the series.
+
+| Finding | Evidence class |
+|---|---|
+| The 0754 wide tile reads **21.90 / 23.79 TFLOPS** on the bias-free q8_0 prefill shapes `nh=2,nr23=[16,1],kv=4096,nb=512/1024`, against 6.02 on the served indexed-bias shape, same binary and window: the DPAS, the SLM staging and the register pressure of the wide tile are at the XMX ceiling, so the §31.6 attribution of the missing 4x to the gather and the register pressure is wrong for this tile | `measured-here` (leg `perf-q8all`, binary `7fd09061`) |
+| The indexed-bias read is 21 % and the mask read 5 % of the served shape's time (1661.99 -> 1309.54 -> 1144.17 us); the bins gather alone is 114 us, the table read 51 us | `measured-here` (legs `jit-diag0/1/2/3/5`, binary `760f3d07`) |
+| With both reads off the served shape is 8.45 TFLOPS, not 22: the bias is a 1.45x boulder and not the whole 4x; the rest is the short key count / wave rule / partial chunks, unmeasured here | `measured-here` (leg `jit-diag3`) |
+| The 256-register file at 1536 keys is 1.43x slower (1693.54 -> 2425.94 us): the spill warning is not the boulder, the `ne11 >= 4096` rule stays | `measured-here` (legs `jit-lg0`, `jit-lg1-0`, `jit-lg1-1`, binary `22ba63d3`) |
+| The key-count arm (1536 against 4096 keys, everything else equal) was not run | - (not tried) |
+
+### 32.6 The reference source (`code`)
+
+A 2026-12-31 checkout of the Apache-2.0 `rizagp/arcinferzero` (commit `6d1d82a`) was read on the build
+host: `zero/kernels/ink_attn_x.cl` (a sub-group takes 8 query rows of one head and walks the keys 16 at a
+time; K by `intel_sub_group_2d_block_read_transpose_32b_16r8x1c`, V by
+`intel_sub_group_2d_block_read_transform_16b_16r16x1c`; the relative bias as a second f16 DPAS against a
+pre-shuffled B operand; an L1 `intel_sub_group_block_prefetch_ui8` of the next span) and
+`zero/kernels/attn_fx.cl` (int8 DPAS quantized-KV prefill: K's `[dim word][16 keys]` layout is the DPAS B
+layout, read by a sub-group block read with no SLM; V by block reads; the next span prefetched into L1;
+"without the prefetch 2.3x slower"). **What transfers, from the code and not the paper:** (1) the K
+cache rows are consumed straight as the DPAS B operand by a block read, with no SLM stage at all - the
+same conclusion the bias-free 21.90 TFLOPS arm reaches for the 0754 tile from the other direction;
+(2) the per-span L1 prefetch is worth 2.3x on that engine, and the 0754 kernel's `prefetch_rows` is the
+same idea in a weaker form; (3) the bias enters as an f16 DPAS operand, which needs the bins of a
+16-key group to be a run (`b0 + r - l`) - the battery's own `scramble` cases exist to prove a kernel that
+assumes a run is wrong, so this is a shape assumption to test, not to adopt. **What does not transfer:**
+its K/V are f16 or a repacked int8 cache in the DPAS operand layout, while the served cache is canonical
+`block_q8_0` (34-byte rows, quants at 2 mod 4), which is why 0744 stages rows in SLM by dword loads.
+Nothing from that source is copied into this tree; the ideas above are recorded as such.
