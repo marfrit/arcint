@@ -193,6 +193,35 @@ class SyclSites(unittest.TestCase):
             problems.append('"%s" occurs %d times, expected once in ggml_backend_sycl_graph_compute' % (needle, n))
         self.assertEqual(problems, [])
 
+    # ---------------------------------------------------------------- 7 (0731, TQ #527)
+
+    def test_0731_real_markers_and_calibration(self):
+        """0731 (TQ #527): no empty command-group markers remain in ggml-sycl.cpp, real-kernel
+        marker ordering is verified at init, calibrated drain mode (GGML_SYCL_FTRACE_DRAIN) and
+        header calibration/reconciliation metadata are wired."""
+        problems = []
+        if "[](sycl::handler &) {}" in self.body_src:
+            problems.append("empty command-group marker '[](sycl::handler &) {}' still present in %s" % SYCL)
+        if '#include "ggml-sycl-ftrace-calib.h"' not in self.body_src:
+            problems.append('%s does not include ggml-sycl-ftrace-calib.h' % SYCL)
+        if not (self.root / "ggml/src/ggml-sycl/ggml-sycl-ftrace-calib.h").exists():
+            problems.append("ggml/src/ggml-sycl/ggml-sycl-ftrace-calib.h does not exist")
+        for needle in (
+            "GGML_SYCL_FTRACE_DRAIN",
+            "ggml_sycl_ftrace_check_marker_order(",
+            "ggml_sycl_ftrace_calibrate_drain(",
+            "ggml_sycl_ftrace_account_hw(",
+            '"sycl_ftrace_mode"',
+            '"sycl_ftrace_marker_ordered"',
+            '"sycl_ftrace_marker_floor_ns"',
+            '"sycl_ftrace_marker_self_ns"',
+            '"sycl_ftrace_drain_floor_ns"',
+            '"sycl_ftrace_untraced_wall_ns"',
+        ):
+            if needle not in self.body_src:
+                problems.append("%s missing 0731 symbol/key %s" % (SYCL, needle))
+        self.assertEqual(problems, [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
