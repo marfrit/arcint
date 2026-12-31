@@ -5292,3 +5292,222 @@ assumes a run is wrong, so this is a shape assumption to test, not to adopt. **W
 its K/V are f16 or a repacked int8 cache in the DPAS operand layout, while the served cache is canonical
 `block_q8_0` (34-byte rows, quants at 2 mod 4), which is why 0744 stages rows in SLM by dword loads.
 Nothing from that source is copied into this tree; the ideas above are recorded as such.
+
+## 33. TQ #523 — the prefill wall-clock gap: drain-and-clock closes §30's open item, and the true per-op device-time table refutes the dequant premise (card host, `measured-here`)
+
+**Section number: §33** — written as provisional §33 on the task branch `feat/sycl-prefill-wall-523` (467 patches at the time of writing; on the integrated tree §31 = the wide-tile prefill FA, §32 = the prefill FA boulder measurement, and this section is §33 after §32). **No patch lands in slot 0756 from this leg.** *(Update, TQ #523b: slot 0756 now lands — the LOOP_CONTROL prefill arm the re-scope recommended routing; see §33.6. The accounting commit above stands as written.)* The task's premise — that the oneDNN f16 dequant GEMM (`sycl_mm_dequant_f16_dnnl_q8_0`) is the #1 device-time hog and that extending 0746's gate to the canonical q8_0 shapes is the fix — is **refuted by the first true per-op device-time measurement** of the campaign. This section records the wall-clock accounting, the true table, every disposition with its evidence class, the negatives tried, and the re-scope.
+
+### 33.1 §30's open item, closed: the gap was real device work, and the trace was measuring host time
+
+§30 (0753) left the unattributed SYCL wall time open: post-collapse the fusionator trace's `device_us` sums to **107 ms/ubatch** while the real wall is **1,230–1,638 ms/ubatch** (the acct drain progression reads 1,150–1,919 ms), and OpenCL on the identical host runs the same host path faster (34.1 s vs 59.0 s at pp32k), so the gap is not host tokenization. This section closes it.
+
+**The 0730 fusionator trace's `device_us` is host submit time, not device time.** Its stamped path brackets `compute_one` with ftrace marker command groups; an empty marker group completes without ordering against the default in-order queue, so the span measures the host's submit wall — flat, context-independent — not the device drain. This is the same artifact that killed the fast-sync probe (an empty-kernel marker completes without ordering; a real-kernel marker waits correctly). Three independent confirmations, all `measured-here`:
+
+- Trace marker spans are flat (~97 ms) from pp4k to pp32k while the acct `graph_drain_us` scales 915 → 1,902 ms with context depth. Host submit time is context-independent; device time (FA) is not.
+- The trace attributes ~1.2 ms to `sycl_fa_dpas_q8_0` at 36k context; the serialized drain attributes **673 ms/graph**. A 36k-context flash attention cannot be 1.2 ms.
+- A cold graph's trace span reads 5,934 ms — that is oneDNN JIT host time, not device time.
+
+**The true instrument is drain-and-clock** (`GGML_SYCL_FTRACE_HOSTCLOCK=1`, the c3 instrumentation, strictly opt-in behind `GGML_SYCL_FUSIONATOR_TRACE`, zero hot-path cost when tracing is unset): it forces 0701's per-node wait around each `compute_one`, so `device_us[i]` = submit + that node's true device drain. Per the operator's calibration note, the floor is estimated from the trace itself: `t_floor = 9.0 µs`, the median of 4,675 tiny ARANGE / FILL / LOG / CLAMP launches; calibrated device time is `max(0, device_us − t_floor)` per launch, and both raw and floor-subtracted columns are reported so tiny ops are not inflated by the drain floor and real GPU compute stays separated from inter-kernel bubbles. **Reconciliation:** the serialized calibrated sum is **1,153 ms/graph (pp4k)** and **1,559 ms/graph (pp32k)**, against the untraced acct `graph_drain_us` progression of 1,150–1,919 ms — the instrument is consistent with the wall clock, and the top three ops account for 78.2 % of the pp32k graph (68.4 % of the pp4k graph).
+
+### 33.2 The true per-op device-time table (floor-calibrated, per 1,024-row ubatch graph)
+
+pp4k (4 graphs × 1,024-row ubatch, mean per graph; `%cal` of the 1,153 ms calibrated total):
+
+| kernel | n/graph | raw ms/g | cal ms/g | med µs | %cal |
+|--------|--------|----------|----------|--------|------|
+| `sycl_mmid_iq4nl_i8_dpas` | 88 | 298.50 | 297.70 | 3,185 | 25.8 % |
+| `sycl_LOOP_CONTROL` | 96 | 248.63 | 247.77 | 2,591 | 21.5 % |
+| `sycl_fa_dpas_q8_0` | 48 | 243.41 | 242.98 | 4,896 | 21.1 % |
+| `sycl_MUL_MAT_f32` | 288 | 56.93 | 54.32 | 60.2 | 4.7 % |
+| `sycl_GLU` | 48 | 43.70 | 43.27 | 907 | 3.8 % |
+| `sycl_mm_dense_q8_0_i8_dpas_q8_0` | 144 | 40.03 | 38.73 | 275 | 3.4 % |
+| `sycl_mm_dequant_f16_dnnl_q8_0` | 208 | 35.14 | 33.26 | 145 | 2.9 % |
+| *others* | | 217.7 | 195.0 | | 16.9 % |
+| **total** | | **1,184** | **1,153** | | |
+
+pp32k (35 graphs × 1,024-row ubatch, mean per graph; `%cal` of the 1,559 ms calibrated total):
+
+| kernel | n/graph | raw ms/g | cal ms/g | med µs | %cal |
+|--------|--------|----------|----------|--------|------|
+| `sycl_fa_dpas_q8_0` | 48 | 673.53 | 673.10 | 4,907 | 43.2 % |
+| `sycl_mmid_iq4nl_i8_dpas` | 88 | 298.00 | 297.20 | 3,185 | 19.1 % |
+| `sycl_LOOP_CONTROL` | 96 | 248.68 | 247.81 | 2,591 | 15.9 % |
+| `sycl_GLU` | 48 | 43.62 | 43.19 | 903 | 2.8 % |
+| `sycl_mm_dense_q8_0_i8_dpas_q8_0` | 144 | 39.99 | 38.69 | 276 | 2.5 % |
+| `sycl_MUL_MAT_f32` | 288 | 40.38 | 37.77 | 61.1 | 2.4 % |
+| `sycl_SUB` | 48 | 31.85 | 31.41 | 663 | 2.0 % |
+| `sycl_DEPTH_MIX` | 120 | 30.51 | 29.42 | 257 | 1.9 % |
+| `sycl_mm_dequant_f16_dnnl_q8_0` | 208 | 27.33 | 25.44 | 145 | 1.6 % |
+| *others* | | 155.1 | 135.0 | | 8.7 % |
+| **total** | | **1,589** | **1,559** | | |
+
+FA is the only op that scales with context (243 → 673 ms/g, pp4k → pp32k); mmid and LOOP_CONTROL are flat (fixed per-token / per-layer cost). The task's premise read the under-reporting trace and concluded the dequant path was 10–15× under-attributed; the true instrument shows the dequant path's traced 29.4 ms is ≈ its real 25–33 ms (the oneDNN GEMM's host submit and device execution are balanced), while the DPAS kernels (FA, mmid) are the device-heavy / host-light ones the trace under-reported by 42–560×.
+
+### 33.3 Dispositions (evidence class on every row)
+
+| disposition | evidence |
+|---|---|
+| `sycl_mm_dequant_f16_dnnl_q8_0` — the task's #1 candidate — is **25–33 ms/graph = 1.6–2.9 %**, not the hog. The "10–15× under-report" does not apply to it: traced 29.4 ms ≈ true 25–33 ms. Making it free saves ~2 % of the graph. | `measured-here` |
+| 0746 dense q8_0 DPAS **already fires 144×/ubatch** in prefill (38.7 ms/g, 2.5 %); the gate is not blocking prefill the way the task assumed. | `measured-here` |
+| True #1 is `sycl_fa_dpas_q8_0` — **673 ms/g = 43.2 %** at pp32k, the only context-scaling op. Owned by #521 (patch 0754, wide-tile prefill FA); off-limits for this slot. | `measured-here` + `code` |
+| True #1 in-scope is `sycl_mmid_iq4nl_i8_dpas` — **297 ms/g = 19.1 %**, flat, firing 88×/ubatch. Already on the Xe2 INT8 DPAS fast path (0745); the trace under-reported it 42× (7.1 ms traced vs 297 ms true). | `measured-here` |
+| The mmid reorder candidate is **dead**: `opt_for_reorder_id` documents that IQ4_NL "gain[s] nothing" from the reorder and "a weight has one layout for all its kernels"; reordering would break the decode mat-vec's single-layout invariant (`ggml_sycl_mul_mat_vec_q_id_reorder_supports_type`). mmid is near-optimal within the current design. | `code` (documented negative) |
+| True #3 is `sycl_LOOP_CONTROL` — **248 ms/g = 15.9 %**, flat, 96 launches, median 2,591 µs. A reduction-bound rank-64 kernel (128 sub-group reductions + barriers per token) in `inkling2-ops.cpp` (#522's file), running at ~0.1 TFLOPS, ~40× off its memory roof — the largest relative waste in the graph, but off-limits for this slot. | `measured-here` + `code` |
+| `sycl_SUB` (31.4 ms/g) is **at the memory roof**: ne=[1025, 24, 1024] → 302 MB of traffic → 682 µs floor; measured 664 µs. Optimal, not a target. | `measured-here` |
+| The device is still the bottleneck: drain 1,150–1,919 ms/ubatch vs host submit ~100 ms/ubatch (flat), queue empty at graph entry (no host run-ahead). §30's "the gap is not host tokenization" is confirmed. | `measured-here` |
+
+### 33.4 Negatives tried (do not repeat)
+
+Each bullet is `measured-here` (one leg per row, the card host).
+
+- DSpark off (`ctrl-nodspark-523`): pp4k 806.2 / pp32k 622.4 t/s — identical to with-DSpark; not the gap.
+- Immediate command lists off (`noimm-523`, `SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS=0`): 812.0 / 622.4 — not immediate command lists.
+- oneDNN determinism off (`dnnoff`, `GGML_SYCL_DNN_DETERMINISTIC`): 791.8 / 615.9 — not the hog.
+- DPAS prefill FA off (`fadpas`, 0747 arm): pp4k 365.1 / pp32k 159.3 — DPAS prefill FA is load-bearing; never propose disabling it.
+- Fast-sync A/B (`fastOFF`/`fastON`): tg regressed 19.8 → 11.4 / 9.9 and the drain was fake (empty-kernel marker completes without ordering); the patch was reverted. Do not resurrect `GGML_SYCL_FAST_SYNC`.
+- Host tokenization: refuted — OpenCL runs the same host path in 34.1 s vs SYCL 59.0 s at pp32k.
+
+### 33.5 Re-scope (pending the coordinator)
+
+The planned 0756 (extend 0746's gate to the canonical q8_0 shapes) targets a **1.6–2.9 %** op; even making it free saves ~25–30 ms/graph (~2 %), below the bar for a slot. The real wins, by true device time:
+
+1. **FA (43 %)** — #521's 0754 (wide-tile prefill FA) is the #1 bottleneck and is already in progress on that branch.
+2. **LOOP_CONTROL (16 %)** — ~0.1 TFLOPS, ~40× off its roof. It lives in #522's file (`inkling2-ops.cpp`), but #522's patch 0755 is the decode/verify tail fusion; the *prefill* LOOP_CONTROL may be unowned. **Recommend the coordinator route it.**
+3. **mmid (19 %)** — already DPAS-optimal; the reorder lever is a documented negative, so there is no clean in-scope win here.
+
+For #523 / slot 0756: stand down, or land the marginal canonical-q8_0 extension (~2 %) only if the coordinator wants a small in-scope artifact. There is no #1 in-scope win in the true table; the accounting instrument (drain-and-clock) is the durable deliverable of this leg and should be reused before any future per-op disposition.
+
+### 33.6 TQ #523b — the re-scope's #2: the LOOP_CONTROL prefill arm (0756), the card host, `measured-here`
+
+§33.5 routed the LOOP_CONTROL prefill arm to this slot: 248 ms/graph = 15.9 % of the pp32k graph, ~0.1 TFLOPS, ~40× off its roof, the largest relative waste in the graph. This section records what landed, what it measured, and what is left.
+
+**The obstacle (`code`).** The 0221 kernel ran one work-group per row: every row re-streamed the full weight set (the two down projections and the gain/forget projections, 2.36 MB at ne0 = 2304, rank = 64 (down 1.18 MB + gain 0.59 MB + forget 0.59 MB)) for one token's dot products, then paid rank-serial 16-wide sub-group reductions + barriers per row. The 2.36 MB stays L2-resident across the 1,024 rows, so the kernel is L2-bandwidth-bound streaming: 2.42 GB of weight traffic per call at a measured 2,591 µs median = ~933 GB/s effective — faster than the 443 GB/s DRAM roof only because the weights never leave the L2. The activations' own DRAM roof is 64 µs (28.3 MB); the kernel is ~40× off it because the weights, not the activations, are the traffic.
+
+**The fix (0756).** The op is two small GEMMs per row in disguise. At nt >= 64 (`GGML_SYCL_LOOP_CONTROL_GEMM_MIN_NT`) the arm runs four oneDNN BLAS GEMMs — the two down projections, then the gain and forget projections — around three SYCL kernels: the two RMS scales (the 0221 kernel's phase-1 arithmetic verbatim, so sc/sm stay bit-identical), the combine (phase 2's final expression, same order), and the epilogue (phase 3's tail formula, same order). The BLAS mapping is the column-major identity: A = the weight tensor's own row stride, B = the row tensor's own step — no copies, no reorder; the mix column's views enter unchanged. Below the threshold, and with `GGML_SYCL_LOOP_CONTROL_GEMM=0`, the 0221 kernel runs: a decode step's nt = 1 never pays the arm's four BLAS dispatches. `GGML_SYCL_LOOP_CONTROL_GEMM_BREAK=1` is the red instrument (the combine drops the `sm*Y2` term); `GGML_SYCL_LOOP_CONTROL_LOG=1` logs the fire count at INFO (the first and every hundredth).
+
+**The measured (all `measured-here`, the served Inkling-2 config, the card host, 3 interleaved off/on rounds, one process a leg, median):**
+
+| rung | OFF | ON | delta |
+|---|---|---|---|
+| pp693 | 724.1 | 844.6 t/s | +16.6 % |
+| pp4k | 859.8 | 1046.4 t/s | +21.7 % |
+| pp32k | 680.6 | 791.2 t/s | +16.3 % |
+| tg d0 | 22.2 | 22.3 t/s | +0.5 % |
+| tg32k | 23.6 | 23.2 t/s | −1.7 % |
+
+Per-round tg32k: −1.0 / −2.5 / −1.7 %; tg d0 is flat (+0.5 %), residency identical (23990 vs 23991 MiB peak, zero evictions, identical spill-guard lines), and the decode path is untouched (the 0221 kernel, fires = 0 on the decode rungs) — the −1.7 % is a 128-token sample at 32k, reported as-is, not explained away. The arm fires **4,032×** per served leg (41 log lines: the first and every hundredth, last `fire=4000`; graph math: (5 + 36 + 1) ubatches × 96 calls, the partial ubatch at nt = 663 included). The graph-level saving, (53.774 − 46.145) s over 36 pp32k graphs = **212 ms/graph against the old 248 ms/graph** (§33.2's calibrated cost), is 85 % of the op: the arm runs at ~0.37 ms per 1,024-row call, within ~1.6× of its own ~230 µs roof (weights read once; 1.21 GFLOP of GEMM + ~50 MB of elementwise traffic). pp4k cross-checks: (5.350 − 4.407) s / 5 graphs = 189 ms/graph.
+
+**Ops.** Green 41/41 with the arm on (the arm fires in-suite). Red: exactly the arm cases fail — nt = 1024/1027/300, mode 0/1, view 0/1, nmse 0.75-0.77, `gemm_break=1` logged — while the nt <= 57 cases pass; a red that fails nothing proves nothing about the arm. Off 41/41. The full battery (unshimmed) reached 7,355 green / 10 FAIL before aborting at `test_argmax_tie(200058, 6)` on the upstream `GGML_ASSERT(ggml_is_contiguous(dst->src[0]))` — **pre-existing, not this patch's**: the abort and the `ARGMAX(ne0=200058,pad=0)` FAIL (ERR = 3.601126090) reproduce bit-identically on the 0754-only binary with the arm off and with `GGML_SYCL_GRAPH=0`; the tie cases come from 0242 (an OpenCL-era patch) and the assert is upstream code. The other 9 FAILs (SIGMOID/HARDSIGMOID bf16, ERR 1.1-4.8e-7 against a 1e-7 bound) also reproduce on the 0754-only binary (9/9). None of the 10 is attributable to 0756; the ARGMAX tie/pad gap and the bf16 tolerance cases are reported to the coordinator as pre-existing SYCL defects outside this slot. A local-only, disclosed shim (the tie pad=6 registration commented out — NOT in 0756) let the full battery run to completion: **25,850 / 25,888 passed, 38 FAIL — every one attributed to something other than this patch**: the 3 MOE_GU and 2 MUL_MAT q8_0 FAILs are the brief's baseline-listed cases; the 9 CVTFUSE_* fusion-tolerance, 7 LEAKY_RELU, 8 SIGMOID/HARDSIGMOID bf16, 2 XIELU, 3 NGPT_SLERP, 3 GROUP_NORM, 3 TIMESTEP_EMBEDDING and 3 PAD_REFLECT_1D FAILs reproduce on the 0754-only binary with the arm off (the 521 binary's own per-class counts are equal or higher); the 2 ARGMAX tie FAILs reproduce on this binary with the arm off, and the ne0=200058 one bit-identically on the 521 binary (ERR 3.601126090); the single DSV4_HC_POST(wtype=q4_0, n_embd=96, n_tokens=1, gated_pre=0, identity_post=0) FAIL (ERR 0.00065 against a 0.0005 bound) is a battery-context tolerance flip — the case passes filtered on this binary with the arm on, with the arm off, and on the shim binary, so it is order/state-dependent, not a direct arm effect. The brief's baseline count (3687/3689) does not match this tree's test count (25,888); the attribution is by class and reproduction, not by ratio. **Zero FAILs are attributable to 0756.** The pre-existing ARGMAX tie/pad abort, the bf16 activation tolerance cases, the CVTFUSE fusion-tolerance cases and the DSV4_HC_POST context flip are reported to the coordinator as pre-existing defects outside this slot.
+
+**KL (§18.3, both shapes, paired off/off/on, `capture_vs_capture.py`).** The decode shape (b=1, chunks=1, 2047 rows) is **bit-identical**: mean KL 0.0000, argmax 1.0000, inside the floor — the arm does not leak into decode. The prefill shape (b=512, chunks=4, 2047 rows), twin mode (the two off runs bit-identical, floor 0.0000): the arm-on candidate reads mean KL **+0.0027** (median 0.0002, max 0.165) against the baseline arm and argmax agreement 0.9824 (−0.0176, 36 of 2047 positions flip top-1 under the GEMM reorder) — the mean-KL bar (≤ +0.03 nats) passes by 11×; the tool's 0.01 argmax clause is exceeded by the twin read and reported as-is. The absolute anchor, now that the reference exists (regenerated on the build host, CPU f32, corpus sha 02bb47e3, same −ctk/−ctv, 28.4 min, rc=0; `inkling-ref.kld` had been **absent from every reachable host** — recorded as a gap, not guessed): baseline arm vs reference mean KL 0.0108 / argmax 0.9722; candidate vs reference mean KL 0.0112 / argmax 0.9673. The bar's literal reading — candidate mean KL at most +0.03 nats worse than the baseline arm's — passes at **+0.0004** (75×), and the absolute argmax delta (−0.0049) is inside the 0.01 clause. The arm's own SYSL-vs-CPU context: the baseline arm already reads 0.9722 argmax against f32 (the KV-quant + f16 floor); the arm adds 0.5 points on top of it. The twin argmax clause (−0.0176) and the absolute argmax clause (−0.0049) disagree in verdict; both numbers are recorded, the mean-KL bar passes under both reads, and the discrepancy is flagged for the coordinator rather than resolved here.
+
+**Determinism (`code`).** 0748's `set_deterministic(true)` lives in `DnnlGemmWrapper::gemm`, but the arm calls `dpct::gemm` (the DPCT BLAS wrapper), a different path — the arm is **not** covered by `GGML_SYCL_DNN_DETERMINISTIC`. The only determinism evidence is the measured twin (the two off runs bit-identical); no on/on repeat was taken to show the arm itself is run-to-run stable. Recorded as a gap, not assumed away. The arm's four `dpct::gemm` calls and three `stream->submit` kernels share `ctx.stream()` with no explicit barrier/join; correctness rests on the queue being in-order (empirically 41/41 green) — a one-line assumption recorded here rather than a code comment, so the `inkling2-ops.cpp` diff body stays byte-identical to the reviewed patch.
+
+**What is left.** The mmid (19 %) and FA (43 %) rows of §33.2 stand (FA = #521's 0754; mmid's reorder lever is the documented negative). The arm's remaining ~1.6× to its own roof is elementwise-kernel and launch overhead — not pursued here. The pre-existing ARGMAX tie/pad abort and the bf16 sigmoid tolerance FAILs are reported, not fixed (outside this slot).
+
+## 34. TQ #526 — the fused MoE decode/verify kernels on SYCL: the build, the fire count, and the Quick Kill-Gate negative (`measured-here`)
+
+**Section number: §34** — written as provisional §33 on the task branch (cut at 467 patches, `movetosycl`
+d37c1a70); the coordinator renumbers on integration (after §33, the TQ #523 accounting). **Outcome: negative.** The patch was built, proved to
+fire in the served decode/verify regime, and killed at the Quick Kill-Gate: tg d0 moved **−5.9 %** with the
+fused arm on. Nothing is integrated: no patch in the series, no `docs/switches.md` row, the tree is the
+467-patch tip. What follows is the record, so the next worker does not rebuild it.
+
+### 34.1 What was built (`code`, dropped after the gate)
+
+`ggml/src/ggml-sycl/moe-fused-decode.cpp` (new file, 575 lines) with a two-line hook in
+`ggml_sycl_fuse()` (7 lines) and the switch reads and the log line in `ggml_check_sycl()` (7 lines). Two launches replace five nodes a routed
+layer at the decode/verify widths (1..8 tokens, 8 of 128 experts, IQ4_NL experts, the merged gate_up
+tensor):
+
+1. **gate_up MUL_MAT_ID + GLU in one launch.** The tile is 0745's: one thread owns 16 weight rows of a
+   32-row schedule tile, so every weight row is read once and the weight traffic is 0745's. The 16 rows are
+   8 gate rows in the low half of the DPAS B operand and their 8 up rows in the high half, so one
+   s8xs8 DPAS per k step produces both GLU operands for the thread's 32 routed rows; the SITU / SwiGLU
+   epilogue is register arithmetic and the gate/up halves never reach memory.
+2. **the weighted sum over the routed slots in one launch** (the router-weight MUL and the ADD chain),
+   summed in the ADD chain's order.
+
+Both run on the device-built route schedule, so nothing waits on the host. Borrowed: the tile, the
+activation quantizer, the masked route-map gather and the SWAR IQ4_NL codebook decode are 0745's own
+(itself 0704's tile and 0707's bit logic), written out again so the file owns its kernel; the reference
+project's `moe_one.cl` was read for the mechanism (gate and up as one tile, the GLU in the epilogue) and
+none of its text is in the tree. No reference code was copied.
+
+Switches of the dropped candidate: `GGML_SYCL_MOE_FUSED` (default 1, `0` = the A/B baseline),
+`GGML_SYCL_MOE_FUSED_MAX_TOKENS` (8), `GGML_SYCL_MOE_FUSED_LOG` (fire count), `GGML_SYCL_MOE_FUSED_DEBUG`
+(decline reasons). None has a `docs/switches.md` row: the patch is not in the series.
+
+**Correctness was never gated.** The ops battery did not run: the card was occupied by other workers'
+legs for the whole window after the build, and the Quick Kill-Gate is defined to precede the battery. The
+kernel is therefore unverified against the CPU reference; it is dropped for the measured sign, not for a
+correctness verdict.
+
+### 34.2 The gate (`measured-here`, the card host, 2026-12-31)
+
+Served Inkling-2-Mini config (262144 ctx, swa-window, ub1024, q8_0:q4_0, tool-grammar, DSpark 3/512/6),
+one process a leg, the JIT (`spir64`) build of the 467-patch series plus the candidate
+(binary sha256 `93084882…`), each leg on the shared B60 flock. One round:
+
+| arm | tg d0 | pp693 | pp4k | fire lines | peak residency |
+|---|---|---|---|---|---|
+| fused off (`GGML_SYCL_MOE_FUSED=0`) | 22.1 t/s | 678.9 | 782.7 | 0 | 23,999 MiB |
+| fused on (default) | 20.8 t/s | 673.7 | 782.7 | 87 | 23,999 MiB |
+
+tg d0 **−5.9 %**; prefill unchanged within the run-to-run spread (−0.8 %, 0.0 %). The OFF arm reproduces
+the tree's own number (22.1 against §30's 22.5/22.6), so the pair is anchored.
+
+**Fires (`GGML_SYCL_MOE_FUSED_LOG=1`).** 87 fire lines in the ON leg, 0 in the OFF leg; the counter is
+shared by both launches and reached ~8,600. The `fires=1` line is `kind=gate_up_glu`, so **both** fused
+launches fired. The instrument's per-kind count is not separable (one counter, a line at 1 and every
+hundredth), so the gate_up share of the 8,600 is not known — a limitation of this build's log, recorded
+as such. The debug instrument (`GGML_SYCL_MOE_FUSED_DEBUG=1`, the first 200 declines a process) logged
+188 declines on the down nodes (expected: a down node is not followed by the GLU chain) and 12 on
+gate_up nodes, all four of them the graph's Q8_0-expert layers — a correct type-gate decline, the
+IQ4_NL layers matched. So the negative is measured with both fused arms running on the served decode and
+verify steps, not with the gate_up arm parked.
+
+**Where the time went (`measured-here`, the same two legs).** The 128-token decode's own split: verify
+5.43 s over 74 verifies (73.4 ms a verify) with the arm off, 5.80 s over 76 verifies (76.3 ms) with it on
+— **+4.0 % a verify step**; propose unchanged (0.35 s). The fused launches are slower than the nodes they
+replace, and the plausible mechanism is the weight load: a thread's 16 rows are two 8-row slices (gate
+rows and up rows), so the unaligned canonical gather and the SWAR codebook decode run twice per 16-row
+DPAS operand where 0745 runs them once over a contiguous 16-row group, while the DPAS count is 0745's.
+That is a hypothesis from the kernel's structure, not a measurement: no kernel-time trace was taken.
+
+### 34.3 What the trace says the ceiling is (`measured-here`, the §29 trace re-parsed)
+
+The dspark-verify graph (8,556 nodes, 48.0 / 43.3 / 41.5 ms device at steps 1-3) carries the MoE chain as
+96 MUL_MAT_ID nodes (4.98 / 4.26 / 4.32 ms), 48 GLU nodes (0.68 ms) and the weighted sum as one MUL plus
+the ADD chain per layer (≈ 2.0 ms together). So the chain this task fuses is **≈ 6.7 ms of a 41.5–48.0 ms
+verify graph (14–16 %)**, and the two GEMMs — 4.3–5.0 ms — are the bulk of it; a fusion that removes the
+GLU and the ADD chain and the gate/up round trip saves at most the 2.7 ms tail, about 6 % of the verify
+graph, before any launch overhead it adds. The 22.6 → 38.5 t/s target is not reachable from this chain: it
+is the OpenCL arm's whole-graph number, and 17.2 ms of the verify graph is `MUL_MAT` (f32 oneDNN), which
+this task does not touch.
+
+### 34.4 Dispositions (evidence class on every row)
+
+| what | class | disposition |
+|---|---|---|
+| gate_up + GLU fused launch, the 0745 tile with gate/up in one B operand | `code` + `measured-here` | fires on the served IQ4_NL layers (the `fires=1` line is this kind; the only gate_up declines are the 4 Q8_0-expert layers, by the type gate); the arm with it is −5.9 % on tg d0 |
+| weighted sum over the routed slots in one launch | `code` + `measured-here` | fires on every routed layer of every step; the arm with it is −5.9 % on tg d0 |
+| the fused launches are slower than the five nodes they replace | `measured-here` | verify 73.4 -> 76.3 ms a step (+4.0 %); the two-slice weight load is the hypothesised cause, unmeasured |
+| the Quick Kill-Gate | `measured-here` | **STOP**: tg d0 22.1 → 20.8 t/s, fires > 0, one round; the patch is dropped, no switch is parked |
+| the fused chain's share of the verify graph | `measured-here` | ≈ 6.7 ms of 41.5–48.0 ms (14–16 %); the GLU + weighted sum tail alone is ≈ 2.7 ms (≈ 6 %) |
+| 38.5 t/s as the target for this chain | `measured-here` | not reachable from this chain: 35.8 % of the verify graph is f32 `MUL_MAT` on oneDNN, outside this task |
+| correctness of either launch | — | **not measured**: no ops battery, no KL pair; the kill is a performance verdict only |
+
+### 34.5 What is left (hand-off)
+
+1. **The fused chain is bounded at ≈ 6 % of the verify graph** (§34.3), and the build measured slower
+   than the nodes it replaces. A decode lever worth its window has to reach the f32 `MUL_MAT` share
+   (17.2 ms of 48.0 ms), which is oneDNN-bound, or the host-submit path — not the MoE tail.
+2. **Two first-draft defects are worth recording for whoever rebuilds anything like this.** The up
+   view's offset is measured in the MUL_MAT_ID result's f32 elements, not in the weight's blocks; and the
+   GLU's `op_params` hold the glu op and the swapped flag, not an offset. Both were found by a decline
+   instrument, not by a wrong number.
+3. The candidate patch text is kept outside the tree (it is not part of the series and carries no
+   measurement that passed a gate), under the task's dropped-candidate directory, with the decline
+   instrument still in it; its header says so. The work directory on the card host keeps the two gate
+   legs (`qk2-526-off`, `qk2-526-on`) and the fire lines.
