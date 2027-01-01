@@ -885,8 +885,8 @@ if(ARCINT_TESTS)
   # contrib/llama.cpp/apply-series.sh's byte order (GitHub issue #6), device-free; its locale case
   # runs where en_US.UTF-8 is installed and is skipped (not failed) on a C-locale host
   # the switches 1.9.7 adds ship off (source text, device-free) and the drafts directory is indexed
-  # (this block sits above the find_package(Python3) of the tools, so the two cells run by their own
-  # path, as patch-series-order and patch-attribution beside them do)
+  # (this block sits above the find_package(Python3) of the tools, so these cells run by their own
+  # path, as patch-series-order, patch-parse and patch-attribution beside them do)
   add_test(NAME new-switch-defaults
            COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_new_switch_defaults.py")
@@ -919,6 +919,14 @@ if(ARCINT_TESTS)
            COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_patch_series_order.py")
   set_tests_properties(patch-series-order PROPERTIES LABELS unit)
+
+  # every tracked *.patch parses (git apply --numstat, no target tree): the series under
+  # contrib/llama.cpp/patches and the reference drafts under contrib/llama.cpp/drafts (TQ #499:
+  # the cell had no runner and the drafts' hand-written hunk counts were never checked)
+  add_test(NAME patch-parse
+           COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_patches_parse.py")
+  set_tests_properties(patch-parse PROPERTIES LABELS unit)
 
   # tools/patch_attribution_lint.py: every patch that is not in the frozen baseline carries a
   # Co-Authored-By trailer, and a trailer's address never names a vendor its model does not. The

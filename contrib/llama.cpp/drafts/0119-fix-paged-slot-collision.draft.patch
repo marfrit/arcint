@@ -11,7 +11,7 @@
 
 --- a/ggml/src/ggml-impl.h
 +++ b/ggml/src/ggml-impl.h
-@@ -229,11 +229,17 @@
+@@ -229,9 +229,15 @@
  #define GGML_FA_SRC_RING_V      7
  #define GGML_FA_SRC_TAG         8
  
@@ -30,7 +30,7 @@
  
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
-@@ -3170,15 +3170,16 @@
+@@ -3170,17 +3170,21 @@
                          cur += MAX(prefill, decode);
  
                          // paged K/V are gathered into contiguous copies at the end of the work buffer
@@ -63,14 +63,14 @@
 +                        }
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
-@@ -9789,7 +9789,7 @@
+@@ -9789,5 +9789,5 @@
          ggml_tensor * dst) {
      const ggml_tensor * k     = dst->src[1];
      const ggml_tensor * v     = dst->src[2];
 -    const ggml_tensor * pages = dst->src[GGML_FA_SRC_PAGES];
 +    const ggml_tensor * pages = ggml_flash_attn_ext_is_paged(dst) ? dst->src[GGML_FA_SRC_PAGES] : nullptr;
      const ggml_tensor * tag   = dst->src[GGML_FA_SRC_TAG];
-@@ -9800,7 +9800,9 @@
+@@ -9800,6 +9800,8 @@
      }
  
      ggml_tensor d = *dst;
@@ -91,7 +91,7 @@
      }
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -16635,7 +16635,7 @@
+@@ -16635,3 +16635,3 @@
 -            if (op->src[GGML_FA_SRC_PAGES] || op->src[GGML_FA_SRC_TAG]) {
 +            if (ggml_flash_attn_ext_is_paged(op) || op->src[GGML_FA_SRC_TAG]) {
                  return false;

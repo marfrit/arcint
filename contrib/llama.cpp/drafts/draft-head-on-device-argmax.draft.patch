@@ -29,7 +29,7 @@
 
 --- a/src/exec/llama_spec.cpp
 +++ b/src/exec/llama_spec.cpp
-@@ -251,7 +251,14 @@
+@@ -251,5 +251,12 @@
          }
          out_ = ggml_mul_mat(ctx_, w_, x);
 +        // Phase A (opt-in ARCINT_DRAFT_HEAD_ARGMAX_DEV=1): compute argmax + top-1
@@ -42,7 +42,7 @@
 +        ggml_build_forward_expand(gf_, arg_);
 +        ggml_build_forward_expand(gf_, prob_);
          buf_ = ggml_backend_alloc_ctx_tensors(ctx_, be_);
-@@ -362,10 +369,21 @@
+@@ -362,8 +369,24 @@
      int pick(const float* h, float* prob = nullptr) {
          ggml_backend_tensor_set(h_, h, 0, static_cast<size_t>(n_embd_) * sizeof(float));
          if (ggml_backend_graph_compute(be_, gf_) != GGML_STATUS_SUCCESS) return -1;
