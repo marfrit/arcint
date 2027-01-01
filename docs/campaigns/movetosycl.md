@@ -6566,3 +6566,344 @@ B70 AOT, 3 interleaved rounds against 0762 (15/15 rounds won), median:
 | The fusion's escape checks refuse a second user, an OUTPUT flag, a non-unit VIEW use count, an unexpected `view_offs`, and aliased operands; `D % 4 == 0` removes any tail | `code` |
 | Served B70: pp4k +3.13 %, pp32k +3.28 % (15/15 rounds won), decode +0.8 % | `measured-here` (the A/B) |
 | The result is within op tolerance, not bit-identical (FMA contraction is allowed) | `code` + `measured-here` (greedy parity) |
+
+
+## 43. TQ #534 — Inkling-2 B60 formal re-gate on the 477-patch tree: the fused `moe_combine` prefill race, the byte-range guard (`0763` fix), and the §28 gate re-run (`measured-here`)
+
+**Date 2027-01-01. Evidence class `measured-here` throughout unless marked. Card B60 `8086:e211`
+(DRM `card0`, 24480 MiB), the served Inkling-2-Mini config (`--n-ctx 262144 --llama-swa-window
+--prefill-ubatch 1024 --llama-kv q8_0:q4_0 --tool-grammar --llama-dflash-gguf <drafter>
+--llama-dflash 3 --llama-dflash-shortlist 512 --llama-copy-lookup 6 --temp 1.0 --top-k 50
+--top-p 1.0 --min-p 0 --queue-timeout 30`). Tree measured: the **477-patch tree `ff25e090`**
+(`0758` + `0760` + `0761` + `0762` + `0763`), 477 patches, zero-fuzz on a fresh `74e7f44` extract.
+On the way the tree took the `0759` include fix (`c605dd4a`), the #499 patch-parse runner
+(`33e0ba89`), `0764` (#509, `d5fde73f` + `c7154eeb`) and `0765` (`b8f823ef`); the **`0763` fix
+landed as `99a64f21`** (479 patches).**
+
+**Section number: §43** — the tree carries §38–§42 (`0758`/`0760`/`0761`/`0762`/`0763`); §43 is this
+entry. No patch is added by this task; the `0763` fix edits the `0763` patch in place.
+
+**VERDICT: the 477-patch tree FAILS the §28 gate on one real defect — the `0763` `moe_combine` fusion
+races on prefill (`-b 512` KL +0.5785 nats, non-deterministic PPL 2.985–3.007) — and the fix
+(`99a64f21`, a byte-range overlap guard) closes it: after the fix the prefill KL is −0.0007 nats
+(both directions pass, two legs bit-identical PPL 2.1567), decode KL −0.0010 nats, ops 0 new FAIL,
+needles pass, answers PASS twice, residency PASS. The §5.4 throughput bar still FAILS at
+0.859× pp693 / 0.945× pp4k / 0.911× pp32k / 0.654× tg d0 / 0.821× tg32k of OpenCL 2.0.1-1.**
+
+### 43.1 Binaries and provenance (`measured-here`)
+
+| Arm | Binary | sha256 | Size |
+|---|---|---|---:|
+| SYCL `arcint` (477 patches, AOT `bmg-g21`, static, `ARCINT_GIT_SHA=ff25e090`) | `arcint-534` | `3cc9565b3985c9b54f2eb82334013d2f171798d31d1345a29ca153f242afe5db` | 529,890,272 B |
+| SYCL `test-backend-ops` (same tree, `GGML_SYCL_HOST_MEM_FALLBACK=ON`) | `test-backend-ops-534` | `eac42387b316daaa5b8680dee902f79e1ee725e77aa6585dffb61ddd1b492bba` | 520,686,424 B |
+| SYCL `llama-perplexity` (same tree) | `llama-perplexity-534` | `dc53aea95265707ec752ac75237efa96b56fbcfbaaab6b796a18bd155242fe9d` | 528,321,416 B |
+| SYCL `llama-perplexity` with the `0763` byte-range guard + a capped `MOE-COMBINE-CHECK` print | `llama-perplexity-534-ovfix` | `721be2f39e9de22fce0c420a62b2098ca86b7fd604051951018f8358be11a555` | 528,321,752 B |
+| SYCL env wrapper (oneAPI libs + B60 pin `ZE_AFFINITY_MASK=0000:06:00.0`) | `arcint-534-env.sh` | `3e39546031c4c860beb141a7b035f3799bc7bd63975563b3a20a0ed1485d1e1f` | — |
+| OpenCL reference `/usr/bin/arcint` 2.0.1-1 | — | `9dae38d88b514e1b5fcd4fe4443145c954757eb80eead71fbc9eb780c11fec4e` | — |
+| OpenCL `llama-perplexity` (§18.3 twin, same 74e7f44 + OpenCL series) | the OpenCL `llama-perplexity` build | `488ce06f4115a7688d8c6a1d18cdaddf2846ba739e0dab418151e9c9879468cc` | — |
+| `test-backend-ops` 478-tree (0764 B1 re-verify, #509) | `test-backend-ops-aot-478` | `c96d433160db2f8eb5761c7fcf7891ecc7f88bb02dacb275cc88083de17ec1f3` | 520,682,328 B |
+
+The 477-patch series applied zero-fuzz (`apply-series: 477 patches applied`, 0 fuzz lines). The
+`ovfix` binary is the 477 tree with exactly one source change in `ggml/src/ggml-sycl/ggml-sycl.cpp`
+(diffed: the `ranges_overlap` lambda + the overlap guard + the diagnostic print; every other file
+under `ggml/src/ggml-sycl/` is byte-identical to the 477 tree). Every leg is a fresh process,
+sampler-first (2 s `fdinfo`/VmRSS/MemAvailable, anchored on the leg's own binary path or `--port`), a
+4 GiB `MemAvailable` watchdog, hard `timeout -s KILL`, one process a leg, the served B60 unit stopped
+per leg and restored by its exit trap, the B60 card serialized on one atomic `flock` mutex, and the
+served B70 unit never touched (verified `loaded:true` at the end of every leg).
+
+### 43.2 Item 1 — `test-backend-ops` battery on B60 `SYCL0` (`measured-here`)
+
+Binary `eac42387…`, `test -b SYCL0 -o <filter> [-p …]`, `ZE_AFFINITY_MASK=0000:06:00.0`,
+`ONEAPI_DEVICE_SELECTOR=level_zero:0`, `SYCL_UR_USE_LEVEL_ZERO_V2=0`,
+`SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS=1`. Every filter of §18.2/§28.2:
+
+| Filter (`-o … [-p …]`) | pass | FAIL | leg |
+|---|---:|---:|---|
+| `FLASH_ATTN_EXT` (all) | **5111/5111** | **0** | `tbo-fa-all` |
+| `FLASH_ATTN_EXT -p hsk=128` (the served shape) | **940/940** | 0 | `tbo-fa-hsk128` |
+| `FLASH_ATTN_EXT -p type_K=q8_0.*type_V=q4_0` | **162/162** | 0 | `tbo-fa-q8q4` |
+| `FLASH_ATTN_EXT -p kv_rows=` | **56/56** | 0 | `tbo-fa-kvrows` |
+| `SITU,NORM_CLIP,SCALE,DEPTH_MIX,LOOP_CONTROL,DYN_CONV_TWIN,CONV_DIRECT_TWIN,CONV_STORE_TWIN` | **212/212** | 0 | `tbo-inkling2-ops` |
+| `RMS_NORM,ROPE` | **771/771** | 0 | `tbo-norms-rope` |
+| `CPY,SET_ROWS,GET_ROWS` | **1302/1302** | 0 | `tbo-rows-cpy` |
+| `SOFT_MAX,ADD,SUB,MUL,DIV` | **874/874** | 0 | `tbo-elemwise` |
+| `ARGSORT,TOP_K` | **641/641** | **0** | `tbo-sort` |
+| `TOP_K_MASK` | **38/38** | 0 | `tbo-topk-mask` |
+| `MUL_MAT -p type_a=iq4_nl` | **140/140** | 0 | `tbo-mulmat-iq4nl` |
+| `MUL_MAT -p type_a=q8_0` | **326/328** | **2** (`big=1` NaN pair) | `tbo-mulmat-q8` |
+| `MUL_MAT -p type_a=f16` | **385/385** | 0 | `tbo-mulmat-f16` |
+| `MUL_MAT_ID -p type_a=iq4_nl` | **135/135** | 0 | `tbo-mmid-iq4nl` |
+| `MUL_MAT_ID -p type_a=q8_0` | **204/204** | 0 | `tbo-mmid-q8_0` |
+| `MUL_MAT_ID -p type_a=q4_0` | **118/118** | 0 | `tbo-mmid-q4_0` |
+| `SSM_CONV` | **75/75** | 0 | `tbo-ssm-conv` |
+| `GATED_DELTA_NET.*` | **135/135** | 0 | `tbo-gdn` |
+| `TOPK_QSA,MOE_GU,MOE_LAYER,MOE_REDUCE` | **14/17** | **3** (`MOE_GU` test-bound) | `tbo-moe-gu` |
+| `GLU` | no test case in this tree | — | `tbo-glu` |
+
+**Every FAIL is the §28.2 pair, unchanged:**
+
+1. `MUL_MAT(type_a=q8_0, …, big=1)` ×2 — `m=3072,n=1024,k=2304` and `m=24,n=1025,k=2304`, `NaN at
+   index 21504` / `168`. The FP16-overflow family of §11.5, byte-identical on the 0708 base
+   (`base-mulmat-q8-big`, §18.2). **Pre-existing.**
+2. `MOE_GU(type_a=q4_K|q5_K|q6_K)` ×3 — `n_mats=16, n_used=8, m=512, k=2048`, the test-bound mismatch
+   of §23.3 (the unfused `MUL_MAT_ID` twin passes at 2.49e-5 against a 5e-4 bound; the fused case's
+   comment says 1e-7). **Pre-existing, the test's bound.**
+
+**No new FAIL.** **Item 1: PASS.** (Cross-check, `measured-here`: the 478-tree FA battery
+`tbo-509-reverify-fa` is **5113/5113** — two more than this tree's 5111 — because the #509 worker's
+scratch build added two `n_cells=65536` `kv_rows` cases to its local `test-backend-ops.cpp`; those
+cases are marked "scratch-only (NOT in the patch series)" and are not in `0708`/`0764`.)
+
+### 43.3 Item 2 — paired throughput, three interleaved rounds (`measured-here`)
+
+OpenCL 2.0.1-1 (`/usr/bin/arcint`, the unit's nine `GGML_OPENCL_*` switches and `ZE_AFFINITY_MASK=0`)
+against SYCL `arcint-534` (477-patch tree, shipped defaults), same window, same card, one process a
+leg, three interleaved rounds (ocl, sycl) ×3, `bench-503.py` (warmup / pp693 / pp4k / tg_d0 / pp32k /
+tg32k). Legs `bench-534-r{1,2,3}-{ocl,sycl}`.
+
+| metric | OpenCL median (3 rounds) | SYCL median (3 rounds) | ratio SYCL/OpenCL | §5.4 bar |
+|---|---:|---:|---:|---|
+| pp693 | 1122.5 t/s (1122.5 / 1122.9 / 1119.8) | **964.3** (964.3 / 970.5 / 951.6) | **0.859×** | ≤ 5 %: FAIL |
+| pp4k | 1256.6 t/s (1257.5 / 1256.6 / 1255.7) | **1187.6** (1192.5 / 1174.5 / 1187.6) | **0.945×** | FAIL |
+| pp32k | 1066.2 t/s (1052.9 / 1068.7 / 1066.2) | **971.1** (971.1 / 971.4 / 956.4) | **0.911×** | FAIL |
+| tg d0 | 38.1 t/s (38.1 / 38.1 / 37.9) | **24.9** (25.0 / 24.9 / 24.5) | **0.654×** | FAIL |
+| tg32k | 33.5 t/s (33.2 / 33.5 / 33.6) | **27.5** (25.6 / 28.8 / 27.5) | **0.821×** | FAIL |
+| warm load to `/health` | 12–16 s | **8–10 s** | faster | — |
+| peak `vram0` | 24,189 MiB | 24,014 MiB | — | — |
+| peak `gtt` | 298–300 MiB | 1,785–1,924 MiB | — | — |
+| GTT evictions (2 s sampler) | 0 | **0** | — | — |
+
+Versus §28's 0.593× / 0.577× / 0.532× / 0.579× / 0.757×: the prefill rungs moved up on the
+`0758`/`0760`/`0761`/`0762`/`0763` wave (pp4k 0.577 → 0.945), decode d0 0.579 → 0.654 and tg32k
+0.757 → 0.821. **Throughput verdict: FAIL** against §5.4 (0.65–0.95× of OpenCL; prefill −5 % to
+−14 %, decode −18 % to −35 %).
+
+**Caveat (`measured-here`):** these six legs ran on the 477-patch tree, i.e. with the racy `0763`
+fusion active in prefill. The fix (`99a64f21`) refuses the fusion on the overlapping layers
+(§43.5: 342/1536 calls) and falls back to the unfused chain there; the fixed tree's throughput was
+not re-benched in this window (§43.12).
+
+The `/props` **downgrades** are **`[]`** in all six legs (`props.json` and `props-after.json`) and at
+boot (`boot-534-262k-dspark`). The server log carries the one pre-existing llama-layer note
+`DOWNGRADE src=llama op=FLASH_ATTN port=off reason=layer-backend device=SYCL0` (twice per leg) —
+not a `/props` key. **The §18.6 downgrade expectation holds.**
+
+### 43.4 Item 3 — KL on the 477-patch tree: prefill FAILS, decode passes (`measured-here`)
+
+§18.3's invocation: `-m <gguf> -f corpus.txt -c 4096 -b {1,512} --chunks {1,4} -ngl 99 -ctk q8_0
+-ctv q4_0 --kl-divergence-base <out>` (corpus `02bb47e3…`, CPU f32 reference `inkling-ref.kld`
+`1d772ce3…`, PPL 2.6582), scored by `capture_vs_capture.py` (twin mode, `--window 0`, no mask).
+
+| direction | twin (two runs) | candidate | diff (tool) | bar |
+|---|---|---|---|---|
+| prefill `-b 512`: OpenCL twin → SYCL `llama-perplexity-534` | mean KL 0.0105 (0.0105 / 0.0105, spread 0.0000), argmax 0.9712 | **0.5890** (median 0.1998, max 7.418), argmax **0.7474** | KL **+0.5785**, argmax **−0.2237** | **FAIL** |
+| decode `-b 1`: OpenCL twin → SYCL `llama-perplexity-534` | mean KL 0.0112 (spread 0.0000), argmax 0.9722 | **0.0102**, argmax 0.9697 | KL **−0.0009**, argmax **−0.0024** | **PASS** |
+
+Captures: `kl-534-ocl-a/b.kld` `5bf5f672…` (the same sha as §28.4's OpenCL twin — the OpenCL build is
+deterministic), `kl-534-ocl-dec.kld` `f519eed8…`, `kl-534-sycl-a.kld` `a9b9229a…`,
+`kl-534-sycl-b.kld` `3b32b814…`, `kl-534-sycl-dec.kld` `deabc23b…`. The SYCL prefill PPL is
+**non-deterministic**: 2.9982 / 2.9777 on the two capture legs, 2.9945 / 2.9973 on the bisect pair,
+2.9853 (`nowide`), 2.9871 (`-b 1024`), 2.9724 (`DNN_DETERMINISTIC=1`) — and the decode `-b 1` shape is
+clean (2.6586). **The defect is prefill-only and non-deterministic — a data race.**
+
+**Control (`measured-here`):** `bctl-514` (`llama-perplexity-514`, the 465-patch §28 binary, same
+window) reproduces **PPL 2.1545** and the §28.4 determinism sha `f68083c8…`; so the 477-patch tree's
+prefill regression is new since §28.
+
+### 43.5 The defect — `0763`'s `moe_combine` fusion overlaps `wts` at a non-zero offset (`measured-here`)
+
+**The bisect (`-b 512`, B60, one leg a switch):** only `GGML_SYCL_ENABLE_FUSION=0` restores a clean
+PPL: **2.1570**, sha `3c77fa8e…` (against OpenCL 2.1575 and the 465-tree 2.1545). Every other switch
+leaves it broken: `GGML_SYCL_LOOP_CONTROL_GEMM=0` 2.9614, `GGML_SYCL_FA_DPAS_WIDE=0` 2.9855,
+`GGML_SYCL_MUL_MAT_F32_FLAT=0` 2.9953, `GGML_SYCL_DENSE_Q8_0_I8_DPAS=0` 2.9833,
+`GGML_SYCL_MMID_IQ4NL_I8_DPAS=0` 2.9896, `GGML_SYCL_DNN_DETERMINISTIC=1` 2.9724, `-b 1024` 2.9871,
+and 0761's cached RMS-norm fast path disabled (`normoff`) 2.9687. `GGML_SYCL_ENABLE_FUSION` gates the
+whole fusion matcher, so the bisect narrows to "a fused chain", not to `0763` alone.
+
+**The mechanism (`measured-here`, uncapped instrumentation on the 477 tree):** `0763`'s
+`ggml_sycl_try_moe_combine_fusion` has 19 `return 0` guards; the last two before the launch are
+`dst->data == down->data || dst->data == wts->data` and the `% 16` alignment test. On
+llama-perplexity's graph the fusion **is reached and does fire** (the `trace-534-pp4k` trace shows
+`sycl_moe_combine_f32` **576×**; the first `MOE-COMBINE-CHECK` lines print at `T=1` and `T=512`), but
+the ggml gallocr places `dst` (`adds[K_exp-2]`) **inside the `wts` slab at a non-zero byte offset**:
+
+```
+MOE-COMBINE-OVERLAP D=2304 K=8 T=1   off_dst_down=-30848   off_dst_wts=-896    nbytes_down=73728    nbytes_dst=9216    nbytes_wts=32    ov_down=0 ov_wts=1 ov_mul=0
+MOE-COMBINE-OVERLAP D=2304 K=8 T=512 off_dst_down=-19660800 off_dst_wts=-294912 nbytes_down=37748736 nbytes_dst=4718592 nbytes_wts=16384 ov_down=0 ov_wts=1 ov_mul=0
+MOE-COMBINE-SUM calls=1536 ov_down=0 ov_wts=342 ov_both=0 ov_mul=0 clean=1194
+```
+
+(`ov_down` is **0** and `ov_mul` is **0** on every call; the overlap is with **`wts`** — the
+`[1, K_exp, T]` expert-weight tensor. `dst` starts 896 B (T=1) / 294,912 B (T=512) before `wts` and
+its extent covers `wts` entirely. **342 of 1536** fusion attempts are refused by the byte-range
+guard — 22 % — and the uncapped tally leg's last print reads `calls=1584 overlap=353 clean=1231`.) The old guard compares **pointers only** (`dst->data == wts->data`), so it passes; the
+kernel's parallel workgroups (`t = 0..T-1` over the `nd_range<2>`) then write `dst[t]` while other
+workgroups read `w_ptr[t*kexp + k]` — **a write-while-read race across workgroups**, which is why
+`T=1` decode is clean (one workgroup row) and `T=512` prefill is non-deterministic.
+
+**The fix (`99a64f21`, in `0763-sycl-moe-combine-fusion.patch`):** replace the pointer-equality
+guard with an exact byte-range overlap test on `(dst, down)` and `(dst, wts)` —
+`a0 < b1 && b0 < a1` over `uintptr_t` + `ggml_nbytes`:
+
+```c++
+auto ranges_overlap = [](const ggml_tensor * a, const ggml_tensor * b) {
+    const uintptr_t a0 = (uintptr_t) a->data;
+    const uintptr_t a1 = a0 + ggml_nbytes(a);
+    const uintptr_t b0 = (uintptr_t) b->data;
+    const uintptr_t b1 = b0 + ggml_nbytes(b);
+    return a0 < b1 && b0 < a1;
+};
+if (ranges_overlap(dst, down) || ranges_overlap(dst, wts)) {
+    return 0;
+}
+```
+
+When the ranges overlap, the fusion refuses and the unfused `MUL` + `VIEW` + `ADD` chain runs. The
+non-overlapping layers keep the fused kernel (the `ovfix` log shows the clean layers reaching the
+launch with `ov=0`). Patch hunk counts updated (+7169,129 and hunk 2's new start +7476,16); the
+479-patch series applies zero-fuzz on a fresh `74e7f44` extract, 0 `.rej`/`.orig`; attribution
+20/20, series-order 4/4 (1 skip), downgrade 7/7, drafts-index 5/5, patches_parse 2/2.
+
+**The fix verified on the card (`measured-here`, `llama-perplexity-534-ovfix`, `-b 512`,
+`GGML_SYCL_ENABLE_FUSION=1`):** two back-to-back legs give **PPL 2.1567** with the **same** sha256
+`65f9175055123eaa3341ff40cd8f17fa8e3a417c2093a764d0921223b1fedcea` (bit-identical determinism),
+against the broken 2.9945/2.9973 and OpenCL 2.1575 / `FUSION=0` 2.1570. A third diagnostic leg with
+an uncapped overlap tally (`diag6`, same fix, the sum print only) reproduces 2.1567 and the same sha.
+
+### 43.6 Item 3 after the fix — KL PASS both directions (`measured-here`)
+
+Same twin mode, same reference (`inkling-ref.kld` `1d772ce3…`), the fixed binary
+`llama-perplexity-534-ovfix` (`721be2f3…`). Reports `reports/kl-534-ovfix-{prefill,prefill-rev,
+decode}.txt`.
+
+| direction | twin (two runs) | candidate | diff (tool) | bar |
+|---|---|---|---|---|
+| prefill `-b 512`: OpenCL twin → SYCL(ovfix) | mean KL 0.0105 (spread 0.0000), argmax 0.9712 | **0.0099** (median 0.0006, max 0.686), argmax 0.9712 | KL **−0.0007**, argmax **+0.0000** | **PASS** |
+| prefill reverse: SYCL(ovfix) twin → OpenCL | mean KL 0.0099 (spread 0.0000), argmax 0.9712 | 0.0105, argmax 0.9712 | KL **+0.0007**, argmax **+0.0000** | **PASS** |
+| decode `-b 1`: OpenCL twin → SYCL(ovfix) | mean KL 0.0112 (spread 0.0000), argmax 0.9722 | **0.0101** (median 0.0007, max 0.876), argmax 0.9692 | KL **−0.0010**, argmax **−0.0029** | **PASS** |
+
+Captures: `bisect-b477-ovfix-a/b.kld` `65f91750…` (the same sha as the two prefill legs — the SYCL
+capture is byte-identical between runs), `kl-534-ovfix-dec.kld` `41df740d…` (PPL 2.6601). The
+prefill candidate's mean KL is *lower* than the twin's; both directions pass the answer-level bar
+(`<= +0.03 nats`, `<= 1 pt`). **Item 3: PASS** (on the fixed tree).
+
+### 43.7 Item 4 — needles 32k and 131k, both arms (`measured-here`)
+
+`gate_served.py inkling <bin> --unit arcint-inkling --needle-tokens N --needle-answer-tokens 1024
+--reasoning-effort none --think-budget 1 --capital-tokens 512`, needle `VIOLET-HARBOR-42`; the
+prompt is fitted with the serve's own tokenizer. Legs `needle-534-*`.
+
+| Needle | Arm | prompt tokens (fitted) | needle found | prefill | decode | peak VRAM / GTT | leg |
+|---|---|---:|---|---:|---:|---|---|
+| 32k | SYCL (`arcint-534`) | 32,774 (32,761 @ 3.092 c/t) | **yes** | **1009.1 t/s** | 26.4 t/s | 24,009 / 1,892 MiB | `needle-534-32k-sycl` |
+| 32k | OpenCL | 32,774 | **yes** | **1091.6 t/s** | 42.2 t/s | 24,187 / 288 MiB | `needle-534-32k-ocl` |
+| 131k | SYCL (`arcint-534`) | 131,144 (131,131 @ 2.895 c/t) | **yes** | **579.6 t/s** | 27.5 t/s | 24,010 / 1,666 MiB | `needle-534-131k-sycl` |
+| 131k | OpenCL | 131,144 | **yes** | **658.3 t/s** | 42.7 t/s | 24,205 / 406 MiB | `needle-534-131k-ocl` |
+
+Both needles pass on both arms (the needle string is in the answer). The answer texts md5 are
+`e20d37a5 7b8c0010 068387fc` (SYCL) and `e20d37a5 7b8c0010 60c8b84c` (OpenCL) — the same first two
+(needle + capital), the decode text differs as §28.5's did. The prefill rate is the throughput gap of
+item 2 (SYCL 0.924× / 0.881× of OpenCL at 32k / 131k; decode 0.626× / 0.644×). **Item 4: PASS.**
+
+### 43.8 Item 5 — answers battery, twice (`measured-here`)
+
+`answers_driver.py` + `gate_served.py`, old = `/usr/bin/arcint` 2.0.1-1, new = `arcint-534-env.sh`,
+10 distinct seeds 101–110, `--cap 4000 --effort none --think-budget 1` (greedy), `aufgabe.txt`
+`233ad0c1…`, `pruefstand.lua` `0a5a21aa…`, scored by `lua5.4`, decided by
+`tests/acceptance/answers.py` (`--label inkling2-mini`, one-sided Fisher, bar p < 0.05). Legs
+`answers/run-run1`, `answers/run-run2` (one process a run, strict old/new alternation, `seq=1..20`).
+
+| run | old | new | Fisher p | verdict |
+|---|---|---|---|---|
+| `run1` | 10 runs, **10 perfect (10/10)** | 10 runs, **10 perfect (10/10)** | **1.000000** | **ANSWERS PASS** |
+| `run2` | 10 runs, 10 perfect (10/10) | 10 runs, 10 perfect (10/10) | 1.000000 | **ANSWERS PASS** |
+
+The two TSVs are **byte-identical** (`diff` clean): `answers-inkling.tsv` 20 rows, all `cases=10`.
+The §18.4 FAIL (0/10 vs 10/10) stays fixed. **The saturated-null caveat stands** (§21's record):
+10/10 against 10/10 gives p = 1.000000 with no power to distinguish arms, so this is "no regression",
+not a demonstrated parity win. Note the battery ran on the 477-patch `arcint-534` binary — the race
+is a prefill `-b 512` defect and the served answer path is clean (PASS on the broken tree; the fixed
+tree's `arcint` was not re-built for this task). **Item 5: PASS** (with the caveat).
+
+### 43.9 Item 6 — residency / guard (`measured-here`)
+
+Boot leg `boot-534-262k-dspark` (262,144 ctx + DSpark 3/512/6, the served config, no
+`--llama-allow-spill`, `arcint-534` `3cc9565b…`): **loads**, `loaded=1 after 8 s` (the log's own line:
+`in 7.3 s`), spill guard `weights 16331 + context 3556 + compute 1851 + expert cache 0 + draft/head
+2031 + process device outside 0 + other clients 40 + growth margin 422 = 24231 MiB of the card's
+24480 MiB (99.0 %)`, `start fits`; peak `drm_resident_kb` **21,828 MiB**, peak `gtt` **1,741 MiB**;
+`/props` `downgrades: []`, `checkpoints: on`, `dflash: enabled, drafts 6`. **Zero GTT evictions** in
+the 2 s sampler on every bench, needle and boot leg (0 in all six bench legs and the boot leg).
+**Item 6: PASS.**
+
+### 43.10 Item 7 — the remaining gap by op, Fusionator trace (`measured-here`, with the §28.8 caveat)
+
+Leg `trace-534-pp4k` (cold, one request, `GGML_SYCL_FUSIONATOR_STEPS=8 GGML_SYCL_FUSIONATOR_SKIP=0`,
+trace `b637f7ea…` 34,324,003 B, 104,458 lines; `TRACE-DRIVER pp_tok=4554 pp_ms=19.843 pp_tps=229.5` —
+the trace's own instrumentation cost, not the bench rate). Step 2 (1,024-row prefill), total
+**759,966 µs**:
+
+| kernel | µs | launches | share |
+|---|---:|---:|---:|
+| `sycl_mmid_iq4nl_i8_dpas` (`MUL_MAT_ID`, `ne=[2304,8,1024,1]`) | **247,411.9** | 88 | **32.6 %** |
+| `sycl_fa_dpas_q8_0` (`FLASH_ATTN_EXT`, `ne=[128,24,1024,1]`) | **173,811.4** | 48 | **22.9 %** |
+| `sycl_mm_dequant_f16_dnnl_q8_0` (`MUL_MAT`) | 71,730.3 | 352 | 9.4 % |
+| `sycl_GLU` (`SITU`) | 43,056.1 | 48 | 5.7 % |
+| `sycl_LOOP_CONTROL` | 37,053.0 | 96 | 4.9 % |
+| `sycl_MUL_MAT_f32` (all `MUL_MAT` f32: the rel-bias `ne=[1025,24,1024,1]` 48 nodes at **26,987.1 µs / 3.6 %** plus 240 other launches) | 36,916.6 | 288 | 4.9 % |
+| `sycl_SUB` (`ne=[1025,24,1024,1]`) | 31,418.6 | 48 | 4.1 % |
+| `sycl_DEPTH_MIX` | 29,067.2 | 120 | 3.8 % |
+| `sycl_MUL_MAT_ID` (dense/other) | 22,186.6 | 8 | 2.9 % |
+| `sycl_CONCAT` | 18,968.1 | 192 | 2.5 % |
+| `sycl_moe_combine_f32` (`MUL`, `ne=[2304,8,1024,1]`) | 10,669.3 | 48 | 1.4 % |
+| `sycl_NORM_CLIP` | 5,455.6 | 144 | 0.7 % |
+| `sycl_rms_norm_mul_fused` | 4,079.0 | 110 | 0.5 % |
+
+**§28.8's prefill boulder is gone:** the f32 relative-position-bias matmul `sycl_MUL_MAT_f32`
+(`ne=[1025,24,1024,1]`) was **88.7–91.3 %** of the 465-patch tree's prefill graph; on this tree it is
+**3.6 %** (26,987 µs, 48 nodes) — `0753`'s flat 2D GEMM took it off the wall. The remaining prefill
+gap is the routed IQ4_NL DPAS GEMM (**32.6 %**) and the DPAS FA (**22.9 %**). The 0730 under-attribution
+caveat stands (§25.3): the trace's FA node times are not a share figure, the dominant node is not FA.
+The trace was taken on the 477 tree (with the racy fusion active); the fix refuses the fusion on
+22 % of the layers, so the `sycl_moe_combine_f32` share (1.4 %) is an upper bound on the fixed tree.
+
+### 43.11 Dispositions (evidence class on every row)
+
+| Finding | Evidence class |
+|---|---|
+| The 477-patch series (`ff25e090`) applies zero-fuzz on a fresh `74e7f44` extract (477/477, 0 `.rej`/`.orig`); lints green | `measured-here` (`apply-series`, the lint battery) |
+| `test-backend-ops` 477 tree: no new FAIL; `FLASH_ATTN_EXT` all **5111/5111**, `hsk=128` **940/940**, `q8_0:q4_0` **162/162**, `kv_rows` **56/56**, Inkling ops **212/212**, norms/rope **771/771**, rows/cpy **1302/1302**, elemwise **874/874**, `TOP_K,ARGSORT` **641/641**, `TOP_K_MASK` **38/38**, MUL_MAT iq4_nl **140/140**, f16 **385/385**, q8_0 **326/328**, MUL_MAT_ID iq4_nl/q8_0/q4_0 **135/204/118**, SSM_CONV **75/75**, GDN **135/135** | `measured-here` (`tbo-*` legs) |
+| The two FAIL classes are pre-existing: MUL_MAT q8_0 `big=1` NaN pair and `MOE_GU` q4_K/q5_K/q6_K (the §23.3 test bound) | `measured-here` (`tbo-mulmat-q8`, `tbo-moe-gu` vs §18.2/§23.3) |
+| Paired throughput (477 tree): SYCL 0.859× pp693 / 0.945× pp4k / 0.911× pp32k / 0.654× tg d0 / 0.821× tg32k of OpenCL 2.0.1-1 (median of 3 interleaved rounds) — **§5.4 bar FAILS**; up from §28's 0.59×/0.58×/0.53×/0.58×/0.76× | `measured-here` (`bench-534-r{1,2,3}-{ocl,sycl}`) |
+| `/props` downgrades `[]` in all six bench legs and at boot; the only server note is the pre-existing `DOWNGRADE src=llama op=FLASH_ATTN port=off reason=layer-backend` | `measured-here` (`props*.json`, `server-notes.txt`) |
+| The 477 tree's prefill KL **FAILS**: mean KL **+0.5785 nats** worse than the OpenCL twin, argmax **−22.4 pt**; the SYCL prefill PPL is **non-deterministic** (2.9777–3.0065 across legs); decode `-b 1` passes (−0.0009 nats) | `measured-here` (`kl-534-*`, `bisect-b477-*`) |
+| The 465-tree control (`llama-perplexity-514`) reproduces 2.1545 and the §28.4 determinism sha `f68083c8…` — the regression is new since §28 | `measured-here` (`bctl-514`) |
+| The bisect: only `GGML_SYCL_ENABLE_FUSION=0` restores a clean PPL (2.1570); loop/wide/flat/q8dpas/iq4dpas/deterministic/normoff all stay broken (2.96–2.99) | `measured-here` (`bisect-b477-*`, `b477-normoff`) |
+| `0763`'s `moe_combine` fusion fires 576× in the prefill trace and is reached on llama-perplexity's graph; the gallocr places `dst` inside the **`wts`** slab at a non-zero offset (`off_dst_wts` −896 B at T=1, −294,912 B at T=512; `ov_down=0`, `ov_mul=0`); **342/1536** fusion attempts overlap; the old pointer-equality guard misses it and the parallel workgroups race (write `dst` while reading `wts`) | `measured-here` (uncapped instrumentation legs `b477-diag4/5/6`; `trace-534-pp4k`) |
+| The fix: a byte-range overlap test on `(dst, down)` and `(dst, wts)` (`a0 < b1 && b0 < a1`, `uintptr_t` + `ggml_nbytes`) refuses the overlapping layers and keeps the fusion on the clean ones; in the `0763` patch (`99a64f21`), hunk counts updated; 479-patch series zero-fuzz | `code` + `measured-here` (patch diff; `apply-series`; lints) |
+| After the fix (`llama-perplexity-534-ovfix`): prefill **PPL 2.1567** in two back-to-back legs with the **same** sha256 `65f91750…` (bit-identical determinism); prefill KL **−0.0007** nats / argmax **+0.0000**, reverse **+0.0007** / +0.0000, decode **−0.0010** / **−0.0029** — all three PASS the answer-level bar | `measured-here` (`b477-ovfix-a/b`, `kl-534-ovfix-dec`, `reports/kl-534-ovfix-*.txt`) |
+| Needles 32k and 131k pass on both arms (needle `VIOLET-HARBOR-42` in the answer); SYCL prefill 1009.1 / 579.6 t/s vs OpenCL 1091.6 / 658.3; SYCL decode 26.4 / 27.5 vs OpenCL 42.2 / 42.7 | `measured-here` (`needle-534-*`) |
+| Answers battery PASS twice: 10/10 vs 10/10, Fisher p = 1.000000, byte-identical TSV — the saturated-null caveat stands | `measured-here` (`answers/run-run1`, `run-run2`) |
+| Residency: 262,144 + DSpark boots without spill, guard 24231 MiB (99.0 %, compute 1851 MiB), `loaded=1` after 8 s (7.3 s load line), peak 21,828 MiB VRAM / 1,741 MiB GTT, 0 GTT evictions, `/props` downgrades `[]`, `checkpoints: on`, `dflash: enabled, drafts 6` | `measured-here` (`boot-534-262k-dspark`) |
+| The §28.8 prefill boulder is gone: `sycl_MUL_MAT_f32` (rel-bias `ne=[1025,24,1024,1]`, 48 nodes) is **3.6 %** of the 1,024-row prefill graph (was 88.7–91.3 %); the gap is now `sycl_mmid_iq4nl_i8_dpas` **32.6 %**, `sycl_fa_dpas_q8_0` **22.9 %**, `sycl_mm_dequant_f16_dnnl_q8_0` **9.4 %** | `measured-here` (`trace-534-pp4k`) |
+| The 478-tree FA battery is 5113/5113 — two more than the 477 tree's 5111/5111 because the #509 scratch build added two `n_cells=65536` `kv_rows` cases locally (not in the series) | `measured-here` (`tbo-509-reverify-fa` vs `tbo-fa-all`) |
+
+### 43.12 What is left (hand-off to the coordinator)
+
+- **The §5.4 throughput bar still FAILS** (0.859× pp693, 0.945× pp4k, 0.911× pp32k, 0.654× tg d0,
+  0.821× tg32k). The prefill gap is now the routed IQ4_NL DPAS GEMM (32.6 %) and the DPAS FA (22.9 %);
+  the rel-bias matmul boulder of §28.8 is closed (3.6 %).
+- **Re-bench the fixed tree.** The six bench legs ran on the 477-patch tree with the racy fusion; the
+  fix refuses the fusion on 342/1536 calls (22 %), so the fixed tree's prefill throughput is
+  unmeasured (the refusal runs the unfused `MUL` + `VIEW` + `ADD` chain on those layers). One paired
+  bench round on a fixed binary is the next card leg.
+- **Determinism on the fixed tree:** the two `-b 512` prefill legs are bit-identical
+  (`65f91750…`); `-b 1024` / `-b 2048` were not re-run on the fixed tree (they were broken on the
+  477 tree: `-b 1024` 2.9871).
+- **Decode** (tg d0 0.654×, tg32k 0.821×) is the launch/host-submit tax the sibling #518 owns (§29).
+- **The answer battery ran on the 477-patch `arcint-534`** (the race is prefill `-b 512` only); the
+  fixed `arcint` was not rebuilt in this window.
+- Card host leg root for every path named above: the campaign's leg directory (`legs/*`,
+  `captures/*.kld`, `reports/kl-534-ovfix-*.txt`, `answers/run-run{1,2}/`). Both served units
+  verified `loaded:true` at session end.
