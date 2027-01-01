@@ -6186,3 +6186,383 @@ the env wrappers), `lib.sh`, `sampler.sh`, `serve-leg.sh`, `tbo-leg.sh`, `trace-
 restore path after the unit hit its `StartLimitBurst` 5/10 min during the r1–r3 leg cycle); the B60
 unit was never stopped or restarted by this session; the lock at the end of the window is held by
 the #517 worker (`w1-tbo-trace`), whose script restores the unit on exit.
+
+## 38. TQ #517 — B70 Qwen4 prefill XMX optimizations (`0758`, `measured-here`)
+
+**Date 2026-12-31/2027-01-01. Evidence class on every row. Card B70 `8086:e223`, AOT `bmg-g31`,
+`Qwen4-35B-A3B-UD-Q4_K_M`, `n_ctx=332032`, `ubatch=2048`, `q8_0` KV.** Branch
+`feat/sycl-b70-qwen4-prefill-517` off `movetosycl` `fbbcf967` (471 patches), integrated as `0758`
+after 0759 on the 473-patch tree. **Open gate: the answer-level KL pair (§38.3) — this section is
+provisional until it lands** (AGENTS.md mandate 9: the bar is mean KL at most 0.03 nats worse than
+the baseline arm; the A/B here is throughput + TBO + greedy parity only).
+
+### 38.1 Scope and shipped levers (`0758-sycl-b70-qwen4-prefill-xmx.patch`)
+
+Targeting the top-excess prefill operators identified in §37.2, five default-ON levers ship in
+`0758` with zero new parked switches:
+
+1. **`MUL_MAT_ID` (`fused-gemm-esimd.{hpp,cpp}`, `fused-gemm.{hpp,cpp}`):** K-quant superblock
+   hoisting (`Q4_K` 2x fewer `QS` loads; `Q5_K` 8x `qh` hoist with `qs_cur` guarded `MR <= 16` for 0
+   spills at `MR=32`; `Q6_K` 4x `qh` hoist), Xe2 `BN=64` grouped ESIMD kernel (**`MR=32` only,
+   `M % 32 == 0`** — an `M` that is not a multiple of 32 keeps the `BN=32` path; the `MR=16` branch
+   the first draft described does not exist), instantiated for the 10 core MoE quant formats, active
+   when `total_rows > n_as * 32` under `GGML_SYCL_GROUPED_GEMM_ESIMD_BN64`; parameterized `tile_bn`
+   on `ggml_sycl_build_mmid_schedule`, and a 16x16 SLM-transposed coalesced `pack_b` (**f16/bf16
+   tensors only** — tf32 keeps the scalar pack) that skips empty tail tiles.
+2. **`GATED_DELTA_NET` (`gated_delta_net.cpp`):** 2-col/thread `TC=16` SLM-chunked ESIMD prefill
+   kernel (`gdn_esimd_slm2_kernel`, `WG=32` covering 64 cols, `grf_size<128>`, `n_tokens >= 16`).
+   Microbench `53.15 -> 27.30 us` (`1.95x`, `286.8 GB/s`); served ubatch time `81.4 -> 23.9 ms`
+   (`3.41x`).
+3. **`FLASH_ATTN_EXT` (`fattn-dpas.cpp`, `fattn.cpp`):** `D == 256 q8_0` wide prefill tile
+   (`NR16=4, KG=2, TC=1, ST=2`) and `ST=2` staging, routed ahead of MKL FA for `Q >= 32` and
+   `n_kv <= 4096` (MKL remains faster for `n_kv > 4096` where it amortizes K/V dequant across 2048
+   query rows). **This changes routing for every `D=256 q8_0:q8_0` model, not only Qwen4, and is
+   gated by `GGML_SYCL_FA_DPAS_WIDE` (`=0` restores the MKL-first base routing, so the lever's off
+   arm is the base arm).** Served ubatch FA time `129.2 -> 79.0 ms` (`1.64x`).
+4. **Dense `q8_0` INT8 DPAS (`dense-gemm-q8-0-i8-xe2.cpp`, `ggml-sycl.cpp`):** Tail-masked
+   `M % 16 != 0` support (rescuing `79x [8192, 260]` `q8_0` projections) and widened default
+   `GGML_SYCL_DENSE_Q8_0_I8_{MAX_COLS,MIN_WEIGHTS}` (`1024 -> 4096`, `4M -> 128K`). **The widened
+   thresholds are a cross-model behavior change; the Inkling-2 "neutral today" evidence in the
+   switch row was measured under the old thresholds and has not been re-measured on the B60.**
+5. **`DSV4_HC_PRE` / `DSV4_HC_POST` (`dsv4-hc.cpp`):** Vectorized `float4` 2D `nd_range`
+   fused-4-stream fast path; served ubatch HC pair `68.5 -> 48.4 ms` (`1.42x`).
+
+### 38.2 Verification and B70 AOT A/B (`measured-here`)
+
+| Arm (B70 `8086:e223`, 3-round interleaved median) | `pp693` | `pp4k` | `pp32k` | `tg_d0` | `tg32k` |
+|---|---:|---:|---:|---:|---:|
+| `base-512aot` (quiet host, `legs/formal-aot`) | 1590.6 | 2550.1 | 2154.7 | 85.3 | 72.2 |
+| `cand-517aot` (quiet host, pre-`Q5_K` spill fix) | **1913.7** (+20.3 %) | **2796.7** (+9.7 %) | **2175.0** (+0.9 %) | **85.7** (+0.5 %) | **73.1** (+1.2 %) |
+| `ref-ocl` (OpenCL reference, 1 round) | 2156.8 | 3105.4 | 2499.4 | 115.8 | 111.1 |
+| `base-512aot` (load 7.7 host, `legs/formal-aot-v2`) | 1361.6 | 2411.9 | 2160.6 | 75.6 | 70.5 |
+| `cand-517aot` (0-spill `Q5_K` AOT `bmg-g31`, load 7.7) | **1761.8** (+29.4 %) | **2741.0** (+13.6 %) | **2172.3** (+0.5 %) | **77.1** (+2.0 %) | **70.8** (+0.4 %) |
+
+The quiet-host `pp4k` reads **2796.7 / 3105.4 = 0.901x** the OpenCL reference. All ten deltas
+recompute from the base->cand pairs (+20.3/+9.7/+0.9/+0.5/+1.2 %, +29.4/+13.6/+0.5/+2.0/+0.4 %).
+
+- **Greedy `T=0` parity:** Character-for-character identical output (`len=336`) across
+  `base-512aot`, `cand-517aot`, and `ref-ocl` in both `formal-aot` and `formal-aot-v2`.
+- **`test-backend-ops` on B70 (`SYCL0`):** `GATED_DELTA_NET` 117/117 PASS; `MUL_MAT_ID` 1449/1449
+  PASS (Wave 1), 160/160 PASS (`q4_K|q5_K` `BN64 MR32`), 13/13 PASS (`q5_K` post-zero-spill);
+  `FLASH_ATTN_EXT` (`hsk=256,.*q8_0`) 244/244 PASS; `DSV4_HC_PRE` 19/19 PASS; `DSV4_HC_POST`
+  21/21 PASS; `MUL_MAT q8_0` 326/328 (same 2 pre-existing `big=1` NaN cases as baseline).
+- **Calibrated `0731` Fusionator trace (`legs/smoke-0731`, 2044-tok ubatch):** `hw-marker` total
+  `662.5 ms` (floor `2.29 us`, `marker_ordered=true`) / `drain` `653.2 ms` (floor `7.80 us`) vs
+  `672 ms` untraced wall. **Like-for-like: the drain total is 653.2 ms against §37.2's 725.0 ms
+  drain total (−10 %); the 1.4 % gap is hw-marker against the untraced wall (662.5 vs 672 ms), the
+  drain-against-wall gap is 2.8 %.** Remaining top prefill items: `MUL_MAT_ID` `164.4 ms`,
+  `MUL_MAT` `144.7 ms` (an aggregate of §37.2's `sycl_mm_dequant_f16_dnnl_q8_0` 117.9 +
+  `sycl_MUL_MAT_f32` 11.7 + `sycl_mm_bf16_dnnl_bf16` 3.1 + the remaining small matmuls),
+  `FLASH_ATTN_EXT` `79.0 ms`, `DSV4_HC` `48.4 ms`, `RMS_NORM` `43.4 ms`.
+- **Abandoned negative (deleted):** `grouped_gemm_k45_i8_xe2` (INT8 DPAS on canonical AoS
+  `Q4_K`/`Q5_K` experts) passed TBO 160/160 but ran `1236-1246 us` (`12.1 TFLOPS`) vs FP16 ESIMD
+  `BN=64` `410 us` (`36.7 TFLOPS`, `1241/410 = 3.03x` slower); deleted.
+
+### 38.3 Open gate — the answer-level KL pair (`pending`)
+
+The patch changes numerics on default-ON paths (s8 x s8 INT8 DPAS on new shapes, a new FA tile, a
+new GDN kernel). §38.2 records TBO, a calibrated trace, a 3-round A/B and greedy `T=0` parity; the
+answer-level gate of AGENTS.md mandate 9 — a `llama-perplexity --kl-divergence-base` pair
+`cand-517aot` against `base-512aot` on the B70 with mean KL at most 0.03 nats worse, plus the needle
+— was not run in this window and **remains open**. `0758` is integrated provisional on that basis.
+
+## 39. TQ #529 — the IQ4_NL routed DPAS GEMM: the weight load is the boulder, the packed load + prefetch ship, and the AOT blocker is a `llvm.fshr` fold (`0760`, card host, `measured-here`)
+
+**Date 2027-01-01. Evidence class on every row. Card B60 `8086:e211` (DRAM `card0`), SYCL0, AOT
+`bmg-g21` for the served gate and JIT `spir64` for the kernel sweep.** Branch
+`feat/sycl-mmid-iq4nl-529-aot` off `movetosycl` `450e1cdf` (471 patches), integrated as `0760` after
+0759 on the 473-patch tree. **Patch: `0760-sycl-mmid-iq4nl-i8-packed-load.patch`** (one file,
+`ggml/src/ggml-sycl/dense-gemm-iq4nl-i8-xe2.cpp`, 141 changed lines, 0 new switches).
+
+### 39.1 The premise, and the baseline re-measured (`measured-here`)
+
+§33.2's drain-and-clock table makes `sycl_mmid_iq4nl_i8_dpas` the #1 non-attention prefill op of the
+served Inkling-2 graph: **297.2 ms of a 1,024-row ubatch at pp32k (19.1 %), 88 launches, a median
+3,185 µs a call**, flat in context, against 276 µs a call for the dense q8_0 DPAS arm.
+
+`test-backend-ops perf -o MUL_MAT_ID -p type_a=iq4_nl`, the 469-patch tree zero-fuzz on a fresh
+`74e7f44` extract, JIT, B60, 106 cases in one leg. The served routed shapes at 1,024 tokens (the
+three replayed served launches of the battery, `routed=3,replay=u1024a/b/c`):
+
+| shape (m, n, k) | µs/run | TFLOPS |
+|---|---:|---:|
+| 2304, 1024, 1152, `routed=1` | 2,995 | 14.52 |
+| 2304, 1024, 2304, `routed=1` | 5,703 | 15.25 |
+| 2304, 1024, 1152, replay u1024a/b/c | 2,947 / 3,014 / 3,036 | 14.76 / 14.43 / 14.32 |
+| 2304, 1024, 2304, replay u1024a/b/c | 5,534 / 5,679 / 5,697 | 15.72 / 15.31 / 15.27 |
+| 2304, 2048, 2304, `routed=1` | 9,924 | 17.53 |
+| 4608, 2048, 2304 (the 0190 wide case) | 18,617 | 18.69 |
+| 2304, 128, 1152, balanced routing (8 pairs an expert) | 1,284 | 4.23 |
+
+### 39.2 The ideal_ms arithmetic
+
+Per routed call (M = 2,304 weight rows, 8,192 routed rows, 128 experts, 96-110 touched by a served
+launch), per 1,024-row ubatch:
+
+| quantity | K = 1,152 | K = 2,304 |
+|---|---:|---:|
+| DPAS FLOPs (2·M·K·rows) | 43.49 GFLOP | 86.97 GFLOP |
+| **ideal_ms, INT8 DPAS roof** (÷ 49 TOPS, 2x the 24.5 TFLOPS FP16 XMX ceiling §32 measured; derived, not re-measured) | **0.89 ms** | **1.77 ms** |
+| weight bytes, each touched expert once (18 B a 32-value block) | 96 x 2,304 x 648 B = 143 MB | 96 x 2,304 x 1,296 B = 286 MB |
+| **ideal_ms, DRAM roof** (÷ 443 GB/s, the card's measured read bandwidth) | **0.32 ms** | **0.65 ms** |
+| activation surface traffic (8,192 rows x K f32 in, K/2 bytes out, read+write) | 84 MB → 0.19 ms | 168 MB → 0.38 ms |
+| **ideal_ms = max(DPAS, DRAM)** | **0.89 ms** | **1.77 ms** |
+| measured (replay u1024a) | 2.95 ms | 5.53 ms |
+| excess (actual − ideal) | **2.06 ms** | **3.76 ms** |
+
+The routed call runs at 2.5-3.2x its own roof, and the roof is the DPAS, not the memory. **The 11x
+against the dense arm is not a routing penalty to be recovered**: the dense q8_0 call is one 7.08
+M-value weight, the routed call is 5.3 M values spread over ~100 experts (each touched once, so the
+weight read per token is ~20x the dense arm's).
+
+### 39.3 The obstacle, named by a skip switch per stage (`measured-here`)
+
+An experiment build (not shipped) removed one stage at a time from the packed kernel, the same binary
+and window for every arm, the eight served routed shapes per arm, deltas against the same arm's
+baseline (`DIAG=0`: 2,849 / 5,229 µs):
+
+| stage skipped | K = 1,152 (µs) | K = 2,304 (µs) | reading |
+|---|---:|---:|---|
+| **weight load** (the block's qs and d stay at block 0's) | **2,184 (−665)** | **3,872 (−1,357)** | **the boulder: 23-26 % of the call** |
+| activation quantize (the int8 surface is not built) | 2,358 (−491) | 4,425 (−804) | 15-17 % (a separate kernel) |
+| SWAR codebook decode | 2,558 (−291) | 4,652 (−577) | 10-11 % |
+| per-block scale epilogue | 2,736 (−113) | 5,002 (−227) | 4 % |
+| store epilogue (column 0 only) | 2,734 (−115) | 5,133 (−96) | 2-4 % |
+| DPAS itself (a constant substituted) | 2,799 (−50) | 5,175 (−54) | 1-2 % |
+| activation 2D block load | 2,812 (−37) | 5,167 (−62) | 1 % |
+| d gather alone | 2,812 (−37) | 5,160 (−69) | 1 % |
+
+**The physical obstacle is the weight load: three uncoalesced gather messages per 32-value block**
+(the canonical 18-byte `block_iq4_nl` puts the 16 qs bytes at offset 2, so the loader gathers them
+dword-wise with a half-dword shift and a tail dword — two messages — and then gathers the f16 scale
+`d` separately — a third), for a 32-wide DPAS repeat.
+
+### 39.4 What 0760 does, and what it measured (`code` + `measured-here`)
+
+Three changes, all in the routed arm's kernel; the dense arm instantiates the same template unpacked
+(`PACKED = false`) and is 0745's kernel unchanged, and the 0745 fallback (the FP16 grouped GEMM) is
+not touched.
+
+1. **The packed load.** `load_qs_d` reads the block's `d` and its four qs dwords together, in **one
+   8-dword `gather_runs<8>` window a row** that starts at the dword *below* the qs run
+   (`(o & ~3) - 4`), so the half-dword shift is applied per row in registers. The window reaches 6
+   bytes below the block and 10 bytes past it, so the **first block of the first row
+   (`m0 == 0 && ib == 0`) and the last block of every row (`ib + 1 == nb`) stay on the three-message
+   path**; a row's blocks are 18 bytes apart and a block is 18 bytes long, so both ends are inside
+   the tensor. The load is issued one block ahead, as 0745 already does.
+2. **The 2-block-ahead L1/L2 prefetch** (`prefetch<uint32_t, 64, 8>`, cached/cached hints, guarded
+   `ib + 16 < nb` so the 256-byte reach stays inside the row): on the served shapes 1.05-1.09x over
+   the packed load alone (a distance sweep 1 / 2 / 4 / 8 blocks: 2,823 / 2,764 / 2,779 / 2,830 µs).
+3. **The tile as dimension 0.** The routed launch's grid becomes `(tile, row block)`, so the
+   work-groups dispatched next to each other are one row block over the tiles of the same expert
+   (the device schedule orders tiles by expert) and re-read the same weight rows out of L2; the
+   dense launches keep 0745's order.
+
+**The AOT fix (`code` + `measured-here`).** The 1-message `gather_runs<8>` form had been refused by
+the AOT `bmg-g21` link (ocloc VLD: "The list of SPIR-V modules contains more than one module with an
+entry point", error -11). The cause was **LLVM InstCombine folding the constant complementary shifts
+`(g_j >> 16) | (g_{j+1} << 16)` into `llvm.fshr`**; the fix replaces them with a variable shift
+`sh = (o & 2u) << 3` (0 or 16) and a mask `hm = 0u - (sh >> 4)`, so `(g_j >> sh) | ((g_{j+1} << 16) & hm)`.
+The shift is arithmetic-equivalent to the constant form (with `sh = 0`: `w[j] = g_{j+1}` and
+`dh = g0 >> 16`; with `sh = 16`: `w[j] = (g_{j+1} >> 16) | (g_{j+2} << 16)` and `dh = g1 & 0xffff`).
+With the fix the full `bmg-g21` AOT build links, **0 IQ4_NL spills**, binary 499 MB, and both the
+1-message `gather_runs<8>` and the 2-block prefetch ship.
+
+**The measured, `test-backend-ops perf`, the eight served routed shapes, one binary, us/run:** 0745's
+load against 0760's — 2304x1024x1152 `routed=1` 3,002 → 2,622, 2304x1024x2304 `routed=1`
+5,588 → 4,800, replay u1024a 2,915 → 2,565 / 5,416 → 4,698, **1.14-1.15x**; the kernel sweep on the
+shipping kernel: 2,915 → 2,565 µs (K 1,152) and 5,416 → 4,698 µs (K 2,304).
+
+### 39.5 The served gate, the fire count, the ops battery (`measured-here`)
+
+**Served Inkling-2 on the B60, AOT `bmg-g21` binary, 2 interleaved rounds (`base-469aot` against
+`cand-529aot`), ubatch 1,024:**
+
+| metric | base-469aot | cand-529aot | delta |
+|---|---:|---:|---:|
+| pp693 | 881.4 | **933.2** | +5.9 % |
+| pp4k | 1,054.2 | **1,120.9** | +6.3 % |
+| pp36k | 752.3 | **781.1** | +3.8 % |
+| tg d0 | 22.5 | **24.1** | +7.1 % (55/219 draft acceptance identical) |
+| tg36k | 26.0 | **27.4** | +5.4 % (72/170 draft acceptance identical) |
+
+- **Greedy `T=0`:** `reasoning_content` character-for-character identical (len=360).
+- **KL:** both shapes +0.0000 nats, inside the twin's floor (`measured-here`).
+- **Ops:** `test-backend-ops -o MUL_MAT_ID -p type_a=iq4_nl` **137/137**; on the experiment build
+  137/137 with the load off and **120 of 137 FAIL** with the red instrument (the battery exercises the
+  arm).
+- **Fires:** `GGML_SYCL_MMID_IQ4NL_I8_DPAS_LOG=1` logs the routed launch count (first and every
+  hundredth): 18,100 fires a served leg (182 log lines, last fire=18100).
+
+### 39.6 What was tried and dropped (every negative, `measured-here`)
+
+- **A `PACK` off switch and a `_BREAK` red instrument** (experiment-build only): by the lever-and-switch
+  rule the packed path is unconditional in 0760 (no parked fallback toggles); only the optional
+  `GGML_SYCL_MMID_IQ4NL_I8_DPAS_LOG` knob remains.
+- **A runtime flag instead of a template parameter** for the packed path: slower on the JIT build
+  (2,590 / 4,701 µs against 2,486 / 4,480 µs for the template form).
+- **The reorder lever** stays closed (a weight has one layout for all its kernels, §33.3); the packed
+  load works on the canonical layout.
+- **The two-gather `gather_runs<4>` form** (the earlier AOT-blocked branch): superseded by the
+  variable-shift fix, which lets the 1-message `gather_runs<8>` ship.
+
+### 39.7 Dispositions (evidence class on every row)
+
+| Finding | Evidence class |
+|---|---|
+| The routed IQ4_NL DPAS call runs at 2.5-3.2x its own roof (ideal 0.89 / 1.77 ms at K = 1,152 / 2,304, measured 2.95 / 5.53 ms); the roof is the DPAS at the card's INT8 peak, not the memory | `measured-here` (the times) + derived (the 49 TOPS peak from §32's 24.5 TFLOPS FP16 ceiling) |
+| The weight load is the #1 obstacle: 23-26 % of the call (2,849 → 2,184 µs, 5,229 → 3,872 µs with the load skipped), the activation quantizer 15-17 %, the SWAR decode 10-11 %, the scale epilogue 4 %, the DPAS 1-2 % | `measured-here` (experiment build, one skip switch per stage, one binary) |
+| 0760's 1-message `gather_runs<8>` packed load + 2-block prefetch + tile-as-dim-0 is 1.14-1.15x on the eight served routed shapes at 1,024 tokens | `measured-here` (one binary, the shipping kernel) |
+| Served Inkling-2, AOT `bmg-g21`, 2 interleaved rounds: pp693 +5.9 %, pp4k +6.3 %, pp36k +3.8 %, tg d0 +7.1 %, tg36k +5.4 %, draft acceptance identical (55/219, 72/170), greedy T=0 identical | `measured-here` (the AOT A/B pair) |
+| KL: both shapes +0.0000 nats, inside the twin's floor | `measured-here` |
+| `MUL_MAT_ID type_a=iq4_nl` 137/137 with the packed load and 137/137 with it off; the red instrument 120 of 137 FAIL | `measured-here` |
+| The AOT `bmg-g21` link is fixed: the constant complementary shifts folded to `llvm.fshr` and ocloc VLD -11 refused the module; the variable shift `sh = (o & 2u) << 3` avoids the fold, the AOT build links with 0 IQ4_NL spills (499 MB binary) | `measured-here` (the AOT build) + `code` |
+| The reorder lever stays closed | `code` (§33.3's documented negative, re-read) |
+
+### 39.8 What is left
+
+- **The activation quantizer is the next boulder of this op** (15-17 % of the call, 491-804 µs): a
+  separate kernel over 8,192 routed rows x K, gathered through the route map one 32-value block a
+  sub-group.
+- **The SWAR decode is 10-11 %** (291-577 µs) and runs per 32-value block per 16 rows; a 64-value
+  decode step would halve the message count again.
+- **The remaining 2.2-2.5x to the roof** after the packed load (2,565 µs against 0.89 ms; 4,698 µs
+  against 1.77 ms) is the DPAS roof itself plus the quantizer and the decode; a wider token tile (the
+  dense q8_0 arm's 64-token tile, §26.3) would amortize the weight read over twice the tokens.
+- The ideal_ms arithmetic uses a derived INT8 peak (49 TOPS); a direct INT8 DPAS peak probe was not
+  run.
+- The empty/partial expert tiles: at 1,024 tokens the served launches touch 96-110 experts with
+  314-320 tiles of 32 rows for 8,192 routed rows (1.23x the row count, the replay figures the battery
+  prints) — a tile count, not an isolated time share.
+
+## 40. TQ #530 + #531 — Xe2 ISA micro-op fixes and the Laminar memory-bound fast paths (`0761`, `measured-here`)
+
+**Date 2027-01-01. Evidence class on every row. Card B70 `8086:e223`, AOT `bmg-g31`, Qwen4-35B-A3B.**
+Branch `feat/sycl-xe2-isa-laminar-530-531` off 0758, integrated as `0761` after 0760 on the
+474-patch tree; zero new switches. **Open gate: the answer-level KL pair (as §38.3) is not run here
+— the evidence is TBO, a calibrated trace, the A/B and greedy `T=0` parity.**
+
+### 40.1 The levers (`code` + `measured-here`)
+
+1. **`grouped-gemm-core.hpp` + `fused-gemm-esimd.cpp`** — the `slice::rows<W>` `[W][NR] -> [NR][W]`
+   transpose vectorized with SIMD16/uint64 butterfly moves (same permutation; `W` not in {2,4,8}
+   falls back to the strided selects), the `MR=32` gathers split into concurrent 16-row destination
+   vectors, the `A_FIRST` pair-interleave of independent accumulators (bit-exact: each accumulator
+   still receives h=0 then h=1), and the coalesced `d32x4` Q4_K/Q5_K `load_sb`.
+2. **`dense-gemm-q8-0-i8-xe2.cpp`** — double-buffered `dh`/`xvall`, `acur` hoisted ahead of the FPU
+   scale-acc loop, and `xd_ptr += Npad` for the `(size_t) ib * Npad` stride (same addresses).
+3. **`gated_delta_net.cpp`** — `gdn_esimd_slm2_kernel` upgraded to 4 adjacent V-cols a thread (WG=32
+   covers all 128 cols), `OFF_VA` shared between V-in and ATTN-out, the `slot < K` state-store branch
+   hoisted out of the TC=16 loop; state math unchanged (117/117 GATED_DELTA_NET).
+4. **Laminar memory-bound fast paths** — `im2col.cpp` 1D KW=4 WG=256 float4, `norm.cpp` single-pass
+   cached WG=256 float4 `rms_norm_mul` (contiguous, `ncols` 1024-4096), `binbcast.cpp` float4
+   flat-contiguous / `ne10 == 1` row-scalar / channel-broadcast for the binary ops and `add_add_fused`,
+   `dsv4-hc.cpp` aligned `sycl::float4` + `reqd_sub_group_size(16)`. Each path is guarded and falls
+   through to the unmodified kernel.
+
+### 40.2 The A/B and the ops (`measured-here`)
+
+B70 AOT `bmg-g31`, 3 interleaved rounds against 0758 (`#517`), median:
+
+| metric | 0758 | **0761** | delta |
+|---|---:|---:|---:|
+| pp693 | 1,923.6 | **1,998.1** | +3.87 % (3/3 won) |
+| pp4k | 2,836.1 | **2,933.3** | +3.43 % (3/3 won; warm 3,017.8 = 97.2 % of OpenCL) |
+| pp32k | 2,190.1 | **2,246.8** | +2.59 % (3/3 won) |
+| tg d0 | 86.0 | **88.9** | +3.37 % (3/3 won) |
+| tg32k | 73.1 | **74.9** | +2.46 % (3/3 won) |
+
+- **Greedy `T=0`:** exact match (len=336); **TBO PASS** across the modified ops (GATED_DELTA_NET
+  117/117, im2col 113/113, rms_norm_mul 61/61, ADD 188/188, MUL 149/149, DSV4_HC_PRE 19/19,
+  POST 11/11); 0 spills on `bmg-g31` AOT.
+
+### 40.3 Dispositions (evidence class on every row)
+
+| Finding | Evidence class |
+|---|---|
+| The ISA micro-op fixes preserve the arithmetic (same transpose permutation, bit-exact A_FIRST interleave, same metadata bytes, same addresses) and read 3/3 rounds won on every rung | `code` (the hunks) + `measured-here` (the A/B) |
+| Every memory-bound fast path is guarded and falls through to the unmodified kernel for shapes outside its gate | `code` + `measured-here` (TBO) |
+| 0 spills on `bmg-g31` AOT; 473/473 apply-series zero fuzz at the time of the branch (474 after 0760) | `measured-here` |
+
+## 41. SLM-tiled 32x32 LIGHTNING_INDEXER prefill kernel (`0762`, `measured-here`)
+
+**Date 2027-01-01. Evidence class on every row. Card B70 `8086:e223`, AOT `bmg-g31`, Qwen4-35B-A3B.**
+Branch `feat/sycl-lightning-indexer-slm32` on top of 0761, integrated as `0762` on the 475-patch
+tree; zero new switches. **Open gate: the answer-level KL pair (as §38.3).**
+
+### 41.1 The lever (`code` + `measured-here`)
+
+Replaces the per-(token, key) sub-group launch in `lightning-indexer.cpp` for prefill (`n_embd == 128`,
+`n_batch >= 16`, K in {F32, F16, BF16, Q8_0}) with a coalesced 32x32 SLM-tiled, 4x4 register-blocked
+kernel (WG=64 = 8x8): 32 K rows loaded once coalesced into padded SLM (`D_PAD = 132`) per 256-token
+chunk, all-`-INF` (`0xFC00`) 32x32 tiles skipped before any K/Q load, 32 Q rows a head loaded
+coalesced, `ReLU(dot) * w[t, h]` accumulated in FP32. The mask is always F16 (`ggml_fp32_to_fp16(
+-INFINITY) = 0xFC00`), so the sentinel is type-independent; Q4_0/Q4_1/Q5_0/Q5_1/IQ4_NL and
+`n_batch < 16` keep the old kernel bit-for-bit. The Q8_0 dequant path was checked against
+`dequantize.hpp::dequantize_q8_0` (flat `qs[iqs+0], qs[iqs+1]`, not the paired layout) — it matches
+the old path.
+
+### 41.2 The A/B and the ops (`measured-here`)
+
+B70 AOT, 3 interleaved rounds against 0761, median:
+
+| metric | 0761 | **0762** | delta |
+|---|---:|---:|---:|
+| pp693 | 1,987.7 | **2,006.7** | +0.96 % (warm 2,169.0) |
+| pp4k | 2,877.9 | **3,022.1** | +5.01 % (3/3 won; warm 3,124.6 = 1.006x OpenCL 3,105.4) |
+| pp32k | 2,246.5 | **2,616.7** | +16.48 % (3/3 won; warm 2,649.6) |
+| tg32k cached prefill tail | 23,911 | 29,089 t/s | −232 ms TTFT |
+| tg d0 / tg32k | 89.0 / 75.0 | 88.8 / 74.9 | flat |
+
+- `test-backend-ops -o LIGHTNING_INDEXER`: **264/264 PASS** (264/264 ref-cache hits); greedy `T=0`
+  exact match (len=336); 0 spills on F32 `bmg-g31` AOT.
+
+### 41.3 Dispositions (evidence class on every row)
+
+| Finding | Evidence class |
+|---|---|
+| The SLM-tiled kernel is exact against the old path (the Q8_0 mapping is the flat one, the `-INF` skip is F16-only by the mask's own assert, tails zero-filled and never stored) | `code` + `measured-here` (264/264 TBO, greedy parity) |
+| Served B70: pp4k +5.01 %, pp32k +16.48 % (3/3 rounds won), decode flat | `measured-here` (the A/B) |
+| The gate keeps every other K type and `n_batch < 16` on the old kernel bit-for-bit | `code` |
+
+## 42. Fused `sycl_moe_combine_f32`: the MoE expert-output reduction chain in one kernel (`0763`, `measured-here`)
+
+**Date 2027-01-01. Evidence class on every row. Card B70 `8086:e223`, AOT `bmg-g31`, Qwen4-35B-A3B.**
+Branch `feat/sycl-moe-combine-fusion` on top of 0762, integrated as `0763` on the 476-patch tree;
+zero new switches (`g_ggml_sycl_enable_fusion`, default on). **Open gate: the answer-level KL pair
+(as §38.3).**
+
+### 42.1 The lever (`code` + `measured-here`)
+
+Fuses `MUL(down [D, K_exp, T, 1], weights [1, K_exp, T, 1])` + `K_exp` consecutive VIEWs + `K_exp-1`
+consecutive ADDs (`K_exp` in 2..16) into one `float4` kernel (`sycl_moe_combine_f32`): it removes the
+materialized `ffn_moe_weighted` and intermediate add buffers (3.8x less DRAM traffic at `K_exp=8`)
+and replaces the `MUL` + (`K_exp - 1`) `ADD` launches of a MoE layer with one (the VIEWs do not
+launch: at `K_exp = 8`, 7 launches a layer, −160 launches a token/ubatch). The escape checks are
+O(`K_exp`) (`ggml_node_has_n_uses` / `ggml_node_get_use_count`): a second user, an OUTPUT flag, a
+VIEW whose `use_count != 1` or whose `view_offs` is not the expected stride, or an aliased
+`dst`/`down`/`weights` refuses the fusion. `D % 4 == 0` removes any column tail. The kernel's
+summation order is the same left-to-right chain as the ADDs; the compiler may contract `db*wb + sum`
+to an FMA, so the result is within the op's tolerance rather than bit-identical.
+
+### 42.2 The A/B and the ops (`measured-here`)
+
+B70 AOT, 3 interleaved rounds against 0762 (15/15 rounds won), median:
+
+| metric | 0762 | **0763** | delta |
+|---|---:|---:|---:|
+| pp693 | 2,007.5 | **2,033.4** | +1.29 % (warm 2,209.9) |
+| pp4k | 3,035.2 | **3,130.1** | +3.13 % (warm 3,217.1 = 1.036x OpenCL 3,105.4) |
+| pp32k | 2,623.2 | **2,709.3** | +3.28 % (warm 2,722.2) |
+| tg d0 | 89.1 | **89.8** | +0.79 % (warm 90.0) |
+| tg32k | 74.9 | **75.5** | +0.80 % (warm 75.7) |
+
+- Greedy `T=0` exact match (len=336); 0 spills on `bmg-g31` AOT.
+
+### 42.3 Dispositions (evidence class on every row)
+
+| Finding | Evidence class |
+|---|---|
+| The fusion's escape checks refuse a second user, an OUTPUT flag, a non-unit VIEW use count, an unexpected `view_offs`, and aliased operands; `D % 4 == 0` removes any tail | `code` |
+| Served B70: pp4k +3.13 %, pp32k +3.28 % (15/15 rounds won), decode +0.8 % | `measured-here` (the A/B) |
+| The result is within op tolerance, not bit-identical (FMA contraction is allowed) | `code` + `measured-here` (greedy parity) |

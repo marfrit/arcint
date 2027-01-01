@@ -1,0 +1,330 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Fri, 01 Jan 2027 00:10:00 +0100
+Subject: [PATCH] sycl: 0762 - SLM-tiled 32x32 4x4-register-blocked LIGHTNING_INDEXER prefill kernel
+
+Replaces the per-(token, key) subgroup launch in lightning-indexer.cpp for
+prefill (n_embd == 128, n_batch >= 16, K in {F32, F16, BF16, Q8_0}) with a
+coalesced 32x32 SLM-tiled, 4x4 register-blocked kernel (WG=64 = 8x8):
+
+- Lazily loads 32 K rows ONCE coalesced into padded SLM (D_PAD=132, zero
+  32-bank conflicts) per 256-token chunk (eliminating 2048x redundant K
+  reads and L2 thrashing at 32K+ context).
+- Skips all-(-INF) (f16 0xFC00) 32x32 tiles via work-group collective
+  sycl::any_of_group before loading K or Q.
+- Loads 32 Q rows per head coalesced into padded SLM, runs 4x4 register-
+  blocked float4 FMA dot products, accumulates ReLU(dot) * w[t, h] in FP32,
+  and writes dst with flat-index addressing.
+
+Verification on Intel Arc Pro B70 (bmg-g31 AOT, 0 spills on F32):
+- test-backend-ops -o LIGHTNING_INDEXER: 264/264 PASS
+- Greedy T=0 exact match vs base-512aot: True (len=336)
+- 3-round interleaved B70 AOT A/B vs 0761 (Qwen4-35B-A3B):
+    pp693: 1,987.7 -> 2,006.7 t/s (+0.96%, warm 2,169.0)
+    pp4k:  2,877.9 -> 3,022.1 t/s (+5.01%, 3/3 won; warm 3,124.6 = 1.006x OpenCL)
+    pp32k: 2,246.5 -> 2,616.7 t/s (+16.48%, 3/3 won; warm 2,649.6)
+    tg32k cached prefill tail: 23,911 -> 29,089 t/s (-232 ms TTFT)
+    tg_d0: 89.0 -> 88.8 t/s (flat), tg32k: 75.0 -> 74.9 t/s (flat)
+Zero new switches.
+
+Co-Authored-By: Antigravity <noreply@example.invalid>
+---
+---
+diff --git a/ggml/src/ggml-sycl/lightning-indexer.cpp b/ggml/src/ggml-sycl/lightning-indexer.cpp
+index 823b713..37b58c8 100644
+--- a/ggml/src/ggml-sycl/lightning-indexer.cpp
++++ b/ggml/src/ggml-sycl/lightning-indexer.cpp
+@@ -1,6 +1,248 @@
+ #include "lightning-indexer.hpp"
+ #include "dequantize.hpp"
+ 
++// Coalesced 32x32 SLM-tiled, 4x4 register-blocked prefill kernel (n_embd == 128, WG=64 = 8x8).
++// Loads 32 K rows ONCE coalesced into SLM per 256-token chunk (lazily on first live 32-tok tile),
++// loads 32 Q rows per head coalesced into SLM, skips all-(-INF) 32x32 tiles before any K/Q load,
++// and computes exact FP32 Q*K^T -> ReLU -> weighted sum with zero L2 thrashing at 32K+ context.
++template <ggml_type K_TYPE>
++static void lightning_indexer_slm32_sycl(
++        const char * q, const char * k, const char * w, const char * m, float * dst,
++        int64_t n_head, int64_t n_batch, int64_t n_stream, int64_t n_kv,
++        int64_t nem3,
++        int64_t nbq1, int64_t nbq2, int64_t nbq3,
++        int64_t nbk2, int64_t nbk3,
++        int64_t nbw1, int64_t nbw3,
++        int64_t nbm1, int64_t nbm3,
++        int64_t nb1, int64_t nb3,
++        queue_ptr stream) {
++    constexpr int D      = 128;
++    constexpr int D_PAD  = 132; // +4 floats avoids 32-bank SLM conflicts
++    constexpr int TK     = 32;  // keys per WG
++    constexpr int TT     = 32;  // tokens per tile
++    constexpr int TB     = 256; // tokens per WG chunk (8 tiles of 32)
++    constexpr int WG     = 64;  // 8_t x 8_k threads, each owns 4x4 outputs
++
++    const size_t n_key_wgs = (size_t) ((n_kv + TK - 1) / TK);
++    const size_t n_tok_wgs = (size_t) ((n_batch + TB - 1) / TB);
++
++    const sycl::nd_range<3> ndr(
++        sycl::range<3>((size_t) n_stream, n_tok_wgs, n_key_wgs * WG),
++        sycl::range<3>(1, 1, WG));
++
++    const int64_t dst_stride1 = nb1 / (int64_t) sizeof(float);
++    const int64_t dst_stride3 = nb3 / (int64_t) sizeof(float);
++
++    stream->submit([&](sycl::handler & cgh) {
++        sycl::local_accessor<float, 1> slm_k(sycl::range<1>(TK * D_PAD), cgh);
++        sycl::local_accessor<float, 1> slm_q(sycl::range<1>(TT * D_PAD), cgh);
++        sycl::local_accessor<float, 1> slm_w(sycl::range<1>(TT), cgh);
++
++        cgh.parallel_for(
++            ndr,
++            [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(16)]] {
++                const int     tid       = (int) item.get_local_id(2);
++                const int     tk        = tid & 7;      // 0..7
++                const int     tt        = tid >> 3;     // 0..7
++                const int64_t i_stream  = (int64_t) item.get_group(0);
++                const int64_t tok_start = (int64_t) item.get_group(1) * TB;
++                const int64_t tok_end   = (tok_start + TB < n_batch) ? (tok_start + TB) : n_batch;
++                const int64_t key0      = (int64_t) item.get_group(2) * TK;
++                const int64_t m_stream  = i_stream % nem3;
++
++                bool k_loaded = false;
++
++                for (int64_t t0 = tok_start; t0 < tok_end; t0 += TT) {
++                    const int n_t = (int) ((t0 + TT <= tok_end) ? TT : (tok_end - t0));
++
++                    // Load this thread's 4x4 mask half-words and check if any entry in the 32x32 tile is live
++                    uint16_t mbits[4][4];
++                    bool     local_live = false;
++#pragma unroll
++                    for (int ti = 0; ti < 4; ++ti) {
++                        const int lt = tt + ti * 8;
++                        if (lt < n_t) {
++                            const sycl::half * mrow = (const sycl::half *) (m + (t0 + lt) * nbm1 + m_stream * nbm3);
++#pragma unroll
++                            for (int ki = 0; ki < 4; ++ki) {
++                                const int64_t gk = key0 + tk + ki * 8;
++                                const uint16_t mb = (gk < n_kv) ? sycl::bit_cast<uint16_t>(mrow[gk]) : (uint16_t) 0xFC00u;
++                                mbits[ti][ki] = mb;
++                                if (mb != (uint16_t) 0xFC00u) {
++                                    local_live = true;
++                                }
++                            }
++                        } else {
++#pragma unroll
++                            for (int ki = 0; ki < 4; ++ki) {
++                                mbits[ti][ki] = (uint16_t) 0xFC00u;
++                            }
++                        }
++                    }
++
++                    if (!sycl::any_of_group(item.get_group(), local_live)) {
++                        const float neg_inf = -INFINITY;
++#pragma unroll
++                        for (int ti = 0; ti < 4; ++ti) {
++                            const int lt = tt + ti * 8;
++                            if (lt < n_t) {
++                                const int64_t drow = (t0 + lt) * dst_stride1 + i_stream * dst_stride3;
++#pragma unroll
++                                for (int ki = 0; ki < 4; ++ki) {
++                                    const int64_t gk = key0 + tk + ki * 8;
++                                    if (gk < n_kv) {
++                                        dst[gk + drow] = neg_inf;
++                                    }
++                                }
++                            }
++                        }
++                        continue;
++                    }
++
++                    // Lazily load 32 K rows coalesced into SLM once per WG chunk
++                    if (!k_loaded) {
++                        // 32 rows x 32 float4s = 1024 float4s -> 64 threads x 16 float4s each (32 threads a row, 2 rows an iter, 16 iters)
++                        // tid in 0..63: row_local = tid / 32 (0..1) + step*2, col4 = tid % 32 (0..31 -> 128 floats coalesced!)
++                        const int col4 = tid & 31;
++                        const int r_off = tid >> 5; // 0 or 1
++#pragma unroll
++                        for (int step = 0; step < 16; ++step) {
++                            const int     lk = step * 2 + r_off;
++                            const int64_t gk = key0 + lk;
++                            sycl::float4  kv(0.0f);
++                            if (gk < n_kv) {
++                                const char * k_base = k + gk * nbk2 + i_stream * nbk3;
++                                if constexpr (K_TYPE == GGML_TYPE_F32) {
++                                    kv = reinterpret_cast<const sycl::float4 *>(k_base)[col4];
++                                } else if constexpr (K_TYPE == GGML_TYPE_F16) {
++                                    const sycl::half4 hv = reinterpret_cast<const sycl::half4 *>(k_base)[col4];
++                                    kv = sycl::float4((float) hv.x(), (float) hv.y(), (float) hv.z(), (float) hv.w());
++                                } else if constexpr (K_TYPE == GGML_TYPE_BF16) {
++                                    const sycl::ext::oneapi::bfloat16 * kb =
++                                        reinterpret_cast<const sycl::ext::oneapi::bfloat16 *>(k_base) + col4 * 4;
++                                    kv = sycl::float4((float) kb[0], (float) kb[1], (float) kb[2], (float) kb[3]);
++                                } else if constexpr (K_TYPE == GGML_TYPE_Q8_0) {
++                                    const block_q8_0 * bq = reinterpret_cast<const block_q8_0 *>(k_base);
++                                    const int          b  = col4 >> 3;        // 0..3
++                                    const int          j  = (col4 & 7) * 4;   // 0..28
++                                    const float        d  = (float) bq[b].d;
++                                    kv = sycl::float4(d * (float) bq[b].qs[j + 0], d * (float) bq[b].qs[j + 1],
++                                                      d * (float) bq[b].qs[j + 2], d * (float) bq[b].qs[j + 3]);
++                                }
++                            }
++                            const int dst_slm = lk * D_PAD + col4 * 4;
++                            slm_k[dst_slm + 0] = kv.x();
++                            slm_k[dst_slm + 1] = kv.y();
++                            slm_k[dst_slm + 2] = kv.z();
++                            slm_k[dst_slm + 3] = kv.w();
++                        }
++                        k_loaded = true;
++                        item.barrier(sycl::access::fence_space::local_space);
++                    }
++
++                    float score[4][4];
++#pragma unroll
++                    for (int ti = 0; ti < 4; ++ti) {
++#pragma unroll
++                        for (int ki = 0; ki < 4; ++ki) {
++                            score[ti][ki] = 0.0f;
++                        }
++                    }
++
++                    const int col4  = tid & 31;
++                    const int r_off = tid >> 5;
++
++                    for (int64_t h = 0; h < n_head; ++h) {
++                        // Load 32 Q rows for head h coalesced into SLM + 32 weights into slm_w
++                        if (tid < n_t) {
++                            const float * w_base = (const float *) (w + (t0 + tid) * nbw1 + i_stream * nbw3);
++                            slm_w[tid] = w_base[h];
++                        }
++#pragma unroll
++                        for (int step = 0; step < 16; ++step) {
++                            const int lt = step * 2 + r_off;
++                            sycl::float4 qv(0.0f);
++                            if (lt < n_t) {
++                                const float * q_row = (const float *) (q + h * nbq1 + (t0 + lt) * nbq2 + i_stream * nbq3);
++                                qv = reinterpret_cast<const sycl::float4 *>(q_row)[col4];
++                            }
++                            const int dst_slm = lt * D_PAD + col4 * 4;
++                            slm_q[dst_slm + 0] = qv.x();
++                            slm_q[dst_slm + 1] = qv.y();
++                            slm_q[dst_slm + 2] = qv.z();
++                            slm_q[dst_slm + 3] = qv.w();
++                        }
++                        item.barrier(sycl::access::fence_space::local_space);
++
++                        float acc[4][4];
++#pragma unroll
++                        for (int ti = 0; ti < 4; ++ti) {
++#pragma unroll
++                            for (int ki = 0; ki < 4; ++ki) {
++                                acc[ti][ki] = 0.0f;
++                            }
++                        }
++
++                        // 4x4 outer-product register-blocked dot over D=128 (32 steps of float4)
++                        for (int d = 0; d < D; d += 4) {
++                            sycl::float4 qv[4];
++                            sycl::float4 kv[4];
++#pragma unroll
++                            for (int ti = 0; ti < 4; ++ti) {
++                                const int qoff = (tt + ti * 8) * D_PAD + d;
++                                qv[ti] = sycl::float4(slm_q[qoff + 0], slm_q[qoff + 1], slm_q[qoff + 2], slm_q[qoff + 3]);
++                            }
++#pragma unroll
++                            for (int ki = 0; ki < 4; ++ki) {
++                                const int koff = (tk + ki * 8) * D_PAD + d;
++                                kv[ki] = sycl::float4(slm_k[koff + 0], slm_k[koff + 1], slm_k[koff + 2], slm_k[koff + 3]);
++                            }
++#pragma unroll
++                            for (int ti = 0; ti < 4; ++ti) {
++#pragma unroll
++                                for (int ki = 0; ki < 4; ++ki) {
++                                    acc[ti][ki] = sycl::fma(qv[ti].x(), kv[ki].x(), acc[ti][ki]);
++                                    acc[ti][ki] = sycl::fma(qv[ti].y(), kv[ki].y(), acc[ti][ki]);
++                                    acc[ti][ki] = sycl::fma(qv[ti].z(), kv[ki].z(), acc[ti][ki]);
++                                    acc[ti][ki] = sycl::fma(qv[ti].w(), kv[ki].w(), acc[ti][ki]);
++                                }
++                            }
++                        }
++
++#pragma unroll
++                        for (int ti = 0; ti < 4; ++ti) {
++                            const int lt = tt + ti * 8;
++                            if (lt < n_t) {
++                                const float wh = slm_w[lt];
++#pragma unroll
++                                for (int ki = 0; ki < 4; ++ki) {
++                                    score[ti][ki] = sycl::fma(sycl::fmax(acc[ti][ki], 0.0f), wh, score[ti][ki]);
++                                }
++                            }
++                        }
++                        item.barrier(sycl::access::fence_space::local_space);
++                    }
++
++#pragma unroll
++                    for (int ti = 0; ti < 4; ++ti) {
++                        const int lt = tt + ti * 8;
++                        if (lt < n_t) {
++                            const int64_t drow = (t0 + lt) * dst_stride1 + i_stream * dst_stride3;
++#pragma unroll
++                            for (int ki = 0; ki < 4; ++ki) {
++                                const int64_t gk = key0 + tk + ki * 8;
++                                if (gk < n_kv) {
++                                    const float mval = (float) sycl::bit_cast<sycl::half>(mbits[ti][ki]);
++                                    dst[gk + drow] = score[ti][ki] + mval;
++                                }
++                            }
++                        }
++                    }
++                }
++            });
++    });
++}
++
+ static void lightning_indexer_f32_sycl(
+         const char * q, const char * k, const char * w, const char * m, float * dst,
+         int64_t n_embd, int64_t n_head, int64_t n_batch, int64_t n_stream, int64_t n_kv,
+@@ -183,6 +425,45 @@ void ggml_sycl_op_lightning_indexer(ggml_backend_sycl_context & ctx, ggml_tensor
+ 
+     GGML_ASSERT(n_embd == WARP_SIZE * 8);
+ 
++    const bool q_aligned16 = ((uintptr_t) q->data % 16 == 0) && (nbq1 % 16 == 0) && (nbq2 % 16 == 0) && (nbq3 % 16 == 0);
++    const bool k_aligned   = (k->type == GGML_TYPE_F32 && ((uintptr_t) k->data % 16 == 0) && (nbk2 % 16 == 0) && (nbk3 % 16 == 0)) ||
++                             (k->type == GGML_TYPE_F16 && ((uintptr_t) k->data % 8 == 0)  && (nbk2 % 8 == 0)  && (nbk3 % 8 == 0))  ||
++                             (k->type == GGML_TYPE_BF16) || (k->type == GGML_TYPE_Q8_0);
++    if (n_embd == 128 && n_batch >= 16 && q_aligned16 && k_aligned) {
++        if (k->type == GGML_TYPE_F32) {
++            lightning_indexer_slm32_sycl<GGML_TYPE_F32>(
++                (const char *) q->data, (const char *) k->data,
++                (const char *) w->data, (const char *) m->data, (float *) dst->data,
++                n_head, n_batch, n_stream, n_kv, nem3,
++                nbq1, nbq2, nbq3, nbk2, nbk3, nbw1, nbw3, nbm1, nbm3, nb1, nb3, ctx.stream());
++            return;
++        }
++        if (k->type == GGML_TYPE_F16) {
++            lightning_indexer_slm32_sycl<GGML_TYPE_F16>(
++                (const char *) q->data, (const char *) k->data,
++                (const char *) w->data, (const char *) m->data, (float *) dst->data,
++                n_head, n_batch, n_stream, n_kv, nem3,
++                nbq1, nbq2, nbq3, nbk2, nbk3, nbw1, nbw3, nbm1, nbm3, nb1, nb3, ctx.stream());
++            return;
++        }
++        if (k->type == GGML_TYPE_BF16) {
++            lightning_indexer_slm32_sycl<GGML_TYPE_BF16>(
++                (const char *) q->data, (const char *) k->data,
++                (const char *) w->data, (const char *) m->data, (float *) dst->data,
++                n_head, n_batch, n_stream, n_kv, nem3,
++                nbq1, nbq2, nbq3, nbk2, nbk3, nbw1, nbw3, nbm1, nbm3, nb1, nb3, ctx.stream());
++            return;
++        }
++        if (k->type == GGML_TYPE_Q8_0) {
++            lightning_indexer_slm32_sycl<GGML_TYPE_Q8_0>(
++                (const char *) q->data, (const char *) k->data,
++                (const char *) w->data, (const char *) m->data, (float *) dst->data,
++                n_head, n_batch, n_stream, n_kv, nem3,
++                nbq1, nbq2, nbq3, nbk2, nbk3, nbw1, nbw3, nbm1, nbm3, nb1, nb3, ctx.stream());
++            return;
++        }
++    }
++
+     lightning_indexer_f32_sycl(
+             (const char *) q->data, (const char *) k->data,
+             (const char *) w->data, (const char *) m->data, (float *) dst->data,

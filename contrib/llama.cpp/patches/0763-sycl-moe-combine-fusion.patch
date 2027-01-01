@@ -1,0 +1,173 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Fri, 01 Jan 2027 01:05:00 +0100
+Subject: [PATCH] sycl: 0763 - fused sycl_moe_combine_f32 (MUL + K_exp VIEWs + K_exp-1 ADDs)
+
+Fuses the MoE expert-output weighted reduction chain
+  MUL(down [D, K_exp, T, 1], weights [1, K_exp, T, 1])
+  -> K_exp consecutive VIEWs slicing expert e = 0..K_exp-1
+  -> K_exp-1 consecutive ADDs reducing views[0] + ... + views[K_exp-1]
+into a single float4 kernel (sycl_moe_combine_f32) gated by
+g_ggml_sycl_enable_fusion (default on, zero new switches).
+
+- Eliminates materializing ffn_moe_weighted and intermediate add buffers
+  (3.8x less DRAM traffic for K_exp=8) and replaces the MUL + (K_exp-1) ADD
+  launches of a MoE layer (K_exp = 8; the VIEWs do not launch) with 1:
+  -7 launches a layer, -160 launches a token/ubatch on Qwen4-35B-A3B.
+- The kernel's summation order is the same left-to-right chain as the ADDs;
+  the compiler may contract db*wb + sum to an FMA, so the result is within the
+  op's tolerance rather than bit-identical.
+- Uses O(K_exp) escape checks via ggml_node_has_n_uses /
+  ggml_node_get_use_count (zero O(N) graph scan overhead in decode).
+- Zero spills on bmg-g31 AOT.
+
+Verification on Intel Arc Pro B70 (bmg-g31 AOT, 3-round interleaved vs 0762,
+Qwen4-35B-A3B, 15/15 rounds won):
+  pp693: 2,007.5 -> 2,033.4 t/s (+1.29%, warm 2,209.9)
+  pp4k:  3,035.2 -> 3,130.1 t/s (+3.13%, warm 3,217.1 = 1.036x OpenCL 3,105.4)
+  pp32k: 2,623.2 -> 2,709.3 t/s (+3.28%, warm 2,722.2)
+  tg_d0:    89.1 ->    89.8 t/s (+0.79%, warm 90.0)
+  tg32k:    74.9 ->    75.5 t/s (+0.80%, warm 75.7)
+
+Co-Authored-By: Antigravity <noreply@example.invalid>
+---
+---
+diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
+index 0c624c9..6663e3e 100644
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -7169,6 +7169,118 @@ static bool ggml_sycl_is_view_or_noop(const ggml_tensor * t) {
+ // (slot i -> rollback group i, slot 0 newest), so the kernel can write them and skip the cpy.
+ // returns the number of following nodes to skip (0 = no fusion)
+ // ported from ggml_cuda_try_gdn_cache_fusion - pure graph inspection, backend-agnostic
++static int ggml_sycl_try_moe_combine_fusion(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {
++    if (!g_ggml_sycl_enable_fusion) {
++        return 0;
++    }
++    ggml_tensor * mul_node = cgraph->nodes[i];
++    if (mul_node->op != GGML_OP_MUL || mul_node->type != GGML_TYPE_F32) {
++        return 0;
++    }
++    const ggml_tensor * down = mul_node->src[0];
++    const ggml_tensor * wts  = mul_node->src[1];
++    if (!down || !wts || down->type != GGML_TYPE_F32 || wts->type != GGML_TYPE_F32) {
++        return 0;
++    }
++    if (!ggml_is_contiguous(down) || !ggml_is_contiguous(wts) || !ggml_is_contiguous(mul_node)) {
++        return 0;
++    }
++    const int64_t D     = down->ne[0];
++    const int64_t K_exp = down->ne[1];
++    const int64_t T     = down->ne[2];
++    if (D <= 0 || (D % 4) != 0 || K_exp < 2 || K_exp > 16 || T <= 0 || down->ne[3] != 1) {
++        return 0;
++    }
++    if (wts->ne[0] != 1 || wts->ne[1] != K_exp || wts->ne[2] != T || wts->ne[3] != 1) {
++        return 0;
++    }
++    if (mul_node->ne[0] != D || mul_node->ne[1] != K_exp || mul_node->ne[2] != T || mul_node->ne[3] != 1) {
++        return 0;
++    }
++    const int last_idx = i + (int) (2 * K_exp - 1);
++    if (last_idx >= cgraph->n_nodes) {
++        return 0;
++    }
++    if (!ggml_node_has_n_uses(cgraph, i, (int32_t) K_exp)) {
++        return 0;
++    }
++    ggml_tensor * views[16];
++    const char * mul_base = (const char *) mul_node->data;
++    for (int e = 0; e < K_exp; ++e) {
++        const int v_idx = i + 1 + e;
++        ggml_tensor * v = cgraph->nodes[v_idx];
++        if (v->op != GGML_OP_VIEW || v->src[0] != mul_node || v->view_src != mul_node ||
++            v->type != GGML_TYPE_F32 || (v->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
++            ggml_node_get_use_count(cgraph, v_idx) != 1) {
++            return 0;
++        }
++        if (v->ne[0] != D || v->ne[1] != T || v->ne[2] != 1 || v->ne[3] != 1) {
++            return 0;
++        }
++        if (v->nb[0] != sizeof(float) || v->nb[1] != (size_t) D * (size_t) K_exp * sizeof(float)) {
++            return 0;
++        }
++        if ((const char *) v->data != mul_base + (size_t) e * (size_t) D * sizeof(float)) {
++            return 0;
++        }
++        views[e] = v;
++    }
++    ggml_tensor * adds[16];
++    for (int k = 0; k < K_exp - 1; ++k) {
++        const int a_idx = i + (int) K_exp + 1 + k;
++        ggml_tensor * a = cgraph->nodes[a_idx];
++        if (a->op != GGML_OP_ADD || a->type != GGML_TYPE_F32 || !ggml_is_contiguous(a)) {
++            return 0;
++        }
++        if (k < K_exp - 2 && !ggml_node_has_n_uses(cgraph, a_idx, 1)) {
++            return 0;
++        }
++        if (a->ne[0] != D || a->ne[1] != T || a->ne[2] != 1 || a->ne[3] != 1) {
++            return 0;
++        }
++        ggml_tensor * exp_s0 = (k == 0) ? views[0] : adds[k - 1];
++        ggml_tensor * exp_s1 = views[k + 1];
++        if (!((a->src[0] == exp_s0 && a->src[1] == exp_s1) || (a->src[0] == exp_s1 && a->src[1] == exp_s0))) {
++            return 0;
++        }
++        adds[k] = a;
++    }
++    ggml_tensor * dst = adds[K_exp - 2];
++    if (dst->data == down->data || dst->data == wts->data) {
++        return 0;
++    }
++    if (((uintptr_t) down->data % 16 != 0) || ((uintptr_t) dst->data % 16 != 0)) {
++        return 0;
++    }
++
++    const sycl::float4 * down4 = reinterpret_cast<const sycl::float4 *>(down->data);
++    const float *        w_ptr = reinterpret_cast<const float *>(wts->data);
++    sycl::float4 *       dst4  = reinterpret_cast<sycl::float4 *>(dst->data);
++    const int64_t        D4    = D / 4;
++    const int            kexp  = (int) K_exp;
++    constexpr int64_t    WG    = 256;
++    const int64_t        g1    = ((D4 + WG - 1) / WG) * WG;
++
++    ctx.stream()->parallel_for(
++        sycl::nd_range<2>(sycl::range<2>((size_t) T, (size_t) g1), sycl::range<2>(1, (size_t) WG)),
++        [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
++            const int64_t t  = (int64_t) item.get_global_id(0);
++            const int64_t i4 = (int64_t) item.get_global_id(1);
++            if (i4 >= D4) {
++                return;
++            }
++            const float *        wb  = w_ptr + t * kexp;
++            const sycl::float4 * db  = down4 + t * (int64_t) kexp * D4 + i4;
++            sycl::float4         sum = db[0] * wb[0];
++            for (int e = 1; e < kexp; ++e) {
++                sum += db[(int64_t) e * D4] * wb[e];
++            }
++            dst4[t * D4 + i4] = sum;
++        });
++
++    return (int) (2 * K_exp - 1);
++}
++
+ static int ggml_sycl_try_gdn_cache_fusion(const ggml_cgraph * cgraph, int node_idx,
+                                           ggml_sycl_gated_delta_net_fused_cache & fused_state_cpy) {
+     if (!g_ggml_sycl_enable_fusion) {
+@@ -7353,6 +7465,16 @@ static void ggml_backend_sycl_graph_compute_one(ggml_backend_sycl_context * sycl
+                 return;
+             }
+         }
++        if (node->op == GGML_OP_MUL) {
++            const int moe_skip = ggml_sycl_try_moe_combine_fusion(*sycl_ctx, cgraph, i);
++            if (moe_skip > 0) {
++                g_sycl_ftrace_kernel = "sycl_moe_combine_f32";
++                *fused_name_out      = "moe_combine";
++                *span_out            = moe_skip + 1;
++                i += moe_skip;
++                return;
++            }
++        }
+         if (node->op == GGML_OP_ADD &&
+             ggml_sycl_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL }, {}) &&
+             ggml_sycl_op_add_rms_norm_fused(*sycl_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2])) {
