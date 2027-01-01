@@ -7077,3 +7077,50 @@ The fix folds the row into `0778` (the patch that last touches the catalogue and
 | `0778`'s three decode fusions fire 100% (`324x`, `324x`, `160x`) and cut `-362` launches/tok | `measured-here` |
 | The catalogue declared 19 of the loop's 20 fused names; `mm_f32_k16_sub_bias` had no row | `code` (`ggml-sycl-fusions.h` vs `ggml-sycl.cpp`) |
 | The gap is now guarded by `test_every_loop_fusion_is_declared` (red on the unfixed tree) | `measured-here` (red/green run) |
+
+## 46. TQ #546 — `0779`: the GDN output norm+gate and the MoE router norm+scale as laminar fusions
+
+**Date 2027-01-01. Evidence class on every row. Card B60 `8086:e211` (Xe2 `bmg-g21`), oneAPI 2026.1.1,
+JIT `spir64` inner loop; AOT `bmg-g21` for the spill check.** Series: **493 patches** (`0779` added;
+`EXPECTED_PATCHES` 492 → 493). Zero new switches. Branch `feat/sycl-laminar-gdn-router-546` off
+`movetosycl` `06c17a82`, rebased onto it after the catalogue fix.
+
+### 46.1 What landed (`code`, `measured-here`)
+
+`0779-sycl-laminar-gdn-gate-router-norm-546.patch` — two laminar (sub-group, zero-SLM, zero-barrier)
+fusions, both gated by the existing `g_ggml_sycl_enable_fusion`:
+
+| fusion | chain | fires (B60) | price |
+|---|---|---|---|
+| `rms_norm_mul_sigmoid_mul` | `RMS_NORM(128,H,N) -> MUL(w) -> VIEW -> VIEW(z) -> SIGMOID(z) -> MUL` (Qwen4 GDN output norm+gate) | 90/90 prefill, 120/120 decode | prefill `5.11 ms/step` vs ~`19.8 ms` (3.87x); decode `0.27 ms`, `-30` launches/tok; Qwen4 warm records `pp4k` `2,457.7 t/s`, `pp693` `1,663.0`, `tg_d0` `69.2` |
+| `row_sum_norm_scale` | `SUM_ROWS(K<=32) -> SCALE -> DIV -> [RESHAPE] -> SCALE` (Inkling MoE router norm+scale) | 192/192 verify + 192/192 prefill | `0.32 ms` / 4 steps, 0 remaining `sycl_DIV`, `-144` launches/step, `-3.86 ms` verify GPU time; `tg_d0` `39.4 t/s`, `tg32k` `40.2`; 3/3 byte-identical greedy vs pre-fix |
+
+### 46.2 The catalogue (`code`)
+
+`GGML_SYCL_FUSION_COUNT` `25 -> 27`, both rows in exact `compute_one` order (after `add_rms_norm_mul`,
+before `rms_norm_mul_add`), the state switch renumbered `7..26` (`mm_f32_k16_sub_bias` at id 18 in the
+master-switch arm), `k_expect`/`S1` extended, sites test pin `25 -> 27`, `docs/switches.md` catalogue
+`(27 entries)`. The catalogue invariant now holds end to end: 27 table entries, all 22 `fused_name_out`
+names the loop emits in the loop's order, plus `ssm_conv_window` and the four GEMM arms.
+
+Integration fix folded into `0779`: the test file's header comment still said "25 entries" after the
+table grew to 27 (the same stale comment `0778` left behind) — corrected to 27.
+
+### 46.3 Verification (`measured-here`)
+
+- `493/493` apply-series zero-fuzz on a fresh `74e7f44` extract, 0 `.rej`/`.orig`.
+- Attribution 20/20, series-order 4/4 (1 skip), downgrade 7/7, drafts-index 5/5, patches_parse 2/2,
+  new-switch-defaults OK; `test_ftrace_sycl_sites` 8/8 (incl. `test_every_loop_fusion_is_declared`),
+  `test_ftrace_fusions_sites` 6/6, `fusionator-opmap` 4/4.
+- `arcint-sycl-fusions` compiled on the build host: **249 checks, 0 failed**.
+- B70 `qwen4-35b-a3b` read-only cross-model review (`s_6b38057aac4b4f0d`): **`Verdict: INTEGRATE`**,
+  0 blocking defects; 0 spills on `bmg-g21` AOT.
+
+### 46.4 Dispositions (evidence class on every row)
+
+| Finding | Evidence class |
+|---|---|
+| `rms_norm_mul_sigmoid_mul` fires 90/90 prefill + 120/120 decode and is 3.87x the unfused chain | `measured-here` (B60 legs) |
+| `row_sum_norm_scale` fires 192/192 verify + 192/192 prefill, 0 remaining `sycl_DIV` | `measured-here` |
+| The catalogue holds: 27 entries, 22 loop names in `compute_one` order, no undeclared `fused_name_out` | `code` (`ggml-sycl-fusions.h` vs `ggml-sycl.cpp`) + `measured-here` (sites cell) |
+| The stale "25 entries" test comment is fixed | `code` |

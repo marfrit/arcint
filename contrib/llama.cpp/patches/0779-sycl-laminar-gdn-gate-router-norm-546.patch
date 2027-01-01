@@ -16,6 +16,9 @@ Fusionator Wave 1 (#546):
    Single 16-lane sub-group per row, zero SLM, zero barriers.
 3. SYCL fusion catalogue updated 25 -> 27 in exact compute_one order
    (ggml-sycl-fusions.h + tests/test-sycl-fusions.cpp).
+4. Integration fix: the test file's header comment still said "25 entries"
+   after the table grew to 27 (the same stale comment 0778 left behind);
+   corrected to 27.
 
 ---
 diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
@@ -414,7 +417,14 @@ diff --git a/ggml/src/ggml-sycl/ggml-sycl-fusions.h b/ggml/src/ggml-sycl/ggml-sy
 diff --git a/tests/test-sycl-fusions.cpp b/tests/test-sycl-fusions.cpp
 --- a/tests/test-sycl-fusions.cpp
 +++ b/tests/test-sycl-fusions.cpp
-@@ -8,7 +8,7 @@
+@@ -2,13 +2,13 @@
+ // a run. A rule test of the pure header, device-free: it includes ggml-sycl-fusions.h and the standard
+ // library only, reads no environment and names no device.
+ //
+-// The table group is the catalogue the writer must be handed: 25 entries - the node loop's fusions in
++// The table group is the catalogue the writer must be handed: 27 entries - the node loop's fusions in
+ // compute_one's order, then the four GEMM dispatch arms - one a line, each with the chains its groups
+ // carry and the switch that owns it. The sycl_fuse entry's chains are the matchers' op sequences; the
  // test checks their signatures rather than duplicating the whole text.
  //
  // The f0 group is the state of every entry in the production Intel build with no switch set: one
