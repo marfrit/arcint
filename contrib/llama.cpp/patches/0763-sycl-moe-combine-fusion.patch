@@ -32,10 +32,10 @@ Co-Authored-By: Antigravity <noreply@example.invalid>
 ---
 ---
 diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
-index 0c624c9..6663e3e 100644
+index 0c624c9..a671f45 100644
 --- a/ggml/src/ggml-sycl/ggml-sycl.cpp
 +++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
-@@ -7169,6 +7169,129 @@ static bool ggml_sycl_is_view_or_noop(const ggml_tensor * t) {
+@@ -7169,6 +7169,130 @@ static bool ggml_sycl_is_view_or_noop(const ggml_tensor * t) {
  // (slot i -> rollback group i, slot 0 newest), so the kernel can write them and skip the cpy.
  // returns the number of following nodes to skip (0 = no fusion)
  // ported from ggml_cuda_try_gdn_cache_fusion - pure graph inspection, backend-agnostic
@@ -116,10 +116,11 @@ index 0c624c9..6663e3e 100644
 +        adds[k] = a;
 +    }
 +    ggml_tensor * dst = adds[K_exp - 2];
-+    // 0763 fix (TQ #534): the gallocr may place dst inside the freed down slab (or the
-+    // wts slab) at a NON-ZERO offset; a pointer-equality test misses that and the
-+    // parallel workgroups would read down while writing dst - non-deterministic prefill
-+    // PPL (B60 verified: 2.9945/2.9973 -> 2.1567 bit-identical, TQ #534).
++    // 0763 fix (TQ #534): the gallocr may place dst inside the down or wts slab at a
++    // NON-ZERO byte offset; a pointer-equality test misses that and the parallel
++    // workgroups would read an overlapping operand while writing dst - non-deterministic
++    // prefill PPL (B60 measured: overlap with wts, 342/1536 calls; 2.9945/2.9973 ->
++    // 2.1567 bit-identical, TQ #534).
 +    auto ranges_overlap = [](const ggml_tensor * a, const ggml_tensor * b) {
 +        const uintptr_t a0 = (uintptr_t) a->data;
 +        const uintptr_t a1 = a0 + ggml_nbytes(a);
@@ -165,7 +166,7 @@ index 0c624c9..6663e3e 100644
  static int ggml_sycl_try_gdn_cache_fusion(const ggml_cgraph * cgraph, int node_idx,
                                            ggml_sycl_gated_delta_net_fused_cache & fused_state_cpy) {
      if (!g_ggml_sycl_enable_fusion) {
-@@ -7353,6 +7476,16 @@ static void ggml_backend_sycl_graph_compute_one(ggml_backend_sycl_context * sycl
+@@ -7353,6 +7477,16 @@ static void ggml_backend_sycl_graph_compute_one(ggml_backend_sycl_context * sycl
                  return;
              }
          }

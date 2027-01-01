@@ -6584,7 +6584,7 @@ landed as `99a64f21`** (479 patches).**
 entry. No patch is added by this task; the `0763` fix edits the `0763` patch in place.
 
 **VERDICT: the 477-patch tree FAILS the §28 gate on one real defect — the `0763` `moe_combine` fusion
-races on prefill (`-b 512` KL +0.5785 nats, non-deterministic PPL 2.985–3.007) — and the fix
+races on prefill (`-b 512` KL +0.5785 nats, non-deterministic PPL 2.961–3.007 across the broken legs) — and the fix
 (`99a64f21`, a byte-range overlap guard) closes it: after the fix the prefill KL is −0.0007 nats
 (both directions pass, two legs bit-identical PPL 2.1567), decode KL −0.0010 nats, ops 0 new FAIL,
 needles pass, answers PASS twice, residency PASS. The §5.4 throughput bar still FAILS at
@@ -6703,9 +6703,12 @@ not a `/props` key. **The §18.6 downgrade expectation holds.**
 Captures: `kl-534-ocl-a/b.kld` `5bf5f672…` (the same sha as §28.4's OpenCL twin — the OpenCL build is
 deterministic), `kl-534-ocl-dec.kld` `f519eed8…`, `kl-534-sycl-a.kld` `a9b9229a…`,
 `kl-534-sycl-b.kld` `3b32b814…`, `kl-534-sycl-dec.kld` `deabc23b…`. The SYCL prefill PPL is
-**non-deterministic**: 2.9982 / 2.9777 on the two capture legs, 2.9945 / 2.9973 on the bisect pair,
-2.9853 (`nowide`), 2.9871 (`-b 1024`), 2.9724 (`DNN_DETERMINISTIC=1`) — and the decode `-b 1` shape is
-clean (2.6586). **The defect is prefill-only and non-deterministic — a data race.**
+**non-deterministic**: 2.9982 / 2.9777 on the two capture legs; 2.9945 / 2.9973 on the bisect pair;
+2.9614 (`LOOP_CONTROL_GEMM=0`), 2.9855 (`FA_DPAS_WIDE=0`), 2.9953 (`MUL_MAT_F32_FLAT=0`), 2.9833
+(`DENSE_Q8_0_I8_DPAS=0`), 2.9896 (`MMID_IQ4NL_I8_DPAS=0`), 2.9724 (`DNN_DETERMINISTIC=1`), 2.9687
+(`normoff`), 2.9871 (`-b 1024`), 3.0011 (`dbg2`), 3.0065 (`dbg3`) — i.e. **2.961–3.007** across the
+broken legs; the decode `-b 1` shape is clean (2.6586). **The defect is prefill-only and
+non-deterministic — a data race.**
 
 **Control (`measured-here`):** `bctl-514` (`llama-perplexity-514`, the 465-patch §28 binary, same
 window) reproduces **PPL 2.1545** and the §28.4 determinism sha `f68083c8…`; so the 477-patch tree's
@@ -6724,9 +6727,11 @@ whole fusion matcher, so the bisect narrows to "a fused chain", not to `0763` al
 **The mechanism (`measured-here`, uncapped instrumentation on the 477 tree):** `0763`'s
 `ggml_sycl_try_moe_combine_fusion` has 19 `return 0` guards; the last two before the launch are
 `dst->data == down->data || dst->data == wts->data` and the `% 16` alignment test. On
-llama-perplexity's graph the fusion **is reached and does fire** (the `trace-534-pp4k` trace shows
-`sycl_moe_combine_f32` **576×**; the first `MOE-COMBINE-CHECK` lines print at `T=1` and `T=512`), but
-the ggml gallocr places `dst` (`adds[K_exp-2]`) **inside the `wts` slab at a non-zero byte offset**:
+llama-perplexity's graph the fusion **is reached and does fire** — the `MOE-COMBINE-CHECK` print
+(placed just before the guard) prints at both `T=1` and `T=512` on every leg — and the served
+`trace-534-pp4k` trace shows the kernel `sycl_moe_combine_f32` **576×** (48 launches in step 2's
+table, §43.10). But the ggml gallocr places `dst` (`adds[K_exp-2]`) **inside the `wts` slab at a
+non-zero byte offset**:
 
 ```
 MOE-COMBINE-OVERLAP D=2304 K=8 T=1   off_dst_down=-30848   off_dst_wts=-896    nbytes_down=73728    nbytes_dst=9216    nbytes_wts=32    ov_down=0 ov_wts=1 ov_mul=0
@@ -6737,10 +6742,13 @@ MOE-COMBINE-SUM calls=1536 ov_down=0 ov_wts=342 ov_both=0 ov_mul=0 clean=1194
 (`ov_down` is **0** and `ov_mul` is **0** on every call; the overlap is with **`wts`** — the
 `[1, K_exp, T]` expert-weight tensor. `dst` starts 896 B (T=1) / 294,912 B (T=512) before `wts` and
 its extent covers `wts` entirely. **342 of 1536** fusion attempts are refused by the byte-range
-guard — 22 % — and the uncapped tally leg's last print reads `calls=1584 overlap=353 clean=1231`.) The old guard compares **pointers only** (`dst->data == wts->data`), so it passes; the
-kernel's parallel workgroups (`t = 0..T-1` over the `nd_range<2>`) then write `dst[t]` while other
-workgroups read `w_ptr[t*kexp + k]` — **a write-while-read race across workgroups**, which is why
-`T=1` decode is clean (one workgroup row) and `T=512` prefill is non-deterministic.
+guard — 22 % — and the uncapped tally leg's last print reads `calls=1584 overlap=353 clean=1231`.)
+The old guard compares **pointers only** (`dst->data == wts->data`), so it passes; the kernel's
+parallel workgroups (`t = 0..T-1` over the `nd_range<2>`) then write `dst[t*D4 + i4]` while other
+workgroups read `w_ptr[t*kexp + e]` — **a write-while-read race across workgroups**. The overlap is
+present at both shapes (`off_dst_wts` −896 B at T=1, −294,912 B at T=512), and the race is a
+scheduling matter: the `T=1` decode capture reads clean (−0.0009 nats, PPL 2.6586) while the `T=512`
+prefill PPL is non-deterministic (2.961–3.007 across legs). The fix refuses both.
 
 **The fix (`99a64f21`, in `0763-sycl-moe-combine-fusion.patch`):** replace the pointer-equality
 guard with an exact byte-range overlap test on `(dst, down)` and `(dst, wts)` —
@@ -6761,7 +6769,8 @@ if (ranges_overlap(dst, down) || ranges_overlap(dst, wts)) {
 
 When the ranges overlap, the fusion refuses and the unfused `MUL` + `VIEW` + `ADD` chain runs. The
 non-overlapping layers keep the fused kernel (the `ovfix` log shows the clean layers reaching the
-launch with `ov=0`). Patch hunk counts updated (+7169,129 and hunk 2's new start +7476,16); the
+launch with `ov=0`). Patch hunk counts updated (+7169,130 and hunk 2's new start +7477,16; the
+review fix added one comment line and refreshed the post-image blob hash to `a671f45`); the
 479-patch series applies zero-fuzz on a fresh `74e7f44` extract, 0 `.rej`/`.orig`; attribution
 20/20, series-order 4/4 (1 skip), downgrade 7/7, drafts-index 5/5, patches_parse 2/2.
 
@@ -6840,8 +6849,9 @@ the 2 s sampler on every bench, needle and boot leg (0 in all six bench legs and
 ### 43.10 Item 7 — the remaining gap by op, Fusionator trace (`measured-here`, with the §28.8 caveat)
 
 Leg `trace-534-pp4k` (cold, one request, `GGML_SYCL_FUSIONATOR_STEPS=8 GGML_SYCL_FUSIONATOR_SKIP=0`,
-trace `b637f7ea…` 34,324,003 B, 104,458 lines; `TRACE-DRIVER pp_tok=4554 pp_ms=19.843 pp_tps=229.5` —
-the trace's own instrumentation cost, not the bench rate). Step 2 (1,024-row prefill), total
+trace `b637f7ea…` 34,324,003 B, 104,458 lines; the driver prints `pp_tok=4554 pp_ms=19.843
+pp_tps=229.5` — 4,554/19.843 = 229.5, so the driver's `pp_ms` field is seconds; that is the trace's
+own instrumentation cost, not the bench rate). Step 2 (1,024-row prefill), total
 **759,966 µs**:
 
 | kernel | µs | launches | share |
@@ -6877,7 +6887,7 @@ The trace was taken on the 477 tree (with the racy fusion active); the fix refus
 | The two FAIL classes are pre-existing: MUL_MAT q8_0 `big=1` NaN pair and `MOE_GU` q4_K/q5_K/q6_K (the §23.3 test bound) | `measured-here` (`tbo-mulmat-q8`, `tbo-moe-gu` vs §18.2/§23.3) |
 | Paired throughput (477 tree): SYCL 0.859× pp693 / 0.945× pp4k / 0.911× pp32k / 0.654× tg d0 / 0.821× tg32k of OpenCL 2.0.1-1 (median of 3 interleaved rounds) — **§5.4 bar FAILS**; up from §28's 0.59×/0.58×/0.53×/0.58×/0.76× | `measured-here` (`bench-534-r{1,2,3}-{ocl,sycl}`) |
 | `/props` downgrades `[]` in all six bench legs and at boot; the only server note is the pre-existing `DOWNGRADE src=llama op=FLASH_ATTN port=off reason=layer-backend` | `measured-here` (`props*.json`, `server-notes.txt`) |
-| The 477 tree's prefill KL **FAILS**: mean KL **+0.5785 nats** worse than the OpenCL twin, argmax **−22.4 pt**; the SYCL prefill PPL is **non-deterministic** (2.9777–3.0065 across legs); decode `-b 1` passes (−0.0009 nats) | `measured-here` (`kl-534-*`, `bisect-b477-*`) |
+| The 477 tree's prefill KL **FAILS**: mean KL **+0.5785 nats** worse than the OpenCL twin, argmax **−22.4 pt**; the SYCL prefill PPL is **non-deterministic** (2.9614–3.0065 across the broken legs); decode `-b 1` passes (−0.0009 nats) | `measured-here` (`kl-534-*`, `bisect-b477-*`) |
 | The 465-tree control (`llama-perplexity-514`) reproduces 2.1545 and the §28.4 determinism sha `f68083c8…` — the regression is new since §28 | `measured-here` (`bctl-514`) |
 | The bisect: only `GGML_SYCL_ENABLE_FUSION=0` restores a clean PPL (2.1570); loop/wide/flat/q8dpas/iq4dpas/deterministic/normoff all stay broken (2.96–2.99) | `measured-here` (`bisect-b477-*`, `b477-normoff`) |
 | `0763`'s `moe_combine` fusion fires 576× in the prefill trace and is reached on llama-perplexity's graph; the gallocr places `dst` inside the **`wts`** slab at a non-zero offset (`off_dst_wts` −896 B at T=1, −294,912 B at T=512; `ov_down=0`, `ov_mul=0`); **342/1536** fusion attempts overlap; the old pointer-equality guard misses it and the parallel workgroups race (write `dst` while reading `wts`) | `measured-here` (uncapped instrumentation legs `b477-diag4/5/6`; `trace-534-pp4k`) |
