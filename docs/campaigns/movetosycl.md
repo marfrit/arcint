@@ -6917,3 +6917,104 @@ The trace was taken on the 477 tree (with the racy fusion active); the fix refus
 - Card host leg root for every path named above: the campaign's leg directory (`legs/*`,
   `captures/*.kld`, `reports/kl-534-ovfix-*.txt`, `answers/run-run{1,2}/`). Both served units
   verified `loaded:true` at session end.
+
+## 44. TQ #501 — the DFlash2 drafter on SYCL: the W8A8 artifact is Q8_0, and the lattice walk was structurally dead (`0775`, `measured-here`)
+
+**Date 2027-01-01. Evidence class on every row. Card B60 `8086:e211` (Xe2 `bmg-g21`), oneAPI 2026.1.1,
+JIT `spir64` inner loop; AOT `bmg-g21` and `bmg-g31` for the spill check.**
+Branch `feat/sycl-dflash2-w8a8-501` off `movetosycl` `99a64f21` (479 patches). Series: **480 patches**
+(`0775` added; `EXPECTED_PATCHES` 479 → 480). Zero new switches. The B70 (`:8092`) was not touched.
+
+### 44.1 The mission premise is refuted by the artifacts (`code`, `measured-here`)
+
+The task was to bring up a **W8A8 INT8** DFlash2 drafter arm on SYCL. There is no INT8 drafter
+artifact to dispatch. Both DFlash2 GGUFs the card host carries declare Q8_0 bodies, no INT8 tensor
+type anywhere:
+
+| Artifact | Tensors | Type histogram | Selector head |
+|---|---:|---|---|
+| `dflash2-w8a8-lumnus-q8a.gguf` (the Lumnus "W8A8" export) | 81 | `{Q8_0: 46, F32: 32, BF16: 3}` | `selector_{hidden,predecessor,successor}` BF16 |
+| `qwen38-dflash2-q8_0.gguf` | 81 | `{Q8_0: 49, F32: 32}` | Q8_0 |
+
+The name is the only W8A8 in it. `GGML_TYPE_Q8_0` is not an INT8 tensor type: its blocks carry an
+f16 scale and 32 signed int8 codes, and the SYCL INT8 DPAS arms (`0745`/`0746`/`0760`) quantize
+**activations** to int8 against a weight already in an integer layout. A dense `MUL_MAT` over q8_0
+weights is served by the existing paths — and for the drafter's shapes (`N = 1..16`, a block of 8
+rows) that is the mmvq/mul_mat fallback, since `0746`'s dense arm requires
+`N > MMVQ_MAX_BATCH_SIZE` (8) and `M >= 1` with a reordered layout.
+
+So the arm this task asked for has no artifact behind it. Per the Quick Kill-Gate the slot pivoted to
+what actually blocks DFlash2 drafting on SYCL — and there is exactly one such thing.
+
+### 44.2 The SYCL blocker: the lattice walk was structurally dead (`code`)
+
+§27 recorded it and the code confirms it: `llama_context::dflash_walk_dev`
+(`src/llama-context.cpp:2643`) resolves its kernel through the backend registry as
+`"ggml_backend_opencl_dflash_walk"` — an OpenCL-only name. On a SYCL backend the pointer is null,
+`llama_dflash_walk_dev` returns false and `LlamaDflash::draft_multi` (`src/exec/llama_dflash.cpp:433`)
+falls back to the host walk over the pulled `[n_rows, stride]` lattice, every round, forever.
+`ARCINT_DFLASH_WALK` is inert on SYCL in exactly the way `ARCINT_VERIFY_WALK_DEV` was before `0751`.
+
+The rest of the DFlash2 draft graph is already served on SYCL: `GET_ROWS`, `MUL_MAT`, `RMS_NORM`,
+`ROPE`, `FLASH_ATTN_EXT`, `TOP_K` (ordered, `0750`), `PAD` (`ggml_pad_ext` writes the same
+`GGML_OP_PAD` with the extended params; the SYCL gate declines only the circular form),
+`REPEAT`, `ADD`/`MUL`/`CONCAT`/`CONT`/`SCALE`/`CAST` (`ggml_cast` is `GGML_OP_CPY`), `FILL`.
+The one op with no SYCL case is `GGML_OP_DFLASH2_CONV` (`0613`), and that is an *opt-in OpenCL
+fusion* — the unfused 12-op chain is the default on every backend and runs on SYCL.
+
+### 44.3 `0775` — `ggml_backend_sycl_dflash_walk`, the SYCL twin of `0600` (`code` + `measured-here`)
+
+`ggml/src/ggml-sycl/dflash-walk.{hpp,cpp}` carries `0600`'s `kernel_dflash_walk` rule in SYCL: one
+work-group a draft lane, 16 work-items in the sub-group (`[[sycl::reqd_sub_group_size(16)]]`, as
+`inkling2-ops.cpp`'s kernels carry). Row 0 of a block is the anchor's and is skipped; from row 1 on
+the pick is the argmax of the transition row of the previous pick (a tie keeps the **lowest** index —
+the host walk's `std::max_element` rule, via `sycl::reduce_over_group` with `sycl::maximum<float>`
+then `sycl::minimum<int>`), stopped before drafting a pick whose softmax mass is below `p_min`, at
+most `max_draft` and `n_max` each. The proc refuses what the OpenCL proc refuses (a lattice shape the
+tensor cannot answer, `top_k + top_k^2 > stride`, a block past the buffer's rows) and copies back the
+same `n_parts * max_draft + n_parts` int32: the rows stay on the card.
+
+The registry serves it as `"ggml_backend_sycl_dflash_walk"`; `llama-context.cpp`'s dispatch resolves
+the SYCL proc when the OpenCL one is null — the same shape `0751` used for the verify walk, so a
+round walks the lattice on either card.
+
+| Gate | Result | Evidence class |
+|---|---|---|
+| `test-sycl-dflash-walk` on B60 (`2414e5ed…`) | **`dflash-walk: 6 checks, 0 failed`**, rc=0 — greedy, budget, min-p, ties, the `top_k + top_k^2 > stride` refusal, the row-bound refusal | `measured-here` |
+| `test-sycl-dflash-walk` is a source, not a ctest target | it links only in the static-ggml configuration, the same reason `0751`'s `test-sycl-verify-walk` is unregistered: the shared-ggml SYCL link line carries `-fsycl-targets` without `-fsycl`, which `icpx` rejects. The card row above is that standalone binary, linked against the static `libggml-sycl.a` | `code` |
+| the red case (a tie keeping the **highest** index; `8dd7c921…`) | **`6 checks, 3 failed`**, rc=1 — greedy, budget, ties | `measured-here` |
+| series zero-fuzz | `0775` applies clean to a fresh `74e7f44` + 479 patches; the five post-image files are byte-identical to the measured tree | `code` |
+| AOT spills | **0** on `bmg-g21` and **0** on `bmg-g31` | `measured-here` |
+| the four Python lints | `test_patch_attribution_lint` 20/20, `test_patch_series_order` 4/4 (1 skip), `test_patches_parse` 2/2, `test_downgrade_check` 7/7, `test_new_switch_defaults` 5/5 | `code` |
+| `test-backend-ops` (JIT `spir64`, 151 targets) | builds rc=0 | `code` |
+
+### 44.4 What is NOT done, and why (`code`)
+
+- **No serving A/B.** `ARCINT_DFLASH_WALK` stays at its pinned default (off, `test_new_switch_defaults`
+  holds it): a served A/B needs a DFlash2 drafter *and* a target with the drafter's tap layers. The
+  card host carries `qwen38-dflash2` (taps `[6, 20, 34, 48, 62]` against `Qwen3.8-27B`, 65 layers)
+  and the Lumnus Qwen4 drafter (taps `[20, 24, 28, 32, 36]`); the Qwen4 target is the 35 GB
+  `Q4_K_M` that does not fit the B60's 24 GB, and the Qwen3.8 pair has no DFlash2 serving unit on
+  the card host to compare against. That is a card-window item, not this slot's.
+- **First-fire verification owed.** `ARCINT_DFLASH_WALK_CHECK=1` (tolerance 0, the host walk
+  compared against the device walk over the same rows) is the arm that settles the two inherited
+  assumptions `0775` carries from `0751` and `0600`: that `stream->memcpy` from a host `std::vector`
+  is backed by the host's system-USM, and that a view's `->data` already includes `view_offs` (the
+  OpenCL proc adds it explicitly, the SYCL proc reads `->data`). A wrong view offset would misread
+  rather than refuse; the CHECK arm aborts on any difference.
+- **`GGML_OP_DFLASH2_CONV` has no SYCL case.** The unfused chain is what SYCL runs today, so this is
+  a launch-count opportunity (240 → 20 launches a round on OpenCL), not a blocker. It is the natural
+  next lever once the walk is measured on a served DFlash2 lane.
+- **`ARCINT_DFLASH_FEAT_DEV`** (the target-feature device handoff) is already default-ON and was
+  proven on the B70; nothing in this slot touched it.
+
+### 44.5 Dispositions (evidence class on every row)
+
+| Finding | Evidence class |
+|---|---|
+| The Lumnus "W8A8" DFlash2 artifact is Q8_0 bodies (46 Q8_0 / 32 F32 / 3 BF16), not an INT8 tensor type | `measured-here` (GGUF header walk) |
+| `qwen38-dflash2-q8_0` is Q8_0 too (49 Q8_0 / 32 F32) | `measured-here` (GGUF header walk) |
+| The SYCL DFlash2 draft graph needs no new op except the opt-in `DFLASH2_CONV` fusion | `code` (`ggml-sycl.cpp` `supports_op` cases) |
+| `llama_context::dflash_walk_dev` resolved an OpenCL-only proc name, so the device walk was structurally dead on SYCL | `code` (`llama-context.cpp:2659`) |
+| The SYCL twin walks the lattice on the card: 6/6 checks exact on B60, and its red case fails 3 | `measured-here` |
+| 0 spills on both AOT targets; zero new switches | `measured-here` + `code` |
