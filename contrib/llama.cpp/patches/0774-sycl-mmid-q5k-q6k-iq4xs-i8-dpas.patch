@@ -1257,7 +1257,7 @@ index 0000000..2c08465
 +
 +#endif
 diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
-index 7084515..d56bd7c 100644
+index 5a3417f..9d3bfd3 100644
 --- a/ggml/src/ggml-sycl/ggml-sycl.cpp
 +++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
 @@ -186,6 +186,9 @@ int64_t g_ggml_sycl_dense_iq4nl_i8_min_weights = 4 * 1024 * 1024;
@@ -1294,7 +1294,27 @@ index 7084515..d56bd7c 100644
  // true when the device MoE schedule may handle this MUL_MAT_ID: enabled, prefill, and an
  // f32/i32 layout it accepts; ggml_sycl_grouped_dequant_gemm_device decides type and width
  static bool ggml_sycl_mul_mat_id_device_sched_eligible(const ggml_tensor * dst) {
-@@ -6365,6 +6371,32 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
+@@ -6270,6 +6276,19 @@ static void ggml_sycl_mmid_zero_skipped_rows(const ggml_tensor * ids, ggml_tenso
+         });
+ }
+ 
++// 0774: whether the routed Q5_K / Q6_K / IQ4_XS INT8 DPAS arm reorders src0 before it launches. The arm
++// reads whichever layout the weight has, so it is free to run on a canonical weight too; but it must reorder
++// on exactly the predicate mul_mat_id_reorders_src0() asks (same switch, same types, same schedule
++// eligibility, same dynamic precision), or a recorded graph would capture the in-place reorder kernel (which
++// is not idempotent) and ggml_sycl_mul_mat_id_needs_sync() would see another layout than the one it runs
++// with. It takes dst, like the mirror, so the two cannot drift.
++static bool ggml_sycl_mmid_kquant_reorders_src0(const ggml_tensor * src0, const ggml_tensor * dst) {
++    return g_ggml_sycl_mmid_kquant_i8_dpas != 0 && g_ggml_sycl_enable_esimd &&
++           (src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K || src0->type == GGML_TYPE_IQ4_XS) &&
++           ggml_sycl_mul_mat_id_device_sched_eligible(dst) &&
++           g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F32;
++}
++
+ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
+                                  ggml_tensor *dst) try {
+     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/3);
+@@ -6365,6 +6384,32 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
          }
      }
  
@@ -1327,7 +1347,7 @@ index 7084515..d56bd7c 100644
      if (ggml_sycl_mul_mat_id_device_sched_eligible(dst)) {
          if (g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F32 &&
              ggml_sycl_xmx_gather_type_enabled(src0->type)) {
-@@ -8823,6 +8855,14 @@ static bool ggml_sycl_mul_mat_id_needs_sync(ggml_backend_sycl_context * ctx, con
+@@ -9070,6 +9115,14 @@ static bool ggml_sycl_mul_mat_id_needs_sync(ggml_backend_sycl_context * ctx, con
          // 0771 runs on the device schedule and takes the layout the weight has: no host wait
          return false;
      }
@@ -1342,3 +1362,16 @@ index 7084515..d56bd7c 100644
      if (src0->type == GGML_TYPE_Q8_0 && reordered && ggml_sycl_mul_mat_id_device_sched_eligible(dst) &&
          ggml_sycl_grouped_gemm_q8_0_i8_xe2_supported(src0->type, src0->ne[2], ids->ne[0], ids->ne[1],
                                                       src0->ne[1], src0->ne[0], reordered, src0->nb[2],
+@@ -9087,9 +9140,11 @@ static bool mul_mat_id_reorders_src0(const ggml_tensor * dst) {
+     if (ggml_sycl_mul_mat_id_should_use_mmvq(dst) || src0->type == GGML_TYPE_MXFP4 || src0->type == GGML_TYPE_Q8_0) {
+         return true;
+     }
++    // the FP16 grouped GEMM's own reorder, and 0774's arm: both on the device schedule and not in F32
++    // precision, which ggml_sycl_mmid_kquant_reorders_src0() asks itself
+     return ggml_sycl_mul_mat_id_device_sched_eligible(dst) &&
+            g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F32 &&
+-           ggml_sycl_xmx_gather_type_enabled(src0->type);
++           (ggml_sycl_xmx_gather_type_enabled(src0->type) || ggml_sycl_mmid_kquant_reorders_src0(src0, dst));
+ }
+ 
+ // true when the node and its SYCL sources live in this device's buffers (no split or other-device buffers)
