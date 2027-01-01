@@ -32,10 +32,18 @@ across all 160 cases; subset -p type_a=q5_K 13/13 hits; GATED_DELTA_NET
 Co-Authored-By: Antigravity <noreply@example.invalid>
 ---
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index 437e8f3..16c17ad 100644
+index 437e8f3..be54718 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -35,7 +35,10 @@
+@@ -16,6 +16,7 @@
+ 
+ 
+ #include "ggml.h"
++#include "../ggml/src/ggml-impl.h"
+ #include "ggml-alloc.h"
+ #include "ggml-backend.h"
+ #include "ggml-cpp.h"
+@@ -35,7 +36,10 @@
  #include <cstring>
  #include <ctime>
  #include <future>
@@ -46,7 +54,7 @@ index 437e8f3..16c17ad 100644
  #include <memory>
  #include <mutex>
  #include <random>
-@@ -78,6 +81,44 @@ static int test_parallel_workers(int default_workers) {
+@@ -78,6 +82,44 @@ static int test_parallel_workers(int default_workers) {
      return default_workers;
  }
  
@@ -91,7 +99,7 @@ index 437e8f3..16c17ad 100644
  static void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float max = 1.0f) {
      if (ggml_is_empty(tensor)) {
          return;
-@@ -89,12 +130,20 @@ static void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float m
+@@ -89,12 +131,20 @@ static void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float m
          // parallel initialization
          static const size_t n_threads = std::max<size_t>(1, std::min<size_t>(nels/1024, std::min<size_t>(4, N_THREADS/2)));
  
@@ -113,7 +121,7 @@ index 437e8f3..16c17ad 100644
              for (size_t i = start; i < end; i++) {
                  data[i] = distribution(gen);
              }
-@@ -179,6 +228,9 @@ static void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float m
+@@ -179,6 +229,9 @@ static void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float m
  
  // GGML_TEST_SEED=<n> (n > 0): the engines below start from n, so that two runs of a case draw the same masks and ids
  static unsigned test_engine_seed() {
@@ -123,7 +131,7 @@ index 437e8f3..16c17ad 100644
      const char * e = getenv("GGML_TEST_SEED");
      return e != nullptr && atol(e) > 0 ? (unsigned) atol(e) : std::random_device{}();
  }
-@@ -267,8 +319,7 @@ static void init_tensor_tril(ggml_tensor * tensor, float min = -1.0f, float max
+@@ -267,8 +320,7 @@ static void init_tensor_tril(ggml_tensor * tensor, float min = -1.0f, float max
  
      std::vector<float> data_f32(ne0*ne1*ne2*ne3);
  
@@ -133,7 +141,7 @@ index 437e8f3..16c17ad 100644
      std::uniform_real_distribution<float> dis(min, max);
  
      for (int64_t i3 = 0; i3 < ne3; i3++) {
-@@ -1594,11 +1645,21 @@ struct test_case {
+@@ -1594,11 +1646,21 @@ struct test_case {
              return test_status_t::FAIL;
          }
  
@@ -156,7 +164,7 @@ index 437e8f3..16c17ad 100644
  
          // TODO: [TAG_MUL_MAT_ID_SKIP] @ngxson : remove this once CUDA implements mul_mat_id with -1 = skipped
          if (backend_lacks_skipped_ids(backend1, gf)) {
-@@ -1743,9 +1804,230 @@ struct test_case {
+@@ -1743,9 +1805,234 @@ struct test_case {
          }
  
          note_before_eval(backend1);
@@ -317,7 +325,11 @@ index 437e8f3..16c17ad 100644
 +                    // graph-level fusion or parallel schedule in backend1 cannot differ from the miss path
 +                    size_t ei = 0;
 +                    for (int i = 0; i < n_nodes && cmp_ok; ++i) {
-+                        struct ggml_cgraph g1v = ggml_graph_view(gf, i, i + 1);
++                        struct ggml_cgraph g1v = {};
++                        g1v.size    = 1;
++                        g1v.n_nodes = 1;
++                        g1v.nodes   = gf->nodes + i;
++                        g1v.order   = gf->order;
 +                        if (ggml_backend_graph_compute(backend1, &g1v) != GGML_STATUS_SUCCESS) {
 +                            cmp_ok = false;
 +                            break;
@@ -390,7 +402,7 @@ index 437e8f3..16c17ad 100644
          if (!check_after_eval(backend1)) {
              ud.ok = false;
          }
-@@ -2920,8 +3202,7 @@ struct test_get_rows_back : public test_case {
+@@ -2920,8 +3207,7 @@ struct test_get_rows_back : public test_case {
  };
  
  static void init_set_rows_row_ids(ggml_tensor * t, int num_rows) {
@@ -400,7 +412,7 @@ index 437e8f3..16c17ad 100644
      for (int i2 = 0; i2 < t->ne[2]; i2++) {
          for (int i1 = 0; i1 < t->ne[1]; i1++) {
              // generate a shuffled subset of row indices
-@@ -3590,8 +3871,7 @@ struct test_argmax : public test_case {
+@@ -3590,8 +3876,7 @@ struct test_argmax : public test_case {
      }
  
      void initialize_tensors(ggml_context * ctx) override {
@@ -410,7 +422,7 @@ index 437e8f3..16c17ad 100644
          for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
              if (t->type == GGML_TYPE_F32) {
                  // initialize with unique values to avoid ties
-@@ -3727,8 +4007,7 @@ struct test_count_equal : public test_case {
+@@ -3727,8 +4012,7 @@ struct test_count_equal : public test_case {
      }
  
      void initialize_tensors(ggml_context * ctx) override {
@@ -420,7 +432,7 @@ index 437e8f3..16c17ad 100644
          for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
              if (t->type == GGML_TYPE_F32) {
                  // initialize with unique values to avoid ties
-@@ -4374,8 +4653,7 @@ struct test_add_id : public test_case {
+@@ -4374,8 +4658,7 @@ struct test_add_id : public test_case {
          for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
              if (t->type == GGML_TYPE_I32) {
                  if (ggml_is_view_op(t->op)) { continue; }
@@ -430,7 +442,7 @@ index 437e8f3..16c17ad 100644
                  // ids
                  for (int64_t r = 0; r < ggml_nrows(t); r++) {
                      std::vector<int32_t> data(t->ne[0]);
-@@ -7851,8 +8129,7 @@ struct test_ssm_scan : public test_case {
+@@ -7851,8 +8134,7 @@ struct test_ssm_scan : public test_case {
  
  
      void initialize_tensors(ggml_context * ctx) override {
@@ -440,7 +452,7 @@ index 437e8f3..16c17ad 100644
          for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
              if (ggml_is_view_op(t->op)) {
                  continue;
-@@ -7963,8 +8240,7 @@ struct test_ssm_scan_rollback : public test_case {
+@@ -7963,8 +8245,7 @@ struct test_ssm_scan_rollback : public test_case {
      }
  
      void initialize_tensors(ggml_context * ctx) override {
@@ -450,7 +462,7 @@ index 437e8f3..16c17ad 100644
          for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
              if (t->type == GGML_TYPE_I32) {
                  if (ggml_is_view_op(t->op)) { continue; }
-@@ -12232,8 +12508,7 @@ struct test_argsort : public test_case {
+@@ -12232,8 +12513,7 @@ struct test_argsort : public test_case {
      }
  
      void initialize_tensors(ggml_context * ctx) override {
@@ -460,7 +472,7 @@ index 437e8f3..16c17ad 100644
          for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
              if (t->type == GGML_TYPE_I32) {
                  // indices
-@@ -12388,8 +12663,7 @@ struct test_top_k : public test_case {
+@@ -12388,8 +12668,7 @@ struct test_top_k : public test_case {
      }
  
      void initialize_tensors(ggml_context * ctx) override {
@@ -470,7 +482,7 @@ index 437e8f3..16c17ad 100644
          for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
              int tie_denom = std::max(1, std::min(10, k / 2));
              for (int64_t r = 0; r < ggml_nrows(t); r++) {
-@@ -12481,8 +12755,7 @@ struct test_top_k_inf : public test_top_k {
+@@ -12481,8 +12760,7 @@ struct test_top_k_inf : public test_top_k {
      bool run_whole_graph() override { return true; }
  
      void initialize_tensors(ggml_context * ctx) override {
@@ -480,7 +492,7 @@ index 437e8f3..16c17ad 100644
          for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
              for (int64_t r = 0; r < ggml_nrows(t); r++) {
                  std::vector<float> data(t->ne[0]);
-@@ -12774,7 +13047,7 @@ struct test_topk_moe : public test_case {
+@@ -12774,7 +13052,7 @@ struct test_topk_moe : public test_case {
          const double step = softmax ? 1.0 / ((double) n_expert * n_expert) : 0.5 / n_expert;
          const double bmax = softmax ? 0.125 / n_expert : 0.2;
  
@@ -489,7 +501,7 @@ index 437e8f3..16c17ad 100644
          std::uniform_real_distribution<double> dist(-bmax, bmax);
  
          std::vector<float> bias(n_expert, 0.0f);
-@@ -16626,8 +16899,7 @@ struct test_generic_op : public test_case {
+@@ -16626,8 +16904,7 @@ struct test_generic_op : public test_case {
      void initialize_tensors(ggml_context * ctx) override {
          ggml_tensor * out = ggml_get_tensor(ctx, "out");
  
@@ -499,7 +511,7 @@ index 437e8f3..16c17ad 100644
  
          for (size_t i = 0; i < sources.size() && i < GGML_MAX_SRC; i++) {
              ggml_tensor * t = out->src[i];
-@@ -25866,6 +26138,13 @@ int main(int argc, char ** argv) {
+@@ -25866,6 +26143,13 @@ int main(int argc, char ** argv) {
          return 77;
      }
  
