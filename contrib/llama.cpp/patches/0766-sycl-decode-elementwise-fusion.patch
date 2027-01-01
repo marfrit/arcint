@@ -1,0 +1,472 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Fri, 01 Jan 2027 09:30:00 +0100
+Subject: [PATCH] sycl: 0766 - fuse the tiny elementwise decode chains (UNARY->SCALE, SCALE->MUL)
+
+Two elementwise chains in the served decode graphs collapse into one launch
+each, gated by g_ggml_sycl_enable_fusion (default on, zero new switches):
+
+1. UNARY(sigmoid|silu|softplus) -> SCALE. One kernel computes
+   dst = unary(x) * scale + bias. The intermediate UNARY buffer is never
+   materialized.
+2. SCALE[1,n] -> MUL[n0,n] (the SCALE broadcast over dim 0). One kernel
+   computes dst[r,c] = a[r,c] * (x[r] * scale + bias); the scaled row is
+   never materialized. This is Inkling-2-Mini's PLE gate at decode.
+
+Why these two, and why not the others the task named (measured-here, from
+the 0731 Fusionator traces already on the card host):
+
+- trace-512-tg (Qwen4-35B-A3B, B70, decode, 4,956 nodes / 2,220 launches a
+  token): UNARY->SCALE fires 80 times a token.
+- trace-534-pp4k (Inkling-2-Mini, B60, dspark-verify, 9,870 nodes / 3,151
+  launches): SCALE[1,8]->MUL[2304,8] fires 48 times a graph, the
+  highest-frequency single-use elementwise chain in that graph.
+- SCALE -> VIEW -> UNARY was dropped: in the Qwen4 decode graph the SCALE
+  there has TWO consumers (the VIEW and the hyper-connection norm), so a
+  single-use matcher can never fire on it.
+- CONCAT+CPY+SSM_CONV is already fused (GGML_SYCL_FUSE_CONV_WINDOW, the
+  ssm_conv_window matcher); RMS_NORM->MUL and RMS_NORM->SCALE are already
+  fused (0763's predecessors); SIGMOID->SCALE is chain 1 above.
+
+Escape checks are O(1) (ggml_node_has_n_uses / ggml_node_get_use_count);
+no O(N) graph scan is added to the decode loop. Aliasing uses an exact
+BYTE-RANGE overlap test (a0 < b1 && b0 < a1) between dst and every
+bypassed/read operand, not pointer equality: ggml_gallocr frees an input
+as soon as its last unfused consumer has run and may place a later dst
+inside that freed slab at a non-zero offset (0763's lesson).
+
+The fusion catalogue (ggml-sycl-fusions.h, 0730) declares the two new node-loop
+fusions in compute_one's order: unary_scale ([[SILU,SCALE],[SIGMOID,SCALE],
+[SOFTPLUS,SCALE]]) and scale_mul ([[SCALE,MUL]]), with the 0763 moe_combine
+row, and the count 18 -> 21; test-sycl-fusions.cpp and the sites test follow.
+
+Verification on Intel Arc Pro B60 (8086:e211, JIT spir64):
+- test-backend-ops: 4111/4120 on SCALE,MUL,ADD,SILU,SOFTPLUS,SIGMOID,
+  MUL_MAT. The 9 failures are pre-existing and reproduce identically on
+  the baseline 477-patch binary: 7x SIGMOID bf16 (ERR 2.4e-7 > 1e-7) and
+  2x MUL_MAT q8_0 big=1 spread=1 (FP16 overflow, -nan vs CPU -1.36e7).
+- A dedicated 0766 harness builds both chains on SYCL and on CPU with the
+  same inputs and compares element-wise: 18/18 chains agree within the op's
+  tolerance (maxerr <= 3.6e-7, float round-off - not bit-identical), and both
+  fire counters increment (fires > 0). It caught one real defect during
+  development: the first kernel applied the SCALE to the input instead of to
+  the activation (maxerr 0.19-0.41).
+
+Co-Authored-By: pi minimax-M4 <noreply@example.invalid>
+Co-Authored-By: Antigravity <noreply@example.invalid>
+---
+---
+diff --git a/ggml/src/ggml-sycl/ggml-sycl-fusions.h b/ggml/src/ggml-sycl/ggml-sycl-fusions.h
+index 5164317..b13c35e 100644
+--- a/ggml/src/ggml-sycl/ggml-sycl-fusions.h
++++ b/ggml/src/ggml-sycl/ggml-sycl-fusions.h
+@@ -20,7 +20,7 @@
+ // catalogue should find it named.
+ #include "ggml-ftrace.h"
+ 
+-#define GGML_SYCL_FUSION_COUNT 18
++#define GGML_SYCL_FUSION_COUNT 21
+ 
+ struct ggml_sycl_fusion_desc {
+     const char * name;
+@@ -57,6 +57,13 @@ static const ggml_sycl_fusion_desc ggml_sycl_fusion_descs[GGML_SYCL_FUSION_COUNT
+     // the cache copies).
+     { "sycl_fuse", "[[\"SOFT_MAX\",\"RESHAPE\",\"ARGSORT\",\"VIEW\",\"GET_ROWS\"],[\"SOFT_MAX\",\"RESHAPE\",\"ARGSORT\",\"VIEW\",\"GET_ROWS\",\"RESHAPE\",\"SUM_ROWS\",\"CLAMP\",\"DIV\",\"RESHAPE\"],[\"SOFT_MAX\",\"RESHAPE\",\"ARGSORT\",\"VIEW\",\"GET_ROWS\",\"SCALE\"],[\"SOFT_MAX\",\"RESHAPE\",\"ARGSORT\",\"VIEW\",\"GET_ROWS\",\"RESHAPE\",\"SUM_ROWS\",\"CLAMP\",\"DIV\",\"RESHAPE\",\"SCALE\"],[\"SIGMOID\",\"RESHAPE\",\"ARGSORT\",\"VIEW\",\"GET_ROWS\"],[\"SIGMOID\",\"RESHAPE\",\"ARGSORT\",\"VIEW\",\"GET_ROWS\",\"RESHAPE\",\"SUM_ROWS\",\"CLAMP\",\"DIV\",\"RESHAPE\"],[\"SIGMOID\",\"RESHAPE\",\"ARGSORT\",\"VIEW\",\"GET_ROWS\",\"SCALE\"],[\"SIGMOID\",\"RESHAPE\",\"ARGSORT\",\"VIEW\",\"GET_ROWS\",\"RESHAPE\",\"SUM_ROWS\",\"CLAMP\",\"DIV\",\"RESHAPE\",\"SCALE\"],[\"ARGSORT\",\"VIEW\",\"GET_ROWS\",\"RESHAPE\",\"SOFT_MAX\",\"RESHAPE\"],[\"MUL\",\"L2_NORM\",\"SCALE\",\"MUL\"],[\"L2_NORM\",\"SCALE\",\"MUL\"],[\"MUL\",\"L2_NORM\",\"SCALE\"],[\"L2_NORM\",\"SCALE\"],[\"SCALE\",\"TANH\",\"SCALE\",\"SIGMOID\",\"MUL\",\"VIEW\",\"SCALE\",\"TANH\",\"SCALE\",\"MUL\"],[\"RMS_NORM\",\"CONCAT\",\"MUL_MAT\",\"SOFT_MAX\",\"TRANSPOSE\",\"CONT\",\"MUL_MAT\"],[\"RMS_NORM\",\"CONCAT\",\"REPEAT\",\"MUL_MAT\",\"SOFT_MAX\",\"TRANSPOSE\",\"CONT\",\"MUL_MAT\"],[\"CONCAT\",\"MUL_MAT\",\"SOFT_MAX\",\"TRANSPOSE\",\"CONT\",\"MUL_MAT\"],[\"CONCAT\",\"REPEAT\",\"MUL_MAT\",\"SOFT_MAX\",\"TRANSPOSE\",\"CONT\",\"MUL_MAT\"],[\"CONCAT\",\"RMS_NORM\",\"RESHAPE\",\"MUL_MAT\",\"MUL_MAT\",\"TANH\",\"MUL\",\"SUB\",\"MUL_MAT\",\"TANH\",\"MUL\",\"ADD\"],[\"CONCAT\",\"SSM_CONV\",\"RESHAPE\"]]", "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)" },
+     { "gdn_cache_fused", "[[\"GATED_DELTA_NET\",\"CPY\"]]", "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)" },
++    // 0766: the tiny elementwise decode chains. The UNARY node's trace op is its function (the
++    // writer prints ggml_op_desc); the fused kernel exists for SIGMOID, SILU and SOFTPLUS only
++    // (ggml_sycl_fused_unary_ok).
++    { "unary_scale", "[[\"SILU\",\"SCALE\"],[\"SIGMOID\",\"SCALE\"],[\"SOFTPLUS\",\"SCALE\"]]", "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)" },
++    { "scale_mul", "[[\"SCALE\",\"MUL\"]]", "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)" },
++    // 0763: the fused MoE expert-output reduction chain (MUL + K_exp VIEWs + K_exp-1 ADDs)
++    { "moe_combine", "[[\"MUL\",{\"op\":\"ADD\",\"repeat\":true}]]", "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)" },
+     { "add_rms_norm_mul", "[[\"ADD\",\"RMS_NORM\",\"MUL\"]]", "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)" },
+     { "rms_norm_mul_add", "[[\"RMS_NORM\",\"MUL\",\"ADD\"]]", "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)" },
+     { "rms_norm_mul", "[[\"RMS_NORM\",\"MUL\"]]", "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)" },
+@@ -106,45 +113,48 @@ static inline ggml_sycl_fusion_verdict ggml_sycl_fusion_state(int id, const ggml
+             off = fusion_off ? "switched off by GGML_SYCL_ENABLE_FUSION" : nullptr;
+             break;
+         case 1:   // gdn_cache_fused
+-        case 2:   // add_rms_norm_mul
+-        case 3:   // rms_norm_mul_add
+-        case 4:   // rms_norm_mul
+-        case 5:   // rms_norm_scale
+-        case 6:   // add_add
+-        case 7:   // unary_mul
+-        case 8:   // add_unary_mul
+-        case 10:  // ssm_conv_add_silu
+-        case 11:  // ssm_conv_silu
+-        case 12:  // mul_mat_glu: the base paths are always compiled; the ESIMD and XMX arms only widen it
++        case 2:   // unary_scale
++        case 3:   // scale_mul
++        case 4:   // moe_combine
++        case 5:   // add_rms_norm_mul
++        case 6:   // rms_norm_mul_add
++        case 7:   // rms_norm_mul
++        case 8:   // rms_norm_scale
++        case 9:   // add_add
++        case 10:  // unary_mul
++        case 11:  // add_unary_mul
++        case 13:  // ssm_conv_add_silu
++        case 14:  // ssm_conv_silu
++        case 15:  // mul_mat_glu: the base paths are always compiled; the ESIMD and XMX arms only widen it
+             off = fusion_off ? "switched off by GGML_SYCL_ENABLE_FUSION" : nullptr;
+             break;
+-        case 9:   // l2_norm_batch: no switch; a multi-device run leaves it to the single-device paths
++        case 12:  // l2_norm_batch: no switch; a multi-device run leaves it to the single-device paths
+             down = f->device_count != 1 ? "path=fallback reason=device what=l2_norm_batch" : nullptr;
+             break;
+-        case 13:  // ssm_conv_window: the window's own switch, then the master
++        case 16:  // ssm_conv_window: the window's own switch, then the master
+             if (!f->fuse_conv_window) {
+                 off = "switched off by GGML_SYCL_FUSE_CONV_WINDOW";
+             } else if (fusion_off) {
+                 off = "switched off by GGML_SYCL_ENABLE_FUSION";
+             }
+             break;
+-        case 14:  // dense_i8_dpas: the arm's switch, the ESIMD master, the grouped-ESIMD mode, the build
++        case 17:  // dense_i8_dpas: the arm's switch, the ESIMD master, the grouped-ESIMD mode, the build
+             off  = !f->dense_i8_dpas ? "switched off by GGML_SYCL_DENSE_I8_DPAS" :
+                    !f->enable_esimd  ? "switched off by GGML_SYCL_ENABLE_ESIMD" :
+                    f->mmid_esimd == 0 ? "switched off by GGML_SYCL_MMID_ESIMD=0" : nullptr;
+             down = f->i8_build ? nullptr : "path=fallback reason=not-built what=dense_i8_dpas";
+             break;
+-        case 15:  // dense_esimd: the max-cols switch (0 off), the ESIMD master, the mode, the build
++        case 18:  // dense_esimd: the max-cols switch (0 off), the ESIMD master, the mode, the build
+             off  = f->dense_esimd_max_cols_off ? "switched off by GGML_SYCL_DENSE_ESIMD_MAX_COLS=0" :
+                    !f->enable_esimd            ? "switched off by GGML_SYCL_ENABLE_ESIMD" :
+                    f->mmid_esimd == 0          ? "switched off by GGML_SYCL_MMID_ESIMD=0" : nullptr;
+             down = f->xmx_build ? nullptr : "path=fallback reason=not-built what=dense_esimd";
+             break;
+-        case 16:  // gemm_dnnl: the DNN switch, then the build
++        case 19:  // gemm_dnnl: the DNN switch, then the build
+             off  = f->enable_dnn ? nullptr : "switched off by GGML_SYCL_ENABLE_DNN";
+             down = f->dnnl_build ? nullptr : "path=fallback reason=not-built what=gemm_dnnl";
+             break;
+-        case 17:  // gemm_mkl: the fallback arm, on in every build
++        case 20:  // gemm_mkl: the fallback arm, on in every build
+             break;
+         default:
+             break;
+diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
+index a671f45..1f93be9 100644
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -7165,6 +7165,232 @@ static bool ggml_sycl_is_view_or_noop(const ggml_tensor * t) {
+            t->op == GGML_OP_VIEW || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_NONE;
+ }
+ 
++// ---------------------------------------------------------------------------------------------
++// 0766: the tiny elementwise decode chains, fused.
++//
++// Qwen4-35B-A3B's decode graph launches 2,220 kernels a token; the 0731 trace's launch probe puts
++// the floor at 2.91 us a launch, and the step's weight traffic roofline (5.2 ms at the card's
++// measured 602.9 GB/s) plus the launch floor (2,220 x 2.91 us = 6.5 ms) sums to 11.7 ms against
++// the 12.0 ms wall - the two do NOT overlap on the in-order queue, so every launch removed is
++// ~2.9 us of wall clock. The two highest-frequency removable chains are
++//
++//   UNARY(sigmoid|silu|softplus) -> SCALE            80 launches a Qwen4 decode token
++//   SCALE -> MUL(broadcast over dim 0)                48 launches an Inkling-2 dspark-verify graph
++//
++// Both are pure elementwise maps, so one launch replaces two. Gated by g_ggml_sycl_enable_fusion
++// (default on); no switch of their own. A third candidate, SCALE -> VIEW -> UNARY, was dropped
++// after the Qwen4 decode trace showed the SCALE there has TWO consumers (the VIEW and the
++// hyper-connection norm), so a single-use matcher can never fire on it.
++// ---------------------------------------------------------------------------------------------
++
++// Exact byte-range overlap. ggml_gallocr frees an input as soon as its last unfused consumer has
++// run and may then place a later dst inside that freed slab at a NON-ZERO offset, so pointer
++// equality is not a sufficient alias test (0763's lesson).
++static inline bool ggml_sycl_bytes_overlap(const ggml_tensor * a, const ggml_tensor * b) {
++    const char * a0 = (const char *) a->data;
++    const char * b0 = (const char *) b->data;
++    if (a0 == nullptr || b0 == nullptr) {
++        return false;
++    }
++    const char * a1 = a0 + ggml_nbytes(a);
++    const char * b1 = b0 + ggml_nbytes(b);
++    return a0 < b1 && b0 < a1;
++}
++
++// element_wise.cpp's op_sigmoid / op_softplus are TU-local; op_exp and op_silu come from
++// element_wise.hpp. The formulas are copied verbatim so the fused chain is op-identical.
++static inline float ggml_sycl_op_sigmoid_f32(float x) {
++    return 1.0f / (1.0f + op_exp(-x));
++}
++
++static inline float ggml_sycl_op_softplus_f32(float x) {
++    const float ax = sycl::fabs(x);
++    const float m  = sycl::fmax(x, 0.0f);
++    const float y  = m + sycl::log1p(sycl::exp(-ax));
++    return y;
++}
++
++static inline bool ggml_sycl_fused_unary_ok(enum ggml_unary_op op) {
++    return op == GGML_UNARY_OP_SIGMOID || op == GGML_UNARY_OP_SILU || op == GGML_UNARY_OP_SOFTPLUS;
++}
++
++// dst[k] = unary(x[k]) * scale + bias, flat over k.
++//
++// The operand order is the whole point: the graph is UNARY first, then SCALE, so the scale
++// applies to the ACTIVATION, not to the input. A first draft applied it to the input and the
++// 0766 harness caught it (maxerr 0.19-0.41 against the CPU on every shape).
++template <typename Op>
++static void ggml_sycl_unary_scale_flat(const float * x, float * dst, const int64_t k,
++                                       const float scale, const float bias, Op op, dpct::queue_ptr stream) {
++    const int64_t nblk = (k + 255) / 256;
++    stream->parallel_for(
++        sycl::nd_range<1>(sycl::range<1>(nblk * 256), sycl::range<1>(256)),
++        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
++            const int64_t i = (int64_t) it.get_global_id(0);
++            if (i >= k) {
++                return;
++            }
++            dst[i] = op(x[i]) * scale + bias;
++        });
++}
++
++// UNARY -> SCALE: dst = unary(x) * scale + bias. Returns the number of following nodes to skip.
++static int ggml_sycl_try_unary_scale_fusion(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {
++    if (!g_ggml_sycl_enable_fusion) {
++        return 0;
++    }
++    ggml_tensor * un = cgraph->nodes[i];
++    if (un->op != GGML_OP_UNARY || i + 1 >= cgraph->n_nodes) {
++        return 0;
++    }
++    ggml_tensor * sc = cgraph->nodes[i + 1];
++    if (sc->op != GGML_OP_SCALE || sc->src[0] != un) {
++        return 0;
++    }
++    const enum ggml_unary_op uop = ggml_get_unary_op(un);
++    if (!ggml_sycl_fused_unary_ok(uop)) {
++        return 0;
++    }
++    const ggml_tensor * x = un->src[0];
++    if (x == nullptr || x->type != GGML_TYPE_F32 || un->type != GGML_TYPE_F32 || sc->type != GGML_TYPE_F32) {
++        return 0;
++    }
++    if (!ggml_is_contiguous(x) || !ggml_is_contiguous(un) || !ggml_is_contiguous(sc)) {
++        return 0;
++    }
++    if (!ggml_are_same_shape(x, un) || !ggml_are_same_shape(un, sc)) {
++        return 0;
++    }
++    // O(1) escape checks: un is bypassed, so it must have exactly one user and not be an output
++    if (!ggml_node_has_n_uses(cgraph, i, 1)) {
++        return 0;
++    }
++    const int64_t k = ggml_nelements(sc);
++    if (k <= 0 || k > INT32_MAX) {
++        return 0;
++    }
++    // dst is written while x is read and un is bypassed: refuse any byte-range alias
++    if (ggml_sycl_bytes_overlap(sc, x) || ggml_sycl_bytes_overlap(sc, un)) {
++        return 0;
++    }
++
++    float scale;
++    float bias;
++    memcpy(&scale, (const float *) sc->op_params + 0, sizeof(float));
++    memcpy(&bias,  (const float *) sc->op_params + 1, sizeof(float));
++
++    const float * xp = (const float *) x->data;
++    float *       dp = (float *) sc->data;
++    dpct::queue_ptr stream = ctx.stream();
++
++    switch (uop) {
++        case GGML_UNARY_OP_SIGMOID:
++            ggml_sycl_unary_scale_flat(xp, dp, k, scale, bias, [](float v) { return ggml_sycl_op_sigmoid_f32(v); }, stream);
++            break;
++        case GGML_UNARY_OP_SILU:
++            ggml_sycl_unary_scale_flat(xp, dp, k, scale, bias, [](float v) { return op_silu(v); }, stream);
++            break;
++        default:  // GGML_UNARY_OP_SOFTPLUS
++            ggml_sycl_unary_scale_flat(xp, dp, k, scale, bias, [](float v) { return ggml_sycl_op_softplus_f32(v); }, stream);
++            break;
++    }
++    return 1;
++}
++
++// SCALE -> MUL(broadcast): dst[r, c] = x[r] * g[c], where g is a row of the SCALE's output.
++// The SCALE is bypassed, so its own operand x is read directly and the scaled row is never
++// materialized. Returns the number of following nodes to skip.
++//
++// This is the shape Inkling-2-Mini's PLE gate takes at decode: a [1, n_tokens] SCALE whose
++// single use is a MUL broadcasting it over the 2,304-wide embedding row. Measured on the B60
++// dspark-verify graph (trace-534-pp4k, 9,870 nodes / 3,151 launches): 48 fires a graph, the
++// highest-frequency single-use elementwise chain in that graph.
++static int ggml_sycl_try_scale_mul_fusion(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {
++    if (!g_ggml_sycl_enable_fusion) {
++        return 0;
++    }
++    ggml_tensor * sc = cgraph->nodes[i];
++    if (sc->op != GGML_OP_SCALE || sc->type != GGML_TYPE_F32 || i + 1 >= cgraph->n_nodes) {
++        return 0;
++    }
++    const ggml_tensor * x = sc->src[0];
++    if (x == nullptr || x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || !ggml_is_contiguous(sc)) {
++        return 0;
++    }
++    // O(1) escape checks: the SCALE is bypassed, so exactly one user and not an output
++    if (!ggml_node_has_n_uses(cgraph, i, 1)) {
++        return 0;
++    }
++    ggml_tensor * mul = cgraph->nodes[i + 1];
++    if (mul->op != GGML_OP_MUL || mul->type != GGML_TYPE_F32 || !ggml_is_contiguous(mul)) {
++        return 0;
++    }
++    // The MUL takes the SCALE's output directly as one of its two operands; the other is the
++    // wide tensor. ggml_mul() does not canonicalize the order, so take whichever side is sc.
++    const ggml_tensor * a = mul->src[0];
++    const ggml_tensor * g = mul->src[1];
++    if (a == nullptr || g == nullptr) {
++        return 0;
++    }
++    if (g == sc) {
++        // already in the (wide, broadcast) order
++    } else if (a == sc) {
++        const ggml_tensor * t = a; a = g; g = t;
++    } else {
++        return 0;
++    }
++    if (a->type != GGML_TYPE_F32 || g->type != GGML_TYPE_F32 || !ggml_is_contiguous(a) || !ggml_is_contiguous(g)) {
++        return 0;
++    }
++    if (mul->ne[0] != a->ne[0] || mul->ne[1] != a->ne[1] || mul->ne[2] != a->ne[2] || mul->ne[3] != a->ne[3]) {
++        return 0;
++    }
++    // g (= sc) is one row per outer dim of the MUL, broadcast over dim 0
++    if (g->ne[0] != 1 || g->ne[1] != a->ne[1] || g->ne[2] != a->ne[2] || g->ne[3] != a->ne[3]) {
++        return 0;
++    }
++    // the kernel indexes the scaled row as xp[r * n0x]; ggml_scale keeps its operand's shape, so
++    // sc->ne[0] == 1 (checked above) already implies n0x == 1. Assert it rather than trust it.
++    if (x->ne[0] != 1) {
++        return 0;
++    }
++    const int64_t n0 = a->ne[0];
++    const int64_t nr = a->ne[1] * a->ne[2] * a->ne[3];
++    if (n0 <= 0 || nr <= 0 || n0 * nr > INT32_MAX) {
++        return 0;
++    }
++    // dst is written while a and x are read, and sc/g is bypassed: refuse any byte-range alias
++    if (ggml_sycl_bytes_overlap(mul, a) || ggml_sycl_bytes_overlap(mul, x) || ggml_sycl_bytes_overlap(mul, sc)) {
++        return 0;
++    }
++
++    float scale;
++    float bias;
++    memcpy(&scale, (const float *) sc->op_params + 0, sizeof(float));
++    memcpy(&bias,  (const float *) sc->op_params + 1, sizeof(float));
++
++    const float *    ap     = (const float *) a->data;
++    const float *    xp     = (const float *) x->data;
++    float *          dp     = (float *) mul->data;
++    const int64_t    n0x    = x->ne[0];
++    dpct::queue_ptr  stream = ctx.stream();
++
++    const int64_t wg   = 256;
++    const int64_t gdim = ((n0 + wg - 1) / wg) * wg;
++    stream->parallel_for(
++        sycl::nd_range<2>(sycl::range<2>((size_t) nr, (size_t) gdim), sycl::range<2>(1, (size_t) wg)),
++        [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
++            const int64_t r = (int64_t) it.get_global_id(0);
++            const int64_t c = (int64_t) it.get_global_id(1);
++            if (c >= n0) {
++                return;
++            }
++            const float gv = xp[r * n0x] * scale + bias;
++            dp[r * n0 + c] = ap[r * n0 + c] * gv;
++        });
++    return 1;
++}
++
+ // match gated_delta_net + the strided cpy that scatters its state snapshots into the cache
+ // (slot i -> rollback group i, slot 0 newest), so the kernel can write them and skip the cpy.
+ // returns the number of following nodes to skip (0 = no fusion)
+@@ -7477,6 +7703,27 @@ static void ggml_backend_sycl_graph_compute_one(ggml_backend_sycl_context * sycl
+                 return;
+             }
+         }
++        // 0766: UNARY -> SCALE and SCALE -> MUL
++        if (node->op == GGML_OP_UNARY) {
++            const int us_skip = ggml_sycl_try_unary_scale_fusion(*sycl_ctx, cgraph, i);
++            if (us_skip > 0) {
++                g_sycl_ftrace_kernel = "sycl_unary_scale_fused";
++                *fused_name_out      = "unary_scale";
++                *span_out            = us_skip + 1;
++                i += us_skip;
++                return;
++            }
++        }
++        if (node->op == GGML_OP_SCALE) {
++            const int sm_skip = ggml_sycl_try_scale_mul_fusion(*sycl_ctx, cgraph, i);
++            if (sm_skip > 0) {
++                g_sycl_ftrace_kernel = "sycl_scale_mul_fused";
++                *fused_name_out      = "scale_mul";
++                *span_out            = sm_skip + 1;
++                i += sm_skip;
++                return;
++            }
++        }
+         if (node->op == GGML_OP_MUL) {
+             const int moe_skip = ggml_sycl_try_moe_combine_fusion(*sycl_ctx, cgraph, i);
+             if (moe_skip > 0) {
+diff --git a/tests/test-sycl-fusions.cpp b/tests/test-sycl-fusions.cpp
+index 853c49b..5d88130 100644
+--- a/tests/test-sycl-fusions.cpp
++++ b/tests/test-sycl-fusions.cpp
+@@ -2,13 +2,13 @@
+ // a run. A rule test of the pure header, device-free: it includes ggml-sycl-fusions.h and the standard
+ // library only, reads no environment and names no device.
+ //
+-// The table group is the catalogue the writer must be handed: 18 entries - the node loop's fusions in
++// The table group is the catalogue the writer must be handed: 21 entries - the node loop's fusions in
+ // compute_one's order, then the four GEMM dispatch arms - one a line, each with the chains its groups
+ // carry and the switch that owns it. The sycl_fuse entry's chains are the matchers' op sequences; the
+ // test checks their signatures rather than duplicating the whole text.
+ //
+ // The f0 group is the state of every entry in the production Intel build with no switch set: one
+-// device, every switch at its default, the XMX, the Xe2 i8 DPAS file and oneDNN all built - all 18 on.
++// device, every switch at its default, the XMX, the Xe2 i8 DPAS file and oneDNN all built - all 21 on.
+ // The state group is the rule, one row a fact changed: a fusion's own switch is read before its build,
+ // so a switched-off fusion says off and not downgraded; a missing build or a multi-device run says
+ // downgraded, with the reason in the DOWNGRADE key grammar. GGML_SYCL_ENABLE_FUSION is the master
+@@ -41,7 +41,7 @@ static bool has_chains(const char * chains, const char * sig) {
+ }
+ 
+ // ---------------------------------------------------------------------------------------------
+-// the expected catalogue: 18 entries, one a line
++// the expected catalogue: 21 entries, one a line
+ 
+ struct expect {
+     const char * name;
+@@ -53,6 +53,9 @@ static const expect k_expect[GGML_SYCL_FUSION_COUNT] = {
+     { "sycl_fuse",         "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)",
+       "[[\"SOFT_MAX\",\"RESHAPE\",\"ARGSORT\",\"VIEW\",\"GET_ROWS\"]" },
+     { "gdn_cache_fused",   "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)", "[[\"GATED_DELTA_NET\",\"CPY\"]]" },
++    { "unary_scale",       "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)", "[[\"SILU\",\"SCALE\"],[\"SIGMOID\",\"SCALE\"],[\"SOFTPLUS\",\"SCALE\"]]" },
++    { "scale_mul",         "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)", "[[\"SCALE\",\"MUL\"]]" },
++    { "moe_combine",       "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)", "[[\"MUL\",{\"op\":\"ADD\",\"repeat\":true}]]" },
+     { "add_rms_norm_mul",  "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)", "[[\"ADD\",\"RMS_NORM\",\"MUL\"]]" },
+     { "rms_norm_mul_add",  "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)", "[[\"RMS_NORM\",\"MUL\",\"ADD\"]]" },
+     { "rms_norm_mul",      "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)", "[[\"RMS_NORM\",\"MUL\"]]" },
+@@ -87,7 +90,7 @@ static int id_of(const char * name) {
+ static void test_table(void) {
+     const ggml_sycl_fusion_desc * t = ggml_sycl_fusion_table();
+ 
+-    CHECK(GGML_SYCL_FUSION_COUNT == 18, "count is %d, expected 18", (int) GGML_SYCL_FUSION_COUNT);
++    CHECK(GGML_SYCL_FUSION_COUNT == 21, "count is %d, expected 21", (int) GGML_SYCL_FUSION_COUNT);
+ 
+     for (int id = 0; id < GGML_SYCL_FUSION_COUNT; id++) {
+         CHECK(same(t[id].name, k_expect[id].name), "table %d name", id);
+@@ -192,7 +195,8 @@ static void test_state(void) {
+         f.enable_fusion = false;
+ 
+         static const named e[] = {
+-            OFF("sycl_fuse"), OFF("gdn_cache_fused"), OFF("add_rms_norm_mul"), OFF("rms_norm_mul_add"),
++            OFF("sycl_fuse"), OFF("gdn_cache_fused"), OFF("unary_scale"), OFF("scale_mul"), OFF("moe_combine"),
++            OFF("add_rms_norm_mul"), OFF("rms_norm_mul_add"),
+             OFF("rms_norm_mul"), OFF("rms_norm_scale"), OFF("add_add"), OFF("unary_mul"), OFF("add_unary_mul"),
+             ON("l2_norm_batch"), OFF("ssm_conv_add_silu"), OFF("ssm_conv_silu"), OFF("mul_mat_glu"),
+             OFF("ssm_conv_window"), ON("dense_i8_dpas"), ON("dense_esimd"), ON("gemm_dnnl"), ON("gemm_mkl"),
