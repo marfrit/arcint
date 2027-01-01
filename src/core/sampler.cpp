@@ -103,17 +103,30 @@ void Sampler::observe(int token, std::string_view piece) {
     // The think-block tracker sees the (id, text) pair of every generated
     // token, in generation order. The id decides when the vocabulary spells a
     // tag as one special token; the text is the fallback otherwise.
+    const bool was_thinking = think_state_ == ThinkState::thinking;
     observe_think_(piece, token);
     // feyntalk W3.4: the context guard counts down one per emitted token that
-    // lands INSIDE the block: the opener included (undecided -> thinking), a
-    // closer or an answer token excluded (-> content). This is the one call a
-    // decode loop makes per emitted token, and in the verify walk it is the
-    // walk's own observe() after `emit`, so an accepted draft counts once each
-    // -- not once per proposed row. The forced closer itself returns from
-    // sample() before the masks and is observed like any drawn token: it closes
-    // the block, so it does not count down. At 0 the next draw is the closer.
+    // lands INSIDE the block: a closer or an answer token excluded (-> content).
+    // This is the one call a decode loop makes per emitted token, and in the
+    // verify walk it is the walk's own observe() after `emit`, so an accepted
+    // draft counts once each -- not once per proposed row. The forced closer
+    // itself returns from sample() before the masks and is observed like any
+    // drawn token: it closes the block, so it does not count down. At 0 the
+    // next draw is the closer.
+    //
+    // The token that OPENED the block (undecided -> thinking, in the tracker
+    // call above) is a marker, not reasoning, and a THINKING BUDGET does not
+    // spend itself on it: a budget of N is N reasoning tokens on a block the
+    // model opens itself as much as on a template-opened one. Counting the
+    // opener made a budget of 1 close an EMPTY block, and the model then
+    // reasoned on in a second block the once-per-turn settle latch leaves
+    // unbounded -- a turn with a budget of 1 and thousands of reasoning tokens.
+    // The opener still arms: a budget already at or past 0 forces the closer
+    // at the next draw, right after it. The CONTEXT guard is the lane's own
+    // arithmetic (n_ctx - prompt_tokens - reserve) and keeps counting every
+    // token inside the block, the opener included, as W3.4 specified.
     if (ctx_armed_ && think_state_ == ThinkState::thinking) {
-        --ctx_budget_;
+        if (was_thinking || !ctx_by_think_) --ctx_budget_;
         think_ctx_arm_();
     }
     if (think_state_ == ThinkState::thinking) ++think_emitted_;

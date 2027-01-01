@@ -4,8 +4,9 @@
 
 contrib/llama.cpp/drafts/ holds the reference material that is not in the series: kernel bodies
 behind `#ifdef *_DRAFT_REFERENCE` (so folding one in changes nothing until the guard goes), draft
-patches that were written by hand and do not apply (five of seven fail on their own hunk counts),
-and design notes. The directory's README is its index.
+patches that were written by hand and do not apply to the pinned tree (TQ #499 gave their hunk
+headers the counts of the lines they actually contain, so they parse; they still do not apply
+where the tree moved on), and design notes. The directory's README is its index.
 
 What goes wrong without a cell, measured here before it was written: the index said "8 .draft.cl"
 while nine were present, and a test (tests/test_dory_self_spec.cpp) included a header from this
@@ -16,8 +17,8 @@ directory, i.e. a committed test that depends on a draft. So:
     deliberate edit, not an accident of copying a file into a .cl that the build compiles;
   * every `*.draft.patch` is named by README.md together with the patch number that integrated it,
     or it is still a draft: a file may not claim both;
-  * the drafts' patch bodies are never in contrib/llama.cpp/patches (a draft's hunk counts are
-    wrong where it disagrees with the integrated patch).
+  * the drafts' patch bodies are never in contrib/llama.cpp/patches (a draft is superseded by
+    the integrated patch, not carried beside it).
 
 Device-free: filenames and text.
 """

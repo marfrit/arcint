@@ -1,0 +1,477 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Antigravity <noreply@google.com>
+Date: Thu, 1 Jan 2027 10:35:00 +0100
+Subject: [PATCH] sycl: grouped_gemm_q8_0_i8_xe2 routed MoE DPAS + eager dense/MoE Q8_0 prefill reorder
+
+Add a Xe2 ESIMD INT8 DPAS routed MoE kernel (`ggml_sycl_grouped_gemm_q8_0_i8_xe2`,
+reordered Q8_0 weights, 0 spills on bmg-g21 AOT) and eagerly reorder dense and
+routed Q8_0 weight tensors before prefill so cold-start prefill hits 0746
+(`sycl_mm_dense_q8_0_i8_dpas_q8_0`) and `sycl_mmid_q8_0_i8_dpas` on the very
+first ubatch instead of falling back to oneDNN / scalar MUL_MAT_ID until decode.
+
+Mirrors the Q8_0 reorder/sync guards into `mul_mat_id_reorders_src0`,
+`ggml_sycl_mul_mat_id_needs_sync`, and `ggml_sycl_graph_can_record`.
+
+Verified on Arc Pro B60 (bmg-g21 AOT, 0 spills):
+- test-backend-ops: MUL_MAT_ID(type_a=q8_0) 204/204 OK (incl. skip=1, n=129, b=0/1);
+  MUL_MAT(type_a=q8_0) OK (nmse ~3.4e-8).
+- 3-round interleaved Inkling-2-Mini DSpark A/B (DPAS=0 vs DPAS=1, 9/9 prefill won):
+  pp693 957.2 -> 1037.7 t/s (+8.41%), pp4k 1198.5 -> 1226.6 t/s (+2.34%),
+  pp32k 985.0 -> 993.3 t/s (+0.84%); tg verify flat (~16.0 ms/draft).
+- Fusionator trace: sycl_mm_dense_q8_0_i8_dpas_q8_0 288 fires/ubatch (57.65 ms vs
+  71.54 ms oneDNN); sycl_mmid_q8_0_i8_dpas 8 fires/ubatch (20.96 ms vs 22.29 ms).
+
+Co-Authored-By: Antigravity <noreply@google.com>
+---
+diff --git a/ggml/src/ggml-sycl/dense-gemm-i8.hpp b/ggml/src/ggml-sycl/dense-gemm-i8.hpp
+index cb33fcb..de0bc40 100644
+--- a/ggml/src/ggml-sycl/dense-gemm-i8.hpp
++++ b/ggml/src/ggml-sycl/dense-gemm-i8.hpp
+@@ -57,4 +57,22 @@ bool ggml_sycl_dense_gemm_q8_0_i8_xe2(ggml_type src0_type, const void * src0, co
+                                       float * dst, int64_t M, int64_t N, int64_t K, bool reordered,
+                                       ggml_sycl_pool & pool, dpct::queue_ptr stream);
+ 
++// MUL_MAT_ID on the same Xe2 INT8 DPAS tile for reordered (SoA) Q8_0 expert weights over the
++// device-built route schedule (ggml_sycl_build_mmid_schedule, 32 routed rows a tile): one launch
++// across every expert. Returns false before queuing work when the type, shape, layout or device
++// is not covered so the caller falls back.
++bool ggml_sycl_grouped_gemm_q8_0_i8_xe2(ggml_type src0_type, const void * src0_base, size_t expert_stride,
++                                        const ggml_sycl_grouped_gemm_rows & src1,
++                                        const ggml_sycl_grouped_gemm_rows & dst,
++                                        const int32_t * ids_dev, size_t ids_token_stride, int64_t n_as,
++                                        int64_t n_ids, int64_t n_tokens, int64_t M, int64_t K, bool reordered,
++                                        ggml_sycl_pool & pool, dpct::queue_ptr stream);
++
++// Predicate mirroring ggml_sycl_grouped_gemm_q8_0_i8_xe2 without queuing work (used by
++// ggml_sycl_mul_mat_id_needs_sync for SYCL graph capture eligibility).
++bool ggml_sycl_grouped_gemm_q8_0_i8_xe2_supported(ggml_type src0_type, int64_t n_as, int64_t n_ids,
++                                                  int64_t n_tokens, int64_t M, int64_t K, bool reordered,
++                                                  size_t expert_stride, int64_t src1_ne1, int64_t dst_ne1,
++                                                  dpct::queue_ptr stream);
++
+ #endif // GGML_SYCL_DENSE_GEMM_I8_HPP
+diff --git a/ggml/src/ggml-sycl/dense-gemm-q8-0-i8-xe2.cpp b/ggml/src/ggml-sycl/dense-gemm-q8-0-i8-xe2.cpp
+index 678eb4b..42ffb5e 100644
+--- a/ggml/src/ggml-sycl/dense-gemm-q8-0-i8-xe2.cpp
++++ b/ggml/src/ggml-sycl/dense-gemm-q8-0-i8-xe2.cpp
+@@ -335,6 +335,213 @@ static bool run_q8_0_i8(const char * weights, const float * src1, float * dst, i
+     return true;
+ }
+ 
++// Grouped activation quantizer for MUL_MAT_ID: gathers routed src1 rows through the device schedule
++// (32 columns per tile) onto q8_1 grid [Npad][K] int8 + [K/32][Npad] f32 scales.
++constexpr int Q8_MMID_TMM = 32;  // matches ggml_sycl_build_mmid_schedule tile width
++
++static void quant_i8_32_grouped(const char * src1, size_t nb1, size_t nb2, int64_t ne1,
++                                const mmid_row_mapping * map, const ggml_sycl_grouped_gemm_tile * tiles,
++                                int8_t * xq, float * xd, int Npad, int K, dpct::queue_ptr stream) {
++    const int        nb        = K / Q8_QK;
++    const size_t     total_sg  = (size_t) Npad * nb;
++    constexpr size_t sg_per_wg = 16;
++    constexpr size_t wg_size   = sg_per_wg * 16;
++    const size_t     n_wg      = (total_sg + sg_per_wg - 1) / sg_per_wg;
++
++    stream->parallel_for(
++        sycl::nd_range<1>(sycl::range<1>(n_wg * wg_size), sycl::range<1>(wg_size)),
++        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
++            auto         sg    = it.get_sub_group();
++            const int    lane  = (int) sg.get_local_linear_id();
++            const size_t sg_id = (size_t) it.get_group(0) * sg.get_group_linear_range() + sg.get_group_linear_id();
++            if (sg_id >= total_sg) {
++                return;
++            }
++            const int col = (int) (sg_id / nb);
++            const int ib  = (int) (sg_id - (size_t) col * nb);
++
++            const ggml_sycl_grouped_gemm_tile tile = tiles[col / Q8_MMID_TMM];
++            if (tile.n1 <= tile.n0) {
++                if (lane == 0) {
++                    xd[(size_t) ib * Npad + col] = 0.0f;
++                }
++                return;
++            }
++            int row = tile.n0 + (col % Q8_MMID_TMM);
++            if (row >= tile.n1) {
++                row = tile.n0;
++            }
++            const mmid_row_mapping m    = map[row];
++            const float *          base = (const float *) (src1 + (size_t) (m.i1 % ne1) * nb1 + (size_t) m.i2 * nb2) +
++                                          (size_t) ib * Q8_QK;
++
++            const float * p    = base + lane * 2;
++            const float   v0   = p[0];
++            const float   v1   = p[1];
++            float         amax = sycl::fmax(sycl::fabs(v0), sycl::fabs(v1));
++            amax = sycl::reduce_over_group(sg, amax, sycl::maximum<float>());
++
++            const float d     = amax / 127.0f;
++            const float inv_d = amax > 0.0f ? 127.0f / amax : 0.0f;
++            auto qint = [&](float x) -> int {
++                const int q = (int) sycl::rint(x * inv_d);
++                return q < -127 ? -127 : (q > 127 ? 127 : q);
++            };
++
++            int8_t * xq_row = xq + (size_t) col * K + (size_t) ib * Q8_QK;
++            xq_row[2 * lane]     = (int8_t) qint(v0);
++            xq_row[2 * lane + 1] = (int8_t) qint(v1);
++            if (lane == 0) {
++                xd[(size_t) ib * Npad + col] = d;
++            }
++        });
++}
++
++// MUL_MAT_ID grouped Xe2 INT8 DPAS kernel for reordered (SoA) Q8_0 expert weights:
++// 16 weight rows x 32 routed rows per tile, tile in dim 0 so tiles of the same expert sit adjacent in L2.
++struct grouped_gemm_q8_0_i8_xe2_kernel {
++    using HW = ggml_sycl_xmx::xe2;
++    static constexpr int TMM_ = Q8_MMID_TMM;
++    static constexpr int NGM_ = TMM_ / Q8_RC;  // 4 groups of 8 rows
++    using L  = ggml_sycl_layout<block_q8_0>;
++    static constexpr grouped_gemm_esimd::field QS = grouped_gemm_esimd::field_of<block_q8_0, L::QS>();
++    static constexpr grouped_gemm_esimd::field D  = grouped_gemm_esimd::field_of<block_q8_0, L::D>();
++
++    const char *                        src0_dd;
++    size_t                              expert_stride;
++    const ggml_sycl_grouped_gemm_tile * tiles;
++    const uint32_t *                    xq;
++    const float *                       xd;
++    const mmid_row_mapping *            map;
++    ggml_sycl_grouped_gemm_rows         dst_rows;
++    int                                 M;
++    int                                 Npad;
++    int                                 K;
++
++    ESIMD_INLINE sycl::ext::intel::esimd::simd<uint32_t, 8 * Q8_NW> load_qs(
++        const uint32_t * qs_soa, int ib, int r0) const {
++        using namespace sycl::ext::intel::esimd;
++        namespace xmx = ggml_sycl_xmx::esimd;
++        const unsigned pitch = (unsigned) K;
++        return xmx::load_2d<HW, uint32_t, 8, Q8_NW, 1, /*Transposed=*/true>(
++            qs_soa, pitch - 1, (unsigned) M - 1, pitch - 1, ib * 8, r0);
++    }
++
++    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
++        using namespace sycl::ext::intel::esimd;
++        namespace xmx = ggml_sycl_xmx::esimd;
++
++        const int tile_idx = (int) it.get_group(0);
++        const int wg_m     = (int) it.get_group(1);
++        const int sg       = (int) it.get_local_id(0);
++
++        const ggml_sycl_grouped_gemm_tile tile = tiles[tile_idx];
++        const int ncols = tile.n1 - tile.n0;
++        if (ncols <= 0) {
++            return;
++        }
++
++        const int r0      = (wg_m * Q8_WG + sg) * Q8_NW;
++        const bool active = r0 < M;
++        const int r0_safe = active ? r0 : 0;
++        const simd_mask<Q8_NW> row_ok = simd<int, Q8_NW>(r0_safe, 1) < M;
++
++        const char * weights = src0_dd + (size_t) tile.expert * expert_stride;
++        const int    nb      = K / Q8_QK;
++        const int    nblocks = M * nb;
++        const uint32_t * qs_soa = (const uint32_t *) (weights + (size_t) nblocks * QS.pre);
++        const grouped_gemm_esimd::slice<Q8_NW, HW> sl = {
++            (const uint8_t *) weights, M, nb, nblocks, r0_safe, /*aos=*/false, Q8_BLK
++        };
++
++        const int      t0       = tile_idx * TMM_;
++        const unsigned xq_pitch = (unsigned) K;
++
++        simd<float, Q8_RC * Q8_NW> acc[NGM_];
++#pragma unroll
++        for (int g = 0; g < NGM_; ++g) {
++            acc[g] = 0.0f;
++        }
++
++        const float * xd_ptr = xd + t0;
++        simd<uint32_t, TMM_ * 8>  acur = xmx::load_2d<HW, uint32_t, 8, TMM_>(
++            xq, xq_pitch - 1, (unsigned) Npad - 1, xq_pitch - 1, 0, t0);
++        simd<uint32_t, 8 * Q8_NW> qn   = load_qs(qs_soa, 0, r0_safe);
++        simd<uint16_t, Q8_NW>     dhn  = gather<uint16_t, Q8_NW>((const uint16_t *) weights, sl.at(D, 0, 0), row_ok);
++        simd<float, TMM_>         xvn  = block_load<float, TMM_>(xd_ptr);
++
++        for (int ib = 0; ib < nb; ++ib) {
++            const int     kn      = (ib + 1 < nb) ? (ib + 1) : (nb - 1);
++            const float * xd_next = (ib + 1 < nb) ? (xd_ptr + Npad) : xd_ptr;
++
++            simd<uint32_t, 8 * Q8_NW> qw    = qn;
++            simd<uint16_t, Q8_NW>     dh    = dhn;
++            simd<float, TMM_>         xvall = xvn;
++
++            qn     = load_qs(qs_soa, kn, r0_safe);
++            dhn    = gather<uint16_t, Q8_NW>((const uint16_t *) weights, sl.at(D, kn, 0), row_ok);
++            xvn    = block_load<float, TMM_>(xd_next);
++            xd_ptr = xd_next;
++
++            const simd<float, Q8_NW>       d    = simd<sycl::half, Q8_NW>(dh.template bit_cast_view<sycl::half>());
++            const simd<int8_t, 32 * Q8_NW> b_s8 = qw.template bit_cast_view<int8_t>();
++
++            simd<int32_t, Q8_RC * Q8_NW> ir[NGM_];
++#pragma unroll
++            for (int u = 0; u < NGM_; ++u) {
++                const simd<int8_t, Q8_RC * 32> a_s8 =
++                    acur.template select<Q8_RC * 8, 1>(u * Q8_RC * 8).template bit_cast_view<int8_t>();
++                ir[u] = xmx::dpas<8, Q8_RC, int32_t>(b_s8, a_s8);
++            }
++
++            acur = xmx::load_2d<HW, uint32_t, 8, TMM_>(
++                xq, xq_pitch - 1, (unsigned) Npad - 1, xq_pitch - 1, kn * 8, t0);
++
++#pragma unroll
++            for (int u = 0; u < NGM_; ++u) {
++#pragma unroll
++                for (int rr = 0; rr < Q8_RC; ++rr) {
++                    const simd<float, Q8_NW> fai = simd<float, Q8_NW>(ir[u].template select<Q8_NW, 1>(rr * Q8_NW));
++                    const float               xvr = xvall[u * Q8_RC + rr];
++                    const simd<float, Q8_NW>  dxv = d * xvr;
++                    acc[u].template select<Q8_NW, 1>(rr * Q8_NW) += fai * dxv;
++                }
++            }
++        }
++
++        if (!active) {
++            return;
++        }
++
++        const int32_t *             mp = (const int32_t *) (map + tile.n0);
++        const simd<uint32_t, TMM_>  mo(0, sizeof(mmid_row_mapping));
++        const simd_mask<TMM_>       cm = simd<int32_t, TMM_>(0, 1) < ncols;
++        const simd<int32_t, TMM_>   i1 = gather<int32_t, TMM_>(mp, mo, cm);
++        const simd<int32_t, TMM_>   i2 = gather<int32_t, TMM_>(mp + 1, mo, cm);
++        const simd<int32_t, TMM_>   r1 = i1 % simd<int32_t, TMM_>((int32_t) dst_rows.ne1);
++#pragma unroll
++        for (int c = 0; c < TMM_; ++c) {
++            if (c >= ncols) {
++                continue;
++            }
++            float * out = (float *) (dst_rows.base + (size_t) r1[c] * dst_rows.nb1 + (size_t) i2[c] * dst_rows.nb2) + r0;
++            const simd<float, Q8_NW> col = acc[c / Q8_RC].template select<Q8_NW, 1>((c % Q8_RC) * Q8_NW);
++            if (r0 + Q8_NW <= M) {
++                block_store<float, Q8_NW>(out, col, element_aligned_tag{});
++            } else {
++                const int rem = M - r0;
++                for (int r = 0; r < rem; ++r) {
++                    out[r] = col[r];
++                }
++            }
++        }
++    }
++
++    auto get(syclexp::properties_tag) const {
++        return syclexp::properties{ sycl::ext::intel::experimental::grf_size<256> };
++    }
++};
++
+ }  // namespace
+ 
+ bool ggml_sycl_dense_gemm_q8_0_i8_xe2(ggml_type src0_type, const void * src0, const float * src1,
+@@ -352,6 +559,81 @@ bool ggml_sycl_dense_gemm_q8_0_i8_xe2(ggml_type src0_type, const void * src0, co
+     return run_q8_0_i8((const char *) src0, src1, dst, (int) M, (int) N, (int) K, pool, stream);
+ }
+ 
++bool ggml_sycl_grouped_gemm_q8_0_i8_xe2_supported(ggml_type src0_type, int64_t n_as, int64_t n_ids,
++                                                  int64_t n_tokens, int64_t M, int64_t K, bool reordered,
++                                                  size_t expert_stride, int64_t src1_ne1, int64_t dst_ne1,
++                                                  dpct::queue_ptr stream) {
++    if (src0_type != GGML_TYPE_Q8_0 || !reordered || g_ggml_sycl_dense_q8_0_i8_dpas == 0 ||
++        g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 ||
++        !ggml_sycl_grouped_gemm_esimd_enabled() ||
++        !device_supports_xe2_i8_dpas(stream)) {
++        return false;
++    }
++    if (n_as <= 0 || n_as > GGML_SYCL_MMID_SCHED_MAX_EXPERTS || n_ids <= 0 || n_tokens <= 0 ||
++        n_ids > INT32_MAX / n_tokens || M <= 0 || K <= 0 || M > INT_MAX || K > INT_MAX ||
++        src1_ne1 <= 0 || dst_ne1 <= 0) {
++        return false;
++    }
++    if (expert_stride == 0 || (expert_stride % 64) != 0) {
++        return false;
++    }
++    if (!q8_0_i8_shape_ok(M, K)) {
++        return false;
++    }
++    const sycl::device device = stream->get_device();
++    if (device.get_info<sycl::info::device::max_work_group_size>() < 256 ||
++        device.get_info<sycl::info::device::local_mem_size>() < 3 * (n_as + 1) * sizeof(uint32_t)) {
++        return false;
++    }
++    const int64_t total_rows = n_ids * n_tokens;
++    const int64_t max_tiles  = total_rows <= n_as ? total_rows : n_as + (total_rows - n_as) / Q8_MMID_TMM;
++    return max_tiles > 0 && max_tiles <= INT_MAX / Q8_MMID_TMM && max_tiles * Q8_MMID_TMM <= INT_MAX / K;
++}
++
++bool ggml_sycl_grouped_gemm_q8_0_i8_xe2(ggml_type src0_type, const void * src0_base, size_t expert_stride,
++                                        const ggml_sycl_grouped_gemm_rows & src1,
++                                        const ggml_sycl_grouped_gemm_rows & dst,
++                                        const int32_t * ids_dev, size_t ids_token_stride, int64_t n_as,
++                                        int64_t n_ids, int64_t n_tokens, int64_t M, int64_t K, bool reordered,
++                                        ggml_sycl_pool & pool, dpct::queue_ptr stream) {
++    if (!ggml_sycl_grouped_gemm_q8_0_i8_xe2_supported(src0_type, n_as, n_ids, n_tokens, M, K, reordered,
++                                                      expert_stride, src1.ne1, dst.ne1, stream)) {
++        return false;
++    }
++    if (((uintptr_t) src0_base % 64) != 0) {
++        return false;
++    }
++
++    const int64_t total_rows = n_ids * n_tokens;
++    const int64_t max_tiles  = total_rows <= n_as ? total_rows : n_as + (total_rows - n_as) / Q8_MMID_TMM;
++    const int     Npad       = (int) (max_tiles * Q8_MMID_TMM);
++
++    ggml_sycl_pool_alloc<mmid_row_mapping>            rows(pool, total_rows);
++    ggml_sycl_pool_alloc<ggml_sycl_grouped_gemm_tile> tiles(pool, max_tiles);
++    ggml_sycl_pool_alloc<uint32_t>                    offsets(pool, n_as + 1);
++    if (!ggml_sycl_build_mmid_schedule(ids_dev, ids_token_stride, n_as, n_ids, n_tokens, max_tiles, rows.get(),
++                                       tiles.get(), offsets.get(), stream)) {
++        return false;
++    }
++
++    ggml_sycl_pool_alloc<int8_t> xq(pool, (size_t) Npad * K);
++    ggml_sycl_pool_alloc<float>  xd(pool, (size_t) (K / Q8_QK) * Npad);
++    if (((uintptr_t) xq.get() % 64) != 0 || ((uintptr_t) xd.get() % 64) != 0) {
++        return false;
++    }
++
++    quant_i8_32_grouped(src1.base, src1.nb1, src1.nb2, src1.ne1, rows.get(), tiles.get(),
++                        xq.get(), xd.get(), Npad, (int) K, stream);
++
++    const size_t n_wg_m = (size_t) ((M + Q8_WG * Q8_NW - 1) / (Q8_WG * Q8_NW));
++    const sycl::nd_range<2> range_p(sycl::range<2>((size_t) max_tiles * Q8_WG, n_wg_m), sycl::range<2>(Q8_WG, 1));
++    stream->parallel_for(range_p, grouped_gemm_q8_0_i8_xe2_kernel{
++                                      (const char *) src0_base, expert_stride, tiles.get(),
++                                      (const uint32_t *) xq.get(), xd.get(), rows.get(), dst,
++                                      (int) M, Npad, (int) K });
++    return true;
++}
++
+ #else
+ 
+ bool ggml_sycl_dense_gemm_q8_0_i8_xe2(ggml_type, const void *, const float *, float *,
+@@ -360,4 +642,16 @@ bool ggml_sycl_dense_gemm_q8_0_i8_xe2(ggml_type, const void *, const float *, fl
+     return false;
+ }
+ 
++bool ggml_sycl_grouped_gemm_q8_0_i8_xe2_supported(ggml_type, int64_t, int64_t, int64_t, int64_t, int64_t, bool,
++                                                  size_t, int64_t, int64_t, dpct::queue_ptr) {
++    return false;
++}
++
++bool ggml_sycl_grouped_gemm_q8_0_i8_xe2(ggml_type, const void *, size_t, const ggml_sycl_grouped_gemm_rows &,
++                                        const ggml_sycl_grouped_gemm_rows &, const int32_t *, size_t,
++                                        int64_t, int64_t, int64_t, int64_t, int64_t, bool,
++                                        ggml_sycl_pool &, dpct::queue_ptr) {
++    return false;
++}
++
+ #endif
+diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
+index 6663e3e..5407582 100644
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -5616,8 +5616,15 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
+         src0->ne[0] * src0->ne[1] >= g_ggml_sycl_dense_q8_0_i8_min_weights && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+         ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+         !can_use_xmx_batch(ctx.device, src0, src1)) {
+-        const auto * extra     = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
+-        const bool   reordered = extra && extra->optimized_feature.reorder;
++        auto * extra     = static_cast<ggml_tensor_extra_gpu *>(src0->extra);
++        bool   reordered = extra && extra->optimized_feature.reorder;
++        // Eagerly reorder Q8_0 dense weights on prefill too so cold-start prompt processing does not wait
++        // for a <=8-token decode step before taking the 1.7x faster Xe2 INT8 DPAS path.
++        if (!reordered && g_ggml_sycl_enable_optimize && ctx.opt_feature.reorder && extra &&
++            ggml_sycl_supports_reorder_mmvq(src0->type) && reorder_qw(src0, ctx.stream())) {
++            extra->optimized_feature.reorder = true;
++            reordered = true;
++        }
+         if (reordered && ggml_sycl_dense_gemm_q8_0_i8_xe2(src0->type, src0->data, (const float *) src1->data,
+                                                           (float *) dst->data, src0->ne[1], src1->ne[1], src0->ne[0],
+                                                           reordered, ctx.pool(), ctx.stream())) {
+@@ -6258,7 +6265,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
+     GGML_ASSERT(!ggml_sycl_mul_mat_id_should_use_mmvq(dst));
+ 
+     // The per-expert loop below reads the experts in whatever layout they have: reorder MXFP4 here as well, so prompt processing does not depend on a single-token decode having run first.
+-    if (src0->type == GGML_TYPE_MXFP4) {
++    if (src0->type == GGML_TYPE_MXFP4 || src0->type == GGML_TYPE_Q8_0) {
+         opt_for_reorder_id(&ctx, src0);
+     }
+ 
+@@ -6295,6 +6302,36 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
+         }
+     }
+ 
++    if (g_ggml_sycl_dense_q8_0_i8_dpas != 0 && g_ggml_sycl_enable_esimd &&
++        src0->type == GGML_TYPE_Q8_0 && ggml_sycl_mul_mat_id_device_sched_eligible(dst)) {
++        const bool reordered = src0->extra && ((const ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder;
++        const ggml_sycl_grouped_gemm_rows src1_rows = { (char *) src1->data, nullptr, ne11, nb11, nb12 };
++        const ggml_sycl_grouped_gemm_rows dst_rows  = { (char *) dst->data, nullptr, ne1, nb1, nb2 };
++        if (reordered && ggml_sycl_grouped_gemm_q8_0_i8_xe2(src0->type, src0->data, nb02, src1_rows, dst_rows,
++                (const int32_t *) ids->data, ids->nb[1], n_as, n_ids, ids->ne[1], ne01, ne10, reordered,
++                ctx.pool(), stream)) {
++            g_sycl_ftrace_kernel = "sycl_mmid_q8_0_i8_dpas";
++            const char * ids_data = (const char *) ids->data;
++            const size_t ids_nb1  = ids->nb[1];
++            char *       dst_data = (char *) dst->data;
++            const int    nth      = (int) std::min<int64_t>(ne0, 256);
++            stream->parallel_for(
++                sycl::nd_range<2>(sycl::range<2>(ids->ne[1], n_ids * nth), sycl::range<2>(1, nth)),
++                [=](sycl::nd_item<2> item) {
++                    const int64_t iid1 = item.get_group(0);
++                    const int64_t id   = item.get_group(1);
++                    if (*(const int32_t *) (ids_data + iid1*ids_nb1 + id*sizeof(int32_t)) != -1) {
++                        return;
++                    }
++                    float * row = (float *) (dst_data + id*nb1 + iid1*nb2);
++                    for (int64_t j = item.get_local_id(1); j < ne0; j += nth) {
++                        row[j] = 0.0f;
++                    }
++                });
++            return;
++        }
++    }
++
+     if (ggml_sycl_mul_mat_id_device_sched_eligible(dst)) {
+         if (g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F32 &&
+             ggml_sycl_xmx_gather_type_enabled(src0->type)) {
+@@ -8435,6 +8472,12 @@ static bool ggml_sycl_mul_mat_id_needs_sync(ggml_backend_sycl_context * ctx, con
+         // 0745 runs on the device schedule and never reorders: no host wait
+         return false;
+     }
++    if (src0->type == GGML_TYPE_Q8_0 && reordered && ggml_sycl_mul_mat_id_device_sched_eligible(dst) &&
++        ggml_sycl_grouped_gemm_q8_0_i8_xe2_supported(src0->type, src0->ne[2], ids->ne[0], ids->ne[1],
++                                                     src0->ne[1], src0->ne[0], reordered, src0->nb[2],
++                                                     src1->ne[1], dst->ne[1], ctx->stream())) {
++        return false;
++    }
+     return !ggml_sycl_mul_mat_id_device_sched_eligible(dst) ||
+            !ggml_sycl_grouped_dequant_gemm_device_supported(src0->type, reordered, ggml_sycl_src1_prec(dst),
+                src0->ne[2], ids->ne[0], ids->ne[1], src0->ne[1], src0->ne[0], ctx->stream());
+@@ -8443,7 +8486,7 @@ static bool ggml_sycl_mul_mat_id_needs_sync(ggml_backend_sycl_context * ctx, con
+ // mirrors the paths in ggml_sycl_mul_mat_id() that call opt_for_reorder_id()
+ static bool mul_mat_id_reorders_src0(const ggml_tensor * dst) {
+     const ggml_tensor * src0 = dst->src[0];
+-    if (ggml_sycl_mul_mat_id_should_use_mmvq(dst) || src0->type == GGML_TYPE_MXFP4) {
++    if (ggml_sycl_mul_mat_id_should_use_mmvq(dst) || src0->type == GGML_TYPE_MXFP4 || src0->type == GGML_TYPE_Q8_0) {
+         return true;
+     }
+     return ggml_sycl_mul_mat_id_device_sched_eligible(dst) &&
+@@ -8502,6 +8545,17 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
+         if (node_op == GGML_OP_MUL_MAT_ID && mul_mat_id_reorders_src0(node)) {
+             opt_for_reorder_id(ctx, node->src[0]);
+         }
++        if (node_op == GGML_OP_MUL_MAT && node->src[0] && node->src[1] &&
++            node->src[0]->type == GGML_TYPE_Q8_0 && node->src[0]->ne[2] == 1 && node->src[0]->ne[3] == 1 &&
++            node->src[1]->ne[1] > MMVQ_MAX_BATCH_SIZE && node->src[1]->ne[1] <= g_ggml_sycl_dense_q8_0_i8_max_cols &&
++            g_ggml_sycl_dense_q8_0_i8_dpas != 0 && g_ggml_sycl_enable_optimize && ctx->opt_feature.reorder &&
++            !ggml_backend_buffer_is_sycl_split(node->src[0]->buffer)) {
++            auto * extra = static_cast<ggml_tensor_extra_gpu *>(node->src[0]->extra);
++            if (extra && !extra->optimized_feature.reorder && ggml_sycl_supports_reorder_mmvq(node->src[0]->type) &&
++                reorder_qw(node->src[0], ctx->stream())) {
++                extra->optimized_feature.reorder = true;
++            }
++        }
+ 
+         switch (node_op) {
+             default:

@@ -1,0 +1,112 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Thu, 31 Dec 2026 15:00:00 +0100
+Subject: [PATCH] sycl: 0757 - the DPAS FA wide prefill tile keeps the 128-register file
+
+0754 gave the wide prefill tile (NR16 = 4) the 256-register file from 4096
+keys, like the 32-row decode tile. Measured on the B60 at the served Inkling
+geometry (hsk=128, nh=8, nr23=[3,1], q8_0 K, 1024 query rows), with the MKL and
+oneDNN FA paths off so the DPAS kernel is the one that runs:
+
+  keys     256-register   128-register   ratio
+  4096     5.60 TFLOPS    9.51 TFLOPS    1.70x
+  16384    5.70 TFLOPS    9.60 TFLOPS    1.68x
+  8192     4.47 TFLOPS    7.57 TFLOPS    1.69x   (indexed bias, sinks)
+  32768    4.54 TFLOPS    7.68 TFLOPS    1.69x   (indexed bias, sinks)
+
+The large register file costs one work-group a core (the wide tile at 28 KiB of
+SLM fits four a core at 128 registers and two at 256), and the wide tile does
+not spill enough to pay for that. The same loss is there at 1536 keys, where
+0754 already kept the 128-register file (5.7 -> 4.0 TFLOPS).
+
+The wide tile now takes the 128-register file at every key count. The 32-row
+tile's rule (256 registers from 4096 keys) is unchanged, as are the decode rows,
+the other head sizes and q4_0 K. GGML_SYCL_FA_DPAS_WIDE_LG=1 (the default) is
+the new rule; =0 restores 0754's. GGML_SYCL_FA_DPAS_LOG's counted prefill line
+names the register file the launch took (lg=0/1), and
+GGML_SYCL_FA_DPAS_WIDE_LG_BREAK=1 is a red-case instrument that halves the Q
+scale host-side on the wide tile at 4096 keys or more, so every deep-key
+wide-tile case must FAIL while the short-key wide cases and WIDE_LG=0 pass.
+
+test mode, -o FLASH_ATTN_EXT -p hsk=128.*type_K=q8_0: 51/51 green; with
+GGML_SYCL_FA_DPAS_WIDE_LG_BREAK=1 the three deep-key wide cases FAIL
+(kv=16448 nb=128, kv=4096 nb=512 q8_0:q8_0 and q8_0:q4_0, ERR 0.030-0.032
+against the 0.0005 bound) and the 48 short-key cases pass.
+
+Co-Authored-By: pi minimax-M4 <noreply@example.invalid>
+diff --git a/ggml/src/ggml-sycl/fattn-dpas.cpp b/ggml/src/ggml-sycl/fattn-dpas.cpp
+index 18f28e8..5c32c17 100644
+--- a/ggml/src/ggml-sycl/fattn-dpas.cpp
++++ b/ggml/src/ggml-sycl/fattn-dpas.cpp
+@@ -678,6 +678,14 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst)
+     const int nkvh = K->ne[2];
+     const int ne03 = Q->ne[3];
+ 
++    // 0757: the wide prefill tile (NR16 >= 4) keeps the 128-register file at every key count.
++    // 0: the wide tile takes the 256-register file from 4096 keys, as 0754 left it (the A/B baseline arm).
++    static const int wide_lg = ggml_sycl_get_env("GGML_SYCL_FA_DPAS_WIDE_LG", 1);
++    // the register file this launch takes, for the counted line below; it mirrors the NR16 == 2 arm
++    // and the NR16 >= 4 arm of the launch rule (NR16 == 1 always launches the 128-register file)
++    const int lg_sel = NR16 == 2 ? (ne11 >= 4096 ? 1 : 0) :
++                       (NR16 >= 4 && ne11 >= 4096 && wide_lg == 0 ? 1 : 0);
++
+     fa_dpas_params p;
+     p.Q       = (const char *) Q->data;
+     p.K       = (const char *) K->data;
+@@ -701,8 +709,8 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst)
+             static int prefill_fires = 0;
+             prefill_fires++;
+             if (prefill_fires == 1 || prefill_fires % 100 == 0) {
+-                GGML_LOG_INFO("fattn-dpas: prefill fires=%d q=%d n_kv=%d hsk=%d kvh=%d wide=%d\n",
+-                              prefill_fires, ne01, ne11, (int) K->ne[0], nkvh, NR16 >= 4 ? 1 : 0);
++                GGML_LOG_INFO("fattn-dpas: prefill fires=%d q=%d n_kv=%d hsk=%d kvh=%d wide=%d lg=%d\n",
++                              prefill_fires, ne01, ne11, (int) K->ne[0], nkvh, NR16 >= 4 ? 1 : 0, lg_sel);
+             }
+         }
+     }
+@@ -733,6 +741,20 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst)
+             }
+             p.scale *= 0.5f;
+         }
++        // 0757 red-case instrument: the wide tile halves the Q scale host-side when it takes the
++        // 128-register file at 4096 keys or more (the arm this patch adds), so every deep-key wide
++        // case must FAIL while the short-key wide cases and GGML_SYCL_FA_DPAS_WIDE_LG=0 keep passing.
++        static const int wide_lg_break = ggml_sycl_get_env("GGML_SYCL_FA_DPAS_WIDE_LG_BREAK", 0);
++        if (wide_lg_break == 1 && ne11 >= 4096 && wide_lg != 0) {
++            static bool warned_lg = false;
++            if (!warned_lg) {
++                warned_lg = true;
++                GGML_LOG_WARN("fattn-dpas: GGML_SYCL_FA_DPAS_WIDE_LG_BREAK=1: the Q scale is halved on the wide "
++                              "prefill tile at 4096 keys or more (a red-case instrument, every deep-key wide-tile "
++                              "case must FAIL)\n");
++            }
++            p.scale *= 0.5f;
++        }
+     }
+     {
+         // 0747 red-case instrument: the prefill rows (Q > 31) halve the Q scale host-side, so every
+@@ -796,13 +820,23 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst)
+             fattn_dpas_kernel<D, NR16, KG, TC, ST, LG, QK8, QV8, false>(p, nkvh, ne03, stream);
+         }
+     };
+-    // the large register file pays off for 32-row and wide launches from about 4K keys
+-    if constexpr (NR16 == 2 || NR16 >= 4) {
++    // the large register file pays off for 32-row launches from about 4K keys
++    if constexpr (NR16 == 2) {
+         if (ne11 >= 4096) {
+             launch(std::true_type{});
+         } else {
+             launch(std::false_type{});
+         }
++    } else if constexpr (NR16 >= 4) {
++        // 0757: the wide tile keeps the 128-register file at every key count - one work-group a core
++        // more than the 256-register file allows, which on the B60 is worth 1.70x at 4096 keys
++        // (5.60 -> 9.51 TFLOPS bias-free) and 1.69x at 8192-32768 keys with the served indexed bias
++        // (4.47 -> 7.57, 4.54 -> 7.68). Below 4096 keys 0754 already took the 128-register file.
++        if (ne11 >= 4096 && wide_lg == 0) {
++            launch(std::true_type{});
++        } else {
++            launch(std::false_type{});
++        }
+     } else {
+         launch(std::false_type{});
+     }

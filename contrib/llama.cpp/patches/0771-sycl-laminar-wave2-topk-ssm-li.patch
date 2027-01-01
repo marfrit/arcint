@@ -1,0 +1,146 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Fri, 01 Jan 2027 13:34:00 +0100
+Subject: [PATCH] sycl: 0770 - eliminate silent private-VRAM arrays in topk-moe, ssm_conv_window & lightning-indexer (TQ #542)
+
+Wave 2 of the Xe2 ISA audit (bmg-g21 AOT disassembly across all hot
+ggml-sycl kernels) caught three more kernels silently hitting private VRAM
+(store.ugm.wb.wb / ss[a0.0]) or spilling GRFs, plus an OOB dereference in
+ggml_sycl_topk_moe_fusion:
+
+1. ggml/src/ggml-sycl/topk-moe.cpp (topk_moe_kernel + fusion matcher):
+   - Runtime-indexed wt[max_expert / WARP_SIZE] = -INFINITY and
+     output_weights[k / WARP_SIZE] = max_val forced LLVM to keep both
+     arrays in private VRAM whenever experts_per_thread >= 16 (n_experts
+     >= 256: Qwen4-35B-A3B 256-expert router emitted 132 store.ugm.wb.wb
+     + 252 ss[a0.0] per subgroup with zero ocloc spill warning; 512-expert
+     emitted 321 + 617; 32/64/128 emitted 17x r[a0.]).
+   - Replace both runtime-indexed writes with unrolled unconditional
+     ternary selects over experts_per_thread so LLVM SROA splits wt[] and
+     output_weights[] cleanly into pure SSA GRFs.
+   - Result: 0 priv_st, 0 ss[], 0 r[a0.], 0 spills across all 14/14
+     kernels on both bmg-g21 & bmg-g31 AOT; instruction count drops -24.3%
+     on <256> (1378->1043) and -27.5% on <512> (2786->2020) at GRF=128;
+     B60 interleaved batched perf A/B: n_exp=512 +37.8% (243.7->176.8 us
+     at 16384 rows, 78.8->57.2 us at 4096 rows), n_exp=256 bandwidth-bound
+     parity at 117 us with zero private-VRAM traffic.
+   - Also add 4 missing node_idx < n_nodes bounds checks in
+     ggml_sycl_topk_moe_fusion (norm_ops, DIV, trailing RESHAPE, SCALE)
+     fixing an OOB NULL-deref segfault when a graph terminates right after
+     the norm RESHAPE without a trailing SCALE node.
+
+2. ggml/src/ggml-sycl/ssm_conv.cpp (kernel_ssm_conv_window):
+   - Unroll the small conv_window_slots loop over compile-time
+     GGML_SYCL_CONV_WINDOW_MAX_SLOTS with p < slots.n guard so slots.dst[]
+     and slots.s_idx[] stay in registers (3x priv_st + 5x ss[a0.0] -> 0/0).
+
+3. ggml/src/ggml-sycl/lightning-indexer.cpp (lightning_indexer_slm32_sycl):
+   - Replace #pragma unroll with #pragma nounroll on the lazy 16-step K
+     SLM loader loop (keeping per-head Q load unrolled) to avoid blowing
+     GRF pressure across Q8_0/BF16 dequantize.
+   - Result: BF16 256-reg spill + Q8_0 38x ss[a0.0] + F16/F32 7x ss[a0.0]
+     all drop to 0 priv_st, 0 ss[], 0 r[a0.], 0 spills across all 10/10
+     kernels on both bmg-g21 & bmg-g31 AOT; B60 TBO perf nb=1024 f32
+     1302.3 -> 1295.0 us.
+
+Zero new switches. Zero functional changes.
+
+Co-Authored-By: Antigravity <noreply@example.invalid>
+---
+--- a/ggml/src/ggml-sycl/topk-moe.cpp
++++ b/ggml/src/ggml-sycl/topk-moe.cpp
+@@ -171,11 +171,17 @@
+             }
+         }
+ 
+-        if ((max_expert & (WARP_SIZE - 1)) == lane) {
+-            wt[max_expert / WARP_SIZE] = -INFINITY;
++        const bool is_win_lane = ((max_expert & (WARP_SIZE - 1)) == lane);
++        const int  win_i       = max_expert / WARP_SIZE;
++#pragma unroll
++        for (int i = 0; i < experts_per_thread; i++) {
++            wt[i] = (is_win_lane && i == win_i) ? -INFINITY : wt[i];
+         }
+-        if ((k & (WARP_SIZE - 1)) == lane) {
+-            output_weights[k / WARP_SIZE] = max_val;
++        const bool is_k_lane = ((k & (WARP_SIZE - 1)) == lane);
++        const int  k_i       = k / WARP_SIZE;
++#pragma unroll
++        for (int i = 0; i < experts_per_thread; i++) {
++            output_weights[i] = (is_k_lane && i == k_i) ? max_val : output_weights[i];
+         }
+         if ((max_expert & (WARP_SIZE - 1)) == lane) {
+             ids[k] = max_expert;
+@@ -449,7 +455,7 @@
+ 
+         args.norm = true;
+         for (const ggml_op op : norm_ops) {
+-            if (nodes[node_idx]->op == op && nodes[node_idx]->src[0] == nodes[node_idx - 1]) {
++            if (node_idx < n_nodes && nodes[node_idx]->op == op && nodes[node_idx]->src[0] == nodes[node_idx - 1]) {
+                 node_idx++;
+             } else {
+                 args.norm = false;
+@@ -458,21 +464,21 @@
+         }
+ 
+         // DIV <- CLAMP, RESHAPE
+-        if (nodes[node_idx]->op != GGML_OP_DIV || nodes[node_idx]->src[1] != nodes[node_idx - 1] ||
++        if (node_idx >= n_nodes || nodes[node_idx]->op != GGML_OP_DIV || nodes[node_idx]->src[1] != nodes[node_idx - 1] ||
+             nodes[node_idx]->src[0] != nodes[node_idx - 3]) {
+             args.norm = false;
+             return true;
+         }
+         node_idx++;
+ 
+-        if (nodes[node_idx]->op != GGML_OP_RESHAPE || nodes[node_idx]->src[0] != nodes[node_idx - 1]) {
++        if (node_idx >= n_nodes || nodes[node_idx]->op != GGML_OP_RESHAPE || nodes[node_idx]->src[0] != nodes[node_idx - 1]) {
+             args.norm = false;
+             return true;
+         }
+         node_idx++;
+     }
+ 
+-    if (nodes[node_idx]->op == GGML_OP_SCALE && nodes[node_idx]->src[0] == nodes[node_idx - 1]) {
++    if (node_idx < n_nodes && nodes[node_idx]->op == GGML_OP_SCALE && nodes[node_idx]->src[0] == nodes[node_idx - 1]) {
+         args.scale = true;
+     }
+ 
+--- a/ggml/src/ggml-sycl/ssm_conv.cpp
++++ b/ggml/src/ggml-sycl/ssm_conv.cpp
+@@ -599,15 +599,18 @@
+             }
+             dst[(static_cast<size_t>(s) * n_t + t) * d_inner + c] = op_silu(sumf);
+ 
+-            // constant win[] indices keep the window in registers
+-            for (int p = 0; p < slots.n; ++p) {
+-                float * cd = slots.dst[p] + s * cache_seq + static_cast<size_t>(c) * NC;
++            // constant win[] and slots[] indices keep window + slot descriptors in registers (zero private VRAM)
+ #pragma unroll
+-                for (int k = 0; k < DC; ++k) {
+-                    const int w = t + k;
+-                    const int j = w - slots.s_idx[p];
+-                    if (j >= 0 && j < NC && sycl::max(w - NC, 0) == t) {
+-                        cd[j] = win[k];
++            for (int p = 0; p < GGML_SYCL_CONV_WINDOW_MAX_SLOTS; ++p) {
++                if (p < slots.n) {
++                    float * cd = slots.dst[p] + s * cache_seq + static_cast<size_t>(c) * NC;
++#pragma unroll
++                    for (int k = 0; k < DC; ++k) {
++                        const int w = t + k;
++                        const int j = w - slots.s_idx[p];
++                        if (j >= 0 && j < NC && sycl::max(w - NC, 0) == t) {
++                            cd[j] = win[k];
++                        }
+                     }
+                 }
+             }
+--- a/ggml/src/ggml-sycl/lightning-indexer.cpp
++++ b/ggml/src/ggml-sycl/lightning-indexer.cpp
+@@ -105,7 +105,7 @@
+                         // tid in 0..63: row_local = tid / 32 (0..1) + step*2, col4 = tid % 32 (0..31 -> 128 floats coalesced!)
+                         const int col4 = tid & 31;
+                         const int r_off = tid >> 5; // 0 or 1
+-#pragma unroll
++#pragma nounroll
+                         for (int step = 0; step < 16; ++step) {
+                             const int     lk = step * 2 + r_off;
+                             const int64_t gk = key0 + lk;

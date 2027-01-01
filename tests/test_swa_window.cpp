@@ -14,15 +14,16 @@
 
 using namespace lgc;
 
-TEST(swa_window_a_q8_q4_sliding_window_checkpoint_is_refused_on_opencl_only) {
-    // 1.8.1: OpenCL + a sliding window + q8_0 / q4_0 K or V: no checkpoint (the restore would
-    // write no bytes). Red: the predicate returning false lets the first three through.
+TEST(swa_window_a_q8_q4_sliding_window_checkpoint_is_refused_on_a_gpu_backend_without_the_view_write) {
+    // 1.8.1: a GPU backend + a sliding window + q8_0 / q4_0 K or V, without the view write: no
+    // checkpoint (the restore would write no bytes). Red: the predicate returning false lets the
+    // first three through.
     // The last argument false: a llama.cpp tree without 0209 (1.8.1's and 1.8.2's).
     CHECK(swa_ckpt_restore_refused(1024, true, true, true, false));     // Inkling's units: q8_0 K/V
     CHECK(swa_ckpt_restore_refused(1024, true, false, true, false));    // f16 K, q4_0 V
     CHECK(swa_ckpt_restore_refused(1024, true, true, false, false));
     CHECK(!swa_ckpt_restore_refused(1024, true, false, false, false));  // f16 K/V: the generic write
-    CHECK(!swa_ckpt_restore_refused(1024, false, true, true, false));   // not on OpenCL (the CPU's memcpy)
+    CHECK(!swa_ckpt_restore_refused(1024, false, true, true, false));   // not on a GPU backend (the CPU's memcpy)
     CHECK(!swa_ckpt_restore_refused(0, true, true, true, false));       // no sliding window: the 27B agent at q8_0:q4_0
 }
 
@@ -129,22 +130,33 @@ TEST(swa_window_with_0209_q8_q4_sliding_window_checkpoints_are_restored) {
     CHECK(!swa_ckpt_restore_refused(0, true, true, true, true));
 }
 
-TEST(swa_window_the_build_finds_0209_in_its_llama_tree) {
+TEST(swa_window_the_build_finds_the_view_write_path_in_its_llama_tree) {
     // The source's series carries 0209 (ARCINT_SERIES_HAS_0209), so a build against the
     // tree the recipe applies must find it (ARCINT_LLAMA_KV_VIEW_WRITES, CMakeLists.txt's
     // marker): a marker that stopped matching would turn the q8_0 / q4_0 checkpoints off
-    // with every other test green. A build against another tree (a red or an older one)
-    // fails here by design and says so. A stub build compiles this case and SKIPS it, and
-    // the unit target names that skip (--allow-skip), so the name cannot silently vanish:
-    // a filter that used to run 0 cases now runs this one and reports the skip.
+    // with every other test green. The SYCL backend has no OpenCL 0209 defect to find: its
+    // configure check asserts the plain byte copy at `tensor->data + offset` in
+    // ggml-sycl.cpp and ggml_new_tensor_impl's folded view offset in ggml.c, and sets the
+    // same define; this case checks the gate for that backend too (not a skip) so a SYCL
+    // build against a tree whose view write changed turns the checkpoints off and is seen.
+    // A build against another tree (a red or an older one) fails here by design and says
+    // so. A stub build compiles this case and SKIPS it, and the unit target names that skip
+    // (--allow-skip), so the name cannot silently vanish: a filter that used to run 0 cases
+    // now runs this one and reports the skip.
 #ifndef ARCINT_LLAMA
-    t::skip("not a libllama build (ARCINT_LLAMA off): the 0209 marker is not checked here");
+    t::skip("not a libllama build (ARCINT_LLAMA off): the view-write marker is not checked here");
 #elif !defined(ARCINT_SERIES_HAS_0209)
     t::skip("not a build against this source's series (no 0209 in contrib/llama.cpp/patches)");
 #else
 #if !defined(ARCINT_LLAMA_KV_VIEW_WRITES)
+#if defined(ARCINT_LLAMA_SYCL)
+    t::fail(__FILE__, __LINE__, "the SYCL backend's verified view-write path is missing from ARCINT_LLAMA_DIR "
+                                "(set_tensor's byte copy at tensor->data + offset, or ggml.c's folded view_offs): "
+                                "q8_0 / q4_0 sliding-window checkpoints are off in this build");
+#else
     t::fail(__FILE__, __LINE__, "the series has 0209 but ARCINT_LLAMA_DIR does not: q8_0 / q4_0 sliding-window "
                                 "checkpoints are off in this build");
+#endif
 #endif
 #endif
 }

@@ -1,0 +1,71 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Mon, 28 Dec 2026 11:05:00 +0100
+Subject: [PATCH] sycl: 0741 - decline the GDN rows form in ggml-sycl
+
+The rows form of GGML_OP_GATED_DELTA_NET (patch 0081: the state is read
+straight from a 2D cache at I32 row ids - src[6] the row ids,
+op_params[1] == GGML_GDN_MODE_ROWS) aborted SYCL0's test-backend-ops on
+the first GDN-family run of this wave:
+
+    ggml/src/ggml-sycl/gated_delta_net.cpp:993: GGML_ASSERT(src_pv !=
+    nullptr && src_pgb != nullptr && src_nr != nullptr) failed
+
+The SYCL impl reads src[6] as the pending-k of the gathered form and
+requires src[7..9] alongside it; the rows form carries src[6] alone, so
+the assert fires and takes the whole test run down. The pre-fix
+supports_op accepted the op (src[6] present and K == 1 - the
+pending-token condition), so no decline happened first. This is a
+pre-existing defect of the base tree: the assert, the rows builder and
+the supports condition are all pre-0740 code and the 0740 replay port
+touches none of them - the GDN family had simply never been run on
+SYCL0 before this wave.
+
+The OpenCL arm supports the rows form (ggml-opencl.cpp, the
+GGML_GDN_MODE_ROWS leg of the snapshot op). A SYCL rows kernel is not
+part of this wave: the served arcint-agent config never emits the form -
+with LLAMA_GDN_REPLAY=1 the graph builder takes the rs_replay path and
+asserts !rows (src/models/delta-net-base.cpp) - and the campaign rule
+is that a shape the kernels do not cover is a named decline, never a
+silent fallback and never an abort. supports_op now declines
+GGML_GDN_MODE_ROWS at the base GDN case: the 0705 wrapper logs
+"op=GATED_DELTA_NET type=f32 path=cpu reason=unsupported" once and the
+graph builder runs the node on the CPU. The gathered form (plain and
+pending tokens) is unchanged.
+
+Evidence class: code for the mechanism (the rows builder in ggml.c sets
+op_params[1] = GGML_GDN_MODE_ROWS and src[6] = the row ids; the SYCL
+impl's pending branch and its assert; the OpenCL rows leg), measured-here
+for the abort (SYCL0 test-backend-ops -o 'GATED_DELTA_NET.*', the
+head_size=16 permuted kda rows case, B60 8086:e211, this session). The
+served-config claim is code (delta-net-base.cpp's rs_replay assert); no
+boot number is claimed here.
+
+Co-Authored-By: pi qwen4-35b-a3b <noreply@example.invalid>
+---
+diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
+index ab6f965..d26bbe5 100644
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -8653,6 +8653,22 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+         case GGML_OP_OPT_STEP_SGD:
+             return true;
+         case GGML_OP_GATED_DELTA_NET:
++            // 0741: the rows form (op_params[1] == GGML_GDN_MODE_ROWS, patch 0081:
++            // the state read from a 2D cache at I32 row ids, src[6] the row ids)
++            // has no SYCL kernel - the impl below reads src[6] as the pending-k of
++            // the gathered form and aborts on the missing src[7..9]
++            // (GGML_ASSERT(src_pv != nullptr && src_pgb != nullptr && src_nr !=
++            // nullptr), measured-here: the TG rows case aborted SYCL0's
++            // test-backend-ops on the first GDN-family run of this wave). The
++            // OpenCL arm supports the rows form (ggml-opencl.cpp,
++            // GGML_GDN_MODE_ROWS leg); a SYCL rows kernel is not part of this
++            // wave - the served arcint-agent config never emits one (rs_replay
++            // asserts !rows, src/models/delta-net-base.cpp). Decline it: the
++            // wrapper below logs the DOWNGRADE line and the graph builder runs
++            // the node on the CPU.
++            if (ggml_get_op_params_i32(op, 1) == GGML_GDN_MODE_ROWS) {
++                return false;
++            }
+             // replay of pending tokens (src[6..9]) always has a single state slot
+             return op->src[6] == nullptr || ggml_get_op_params_i32(op, 0) == 1;
+         case GGML_OP_GATED_DELTA_NET_REPLAY:

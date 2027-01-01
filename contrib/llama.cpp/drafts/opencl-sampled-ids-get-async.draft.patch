@@ -22,7 +22,7 @@
 
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -3553,8 +3553,30 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -3553,7 +3553,32 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                  GGML_ASSERT(b != nullptr && t->ne[0] == (int64_t) n_outputs);
                  GGML_ASSERT((size_t) n_outputs_prev + n_outputs <= sampling.sampled.size);
 -                ggml_backend_tensor_get_async(b, t, sampling.sampled.data + n_outputs_prev, 0,

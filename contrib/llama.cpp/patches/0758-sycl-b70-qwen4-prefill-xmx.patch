@@ -1,0 +1,911 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Thu, 31 Dec 2026 22:25:00 +0100
+Subject: [PATCH] sycl: 0758 - B70 Qwen4 prefill XMX optimizations (BN=64 ESIMD MoE, 2-col SLM GDN, D=256 wide FA, tail-masked Q8_0 i8 DPAS, float4 HC) (TQ #517)
+
+Implements TQ #517 (movetosycl) default-ON prefill optimizations for Xe2 / Arc Pro B70:
+- fused-gemm-esimd.{hpp,cpp} + fused-gemm.{hpp,cpp}: K-quant superblock hoisting
+  (Q4_K/Q5_K/Q6_K, zero-spill at MR=32), Xe2 BN=64 grouped ESIMD kernel for the 10
+  core MoE quant formats (MR=32 only, M%32==0; other M keeps the BN=32 path, active at
+  total_rows > n_as*32), parameterized tile_bn on ggml_sycl_build_mmid_schedule, and 16x16
+  SLM-transposed coalesced pack_b (f16/bf16 tensors) skipping empty tail tiles.
+- gated_delta_net.cpp: 2-col/thread TC=16 SLM-chunked ESIMD prefill kernel
+  (gdn_esimd_slm2_kernel, WG=32 covering 64 cols, grf_size<128>, n_tokens >= 16).
+- fattn-dpas.cpp + fattn.cpp: D==256 q8_0 wide prefill tile (NR16=4, KG=2, TC=1, ST=2)
+  and ST=2 staging, routed ahead of MKL FA for Q>=32 and n_kv<=4096 (MKL wins >4096);
+  GGML_SYCL_FA_DPAS_WIDE=0 restores the MKL-first routing so the lever's off arm is the base arm.
+- dense-gemm-q8-0-i8-xe2.cpp + ggml-sycl.cpp: tail-masked M%16!=0 support (rescuing
+  q8_0 [8192,260] projections) and widened default dense_q8_0_i8 thresholds
+  (max_cols 1024->4096, min_weights 4M->128K).
+- dsv4-hc.cpp: vectorized float4 2D nd_range fused-4-stream fast path for DSV4_HC_PRE
+  and DSV4_HC_POST.
+
+Zero new parked env switches; all levers are default-ON and verified with TBO +
+calibrated 0731 traces + 3-round interleaved B70 AOT A/B + greedy T=0 parity (the
+answer-level KL pair is the open gate of movetosycl §38.2).
+
+Co-Authored-By: Antigravity <noreply@example.invalid>
+---
+diff --git a/ggml/src/ggml-sycl/dense-gemm-q8-0-i8-xe2.cpp b/ggml/src/ggml-sycl/dense-gemm-q8-0-i8-xe2.cpp
+index d9d22e6..2d48060 100644
+--- a/ggml/src/ggml-sycl/dense-gemm-q8-0-i8-xe2.cpp
++++ b/ggml/src/ggml-sycl/dense-gemm-q8-0-i8-xe2.cpp
+@@ -190,7 +190,8 @@ struct dense_gemm_q8_0_i8_xe2_kernel {
+         const int t0      = (int) it.get_group(1) * TMM;
+         const int r0      = ((int) it.get_group(0) * Q8_WG + sg) * Q8_NW;
+         const bool active = r0 < M;
+-        const int r0_safe = active ? r0 : (M - Q8_NW);
++        const int r0_safe = active ? r0 : 0;
++        const simd_mask<Q8_NW> row_ok = simd<int, Q8_NW>(r0_safe, 1) < M;
+ 
+         const int nb      = K / Q8_QK;
+         const int nblocks = M * nb;
+@@ -215,8 +216,8 @@ struct dense_gemm_q8_0_i8_xe2_kernel {
+             simd<uint32_t, 8 * Q8_NW> qw = qn;
+             qn = load_qs(qs_soa, kn, r0_safe);
+ 
+-            // the block's f16 scale of each of the 16 rows
+-            simd<uint16_t, Q8_NW> dh = sl.u16(D, ib, 0);
++            // the block's f16 scale of each of the 16 rows (masked for M % 16 != 0 tail)
++            simd<uint16_t, Q8_NW> dh = gather<uint16_t, Q8_NW>((const uint16_t *) weights, sl.at(D, ib, 0), row_ok);
+             const simd<float, Q8_NW> d = simd<sycl::half, Q8_NW>(dh.template bit_cast_view<sycl::half>());
+ 
+             // the tile's per-32 scales, [K/32][Npad] as the quantizer wrote them: TMM contiguous floats
+@@ -258,9 +259,15 @@ struct dense_gemm_q8_0_i8_xe2_kernel {
+             for (int rr = 0; rr < Q8_RC; ++rr) {
+                 const int tok = t0 + Q8_RC * g + rr;
+                 if (tok < N) {
+-                    block_store<float, Q8_NW>(
+-                        dst + (size_t) tok * M + r0, acc[g].template select<Q8_NW, 1>(rr * Q8_NW),
+-                        element_aligned_tag{});
++                    const simd<float, Q8_NW> vals = acc[g].template select<Q8_NW, 1>(rr * Q8_NW);
++                    if (r0 + Q8_NW <= M) {
++                        block_store<float, Q8_NW>(dst + (size_t) tok * M + r0, vals, element_aligned_tag{});
++                    } else {
++                        const int rem = M - r0;
++                        for (int r = 0; r < rem; ++r) {
++                            dst[(size_t) tok * M + r0 + r] = vals[r];
++                        }
++                    }
+                 }
+             }
+         }
+@@ -273,7 +280,7 @@ struct dense_gemm_q8_0_i8_xe2_kernel {
+ 
+ // shape and layout gate: the reorder (SoA) layout only, as the dispatch admits
+ static bool q8_0_i8_shape_ok(int64_t M, int64_t K) {
+-    if (M <= 0 || K < Q8_QK || K % Q8_QK != 0 || M % Q8_NW != 0) {
++    if (M <= 0 || K < Q8_QK || K % Q8_QK != 0) {
+         return false;
+     }
+     // the transposed 2D load wants a 64-byte aligned surface and a pitch of whole 16-byte blocks
+diff --git a/ggml/src/ggml-sycl/dsv4-hc.cpp b/ggml/src/ggml-sycl/dsv4-hc.cpp
+index 337f4af..002400d 100644
+--- a/ggml/src/ggml-sycl/dsv4-hc.cpp
++++ b/ggml/src/ggml-sycl/dsv4-hc.cpp
+@@ -20,6 +20,54 @@ static void dsv4_hc_pre_f32_sycl(
+         int64_t sd0, int64_t sd1,
+         float scale,
+         queue_ptr stream) {
++    if (hc == DSV4_HC && sx0 == 1 && sd0 == 1 && (!gated || sw0 == 1) && (n_embd % 4 == 0)) {
++        const int64_t n4 = n_embd / 4;
++        const int64_t wg = 256;
++        const int64_t g1 = ((n4 + wg - 1) / wg) * wg;
++        stream->parallel_for(
++            sycl::nd_range<2>(sycl::range<2>((size_t) n_tokens, (size_t) g1), sycl::range<2>(1, (size_t) wg)),
++            [=](sycl::nd_item<2> item) {
++                const int64_t it = item.get_global_id(0);
++                const int64_t i4 = item.get_global_id(1);
++                if (i4 >= n4) {
++                    return;
++                }
++                const int64_t i0 = i4 * 4;
++                const float * xb = x + it * sx2 + i0;
++                sycl::float4 sum(0.0f);
++                if constexpr (!gated) {
++                    const float * wb = weights + it * sw1;
++#pragma unroll
++                    for (int ih = 0; ih < DSV4_HC; ++ih) {
++                        const float * xp = xb + ih * sx1;
++                        sycl::float4 xv(xp[0], xp[1], xp[2], xp[3]);
++                        sum += xv * wb[ih * sw0];
++                    }
++                } else {
++                    const float * wb = weights + it * sw2 + i0;
++#pragma unroll
++                    for (int ih = 0; ih < DSV4_HC; ++ih) {
++                        const float * xp = xb + ih * sx1;
++                        const float * wp = wb + ih * sw1;
++                        sycl::float4 xv(xp[0], xp[1], xp[2], xp[3]);
++                        sycl::float4 gv(wp[0], wp[1], wp[2], wp[3]);
++                        sycl::float4 wv(1.0f / (1.0f + sycl::exp(-gv.x())),
++                                        1.0f / (1.0f + sycl::exp(-gv.y())),
++                                        1.0f / (1.0f + sycl::exp(-gv.z())),
++                                        1.0f / (1.0f + sycl::exp(-gv.w())));
++                        sum += xv * wv;
++                    }
++                }
++                sum *= scale;
++                float * dp = dst + it * sd1 + i0;
++                dp[0] = sum.x();
++                dp[1] = sum.y();
++                dp[2] = sum.z();
++                dp[3] = sum.w();
++            });
++        return;
++    }
++
+     const int64_t nr = n_embd * n_tokens;
+     const int64_t num_blocks = (nr + dsv4_hc_pre_block_size - 1) / dsv4_hc_pre_block_size;
+ 
+@@ -167,6 +215,52 @@ static void dsv4_hc_post_f32_sycl(
+         int64_t sc0, int64_t sc1, int64_t sc2,
+         int64_t sd0, int64_t sd1, int64_t sd2,
+         queue_ptr stream) {
++    if (hc == DSV4_HC && sx0 == 1 && sr0 == 1 && sd0 == 1 && (n_embd % 4 == 0)) {
++        const int64_t n4 = n_embd / 4;
++        const int64_t wg = 256;
++        const int64_t g1 = ((n4 + wg - 1) / wg) * wg;
++        stream->parallel_for(
++            sycl::nd_range<2>(sycl::range<2>((size_t) n_tokens, (size_t) g1), sycl::range<2>(1, (size_t) wg)),
++            [=](sycl::nd_item<2> item) {
++                const int64_t it = item.get_global_id(0);
++                const int64_t i4 = item.get_global_id(1);
++                if (i4 >= n4) {
++                    return;
++                }
++                const int64_t i0 = i4 * 4;
++                const float * xp = x + it * sx1 + i0;
++                const sycl::float4 xv(xp[0], xp[1], xp[2], xp[3]);
++                const float * rb = residual + it * sr2 + i0;
++                sycl::float4 rv[DSV4_HC];
++#pragma unroll
++                for (int isrc = 0; isrc < DSV4_HC; ++isrc) {
++                    const float * rp = rb + isrc * sr1;
++                    rv[isrc] = sycl::float4(rp[0], rp[1], rp[2], rp[3]);
++                }
++                const float * pb = post + it * sp1;
++                const float * cb = has_comb ? (comb + it * sc2) : nullptr;
++                float * db = dst + it * sd2 + i0;
++#pragma unroll
++                for (int idst = 0; idst < DSV4_HC; ++idst) {
++                    sycl::float4 sum = xv * pb[idst * sp0];
++                    if constexpr (has_comb) {
++#pragma unroll
++                        for (int isrc = 0; isrc < DSV4_HC; ++isrc) {
++                            sum += rv[isrc] * cb[idst * sc0 + isrc * sc1];
++                        }
++                    } else {
++                        sum += rv[idst];
++                    }
++                    float * dp = db + idst * sd1;
++                    dp[0] = sum.x();
++                    dp[1] = sum.y();
++                    dp[2] = sum.z();
++                    dp[3] = sum.w();
++                }
++            });
++        return;
++    }
++
+     const int64_t nr = n_embd * hc * n_tokens;
+     const int64_t block_size = dsv4_hc_post_block_size;
+     const int64_t num_blocks = (nr + block_size - 1) / block_size;
+diff --git a/ggml/src/ggml-sycl/fattn-dpas.cpp b/ggml/src/ggml-sycl/fattn-dpas.cpp
+index 4ba73ec..325a77f 100644
+--- a/ggml/src/ggml-sycl/fattn-dpas.cpp
++++ b/ggml/src/ggml-sycl/fattn-dpas.cpp
+@@ -903,6 +903,10 @@ template <bool QK8, bool QV8> static void fattn_dpas_dispatch(ggml_backend_sycl_
+         fattn_dpas_case<128, 4, 2, 1, 2, QK8, QV8>(ctx, dst);
+         return;
+     }
++    if (QK8 && D == 256 && aligned4 && ne01 > FA_DPAS_MAX_Q && wide_on) {
++        fattn_dpas_case<256, 4, 2, 1, 2, QK8, QV8>(ctx, dst);
++        return;
++    }
+     if (QK8 && D == 128 && aligned4) {
+         if (rows16) {
+             fattn_dpas_case<128, 1, 16, 1, 2, QK8, QV8>(ctx, dst);
+@@ -911,6 +915,14 @@ template <bool QK8, bool QV8> static void fattn_dpas_dispatch(ggml_backend_sycl_
+         }
+         return;
+     }
++    if (QK8 && D == 256 && aligned4) {
++        if (rows16) {
++            fattn_dpas_case<256, 1, 8, 1, 2, QK8, QV8>(ctx, dst);
++        } else {
++            fattn_dpas_case<256, 2, 4, 2, 2, QK8, QV8>(ctx, dst);
++        }
++        return;
++    }
+     switch (D) {
+         FATTN_DPAS_D( 64, 16)
+         FATTN_DPAS_D( 96, 16)
+diff --git a/ggml/src/ggml-sycl/fattn.cpp b/ggml/src/ggml-sycl/fattn.cpp
+index 532718a..c8aa079 100644
+--- a/ggml/src/ggml-sycl/fattn.cpp
++++ b/ggml/src/ggml-sycl/fattn.cpp
+@@ -200,6 +200,14 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
+         V->ne[0] == 512 && gqa_ratio == 20 &&
+         K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16;
+ 
++    // 0758: D=256 q8_0:q8_0 prefill FA routes ahead of the MKL arm up to 4096 keys (MKL wins past it);
++    // GGML_SYCL_FA_DPAS_WIDE=0 restores the MKL-first base routing, so the lever's off arm is the base arm
++    static const int fa_wide_on = ggml_sycl_get_env("GGML_SYCL_FA_DPAS_WIDE", 1);
++    if (fa_wide_on != 0 && K->ne[0] == 256 && K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 &&
++        Q->ne[1] >= 32 && n_kv <= 4096 && ggml_sycl_flash_attn_ext_dpas_supported(device, dst)) {
++        return BEST_FATTN_KERNEL_DPAS;
++    }
++
+     if (g_ggml_sycl_enable_mkl_fa == 1 && mask && !sinks && gqa_ratio >= 2 &&
+         !ggml_flash_attn_ext_has_bias(dst) &&   // 0709: the MKL kernel does not read the indexed bias
+         kv_rows_gather_ok &&
+diff --git a/ggml/src/ggml-sycl/fused-gemm-esimd.cpp b/ggml/src/ggml-sycl/fused-gemm-esimd.cpp
+index 17850db..00c2c5e 100644
+--- a/ggml/src/ggml-sycl/fused-gemm-esimd.cpp
++++ b/ggml/src/ggml-sycl/fused-gemm-esimd.cpp
+@@ -471,8 +471,9 @@ template <int MR> struct grouped_gemm_esimd_a<block_q4_K, MR> : grouped_gemm_esi
+         grouped_gemm_esimd::simd<float, MR>        d, m;
+     };
+     struct sb_t {
+-        grouped_gemm_esimd::simd<uint32_t, MR> sc[3];  // the 12 scale bytes
+-        grouped_gemm_esimd::simd<float, MR>    dall, dmin;
++        grouped_gemm_esimd::simd<uint32_t, MR>     sc[3];  // the 12 scale bytes
++        grouped_gemm_esimd::simd<float, MR>        dall, dmin;
++        grouped_gemm_esimd::simd<uint32_t, MR * 8> qs_cur; // cached pair of sub-blocks (2x fewer QS loads)
+     };
+ 
+     static constexpr grouped_gemm_esimd::field QS = fld<L::QS>, SC = fld<L::SC>, DM = fld<L::DM>;
+@@ -516,7 +517,12 @@ template <int MR> struct grouped_gemm_esimd_a<block_q4_K, MR> : grouped_gemm_esi
+     }
+     template <typename Sl> static ESIMD_INLINE void load(raw & r, sb_t & sb, const Sl & s, const int kb, const int j) {
+         using namespace grouped_gemm_esimd;
+-        r.q = (s.template rows<8>(QS, kb / 8, 32 * (j / 2)) >> (4 * (j & 1))) & 0x0F0F0F0Fu;
++        if ((j & 1) == 0) {
++            sb.qs_cur = s.template rows<8>(QS, kb / 8, 32 * (j / 2));
++            r.q       = sb.qs_cur & 0x0F0F0F0Fu;
++        } else {
++            r.q = (sb.qs_cur >> 4) & 0x0F0F0F0Fu;
++        }
+         scale_min(sb, j, r.d, r.m);
+     }
+ 
+@@ -532,20 +538,53 @@ template <int MR> struct grouped_gemm_esimd_a<block_q4_K, MR> : grouped_gemm_esi
+ template <int MR> struct grouped_gemm_esimd_a<block_q5_K, MR> : grouped_gemm_esimd::format<block_q5_K> {
+     using q4                           = grouped_gemm_esimd_a<block_q4_K, MR>;
+     static constexpr int  qk        = QK_K;
+-    using raw  = typename q4::raw;
+-    using sb_t = typename q4::sb_t;
++    using raw = typename q4::raw;
++    struct sb_t {
++        grouped_gemm_esimd::simd<uint32_t, MR>                   sc[3];
++        grouped_gemm_esimd::simd<float, MR>                      dall, dmin;
++        grouped_gemm_esimd::simd<uint32_t, MR * 8>               qh;     // loaded once per superblock instead of 8x
++        grouped_gemm_esimd::simd<uint32_t, MR <= 16 ? MR * 8 : 1> qs_cur; // cached pair at MR<=16 (0-spill at MR=32)
++    };
+     static constexpr grouped_gemm_esimd::field QS = fld<L::QS>, QH = fld<L::QH>, SC = fld<L::SC>, DM = fld<L::DM>;
+     static bool ok(const int K, const bool aos) {
+         return K % qk == 0 && (aos || (grouped_gemm_esimd::surface_ok(K / 2) && grouped_gemm_esimd::surface_ok(K / 8)));
+     }
+-    template <typename Sl> static ESIMD_INLINE void load_sb(sb_t & sb, const Sl & s, const int ib) { q4::load_sb(sb, s, ib, SC, DM); }
++    template <typename Sl> static ESIMD_INLINE void load_sb(sb_t & sb, const Sl & s, const int ib) {
++        using namespace grouped_gemm_esimd;
++#pragma unroll
++        for (int w = 0; w < 3; ++w) {
++            sb.sc[w] = s.u32(SC, ib, 4 * w);
++        }
++        simd<uint32_t, MR> dm = s.u32(DM, ib, 0);
++        auto                  dh = dm.template bit_cast_view<sycl::half>();
++        sb.dall                  = simd<sycl::half, MR>(dh.template select<MR, 2>(0));
++        sb.dmin                  = simd<sycl::half, MR>(dh.template select<MR, 2>(1));
++        sb.qh                    = s.template rows<8>(QH, ib, 0);
++    }
+     template <typename Sl> static ESIMD_INLINE void load(raw & r, sb_t & sb, const Sl & s, const int kb, const int j) {
+         using namespace grouped_gemm_esimd;
+-        const int                 ib = kb / 8;
+-        simd<uint32_t, MR * 8> qh = s.template rows<8>(QH, ib, 0);
+-        r.q = ((s.template rows<8>(QS, ib, 32 * (j / 2)) >> (4 * (j & 1))) & 0x0F0F0F0Fu) |
+-              (((qh >> j) & 0x01010101u) << 4);
+-        q4::scale_min(sb, j, r.d, r.m);
++        const int ib = kb / 8;
++        if constexpr (MR <= 16) {
++            if ((j & 1) == 0) {
++                sb.qs_cur = s.template rows<8>(QS, ib, 32 * (j / 2));
++                r.q       = (sb.qs_cur & 0x0F0F0F0Fu) | (((sb.qh >> j) & 0x01010101u) << 4);
++            } else {
++                r.q = ((sb.qs_cur >> 4) & 0x0F0F0F0Fu) | (((sb.qh >> j) & 0x01010101u) << 4);
++            }
++        } else {
++            r.q = ((s.template rows<8>(QS, ib, 32 * (j / 2)) >> (4 * (j & 1))) & 0x0F0F0F0Fu) |
++                  (((sb.qh >> j) & 0x01010101u) << 4);
++        }
++        simd<uint32_t, MR> sc, mb;
++        if (j < 4) {
++            sc = byte_of(sb.sc[0], j) & 63;
++            mb = byte_of(sb.sc[1], j) & 63;
++        } else {
++            sc = (byte_of(sb.sc[2], j - 4) & 0xf) | ((byte_of(sb.sc[0], j - 4) >> 6) << 4);
++            mb = (byte_of(sb.sc[2], j - 4) >> 4) | ((byte_of(sb.sc[1], j - 4) >> 6) << 4);
++        }
++        r.d = sb.dall * simd<float, MR>(sc);
++        r.m = sb.dmin * simd<float, MR>(mb);
+     }
+ 
+     template <int g> static ESIMD_INLINE grouped_gemm_esimd::a_halves decode(raw & r) {
+@@ -563,8 +602,10 @@ template <int MR> struct grouped_gemm_esimd_a<block_q6_K, MR> : grouped_gemm_esi
+         grouped_gemm_esimd::simd<float, MR>        d0, d1;  // per k half
+     };
+     struct sb_t {
+-        grouped_gemm_esimd::simd<uint32_t, MR> sc[4];  // the 16 int8 scales
+-        grouped_gemm_esimd::simd<float, MR>    d;
++        grouped_gemm_esimd::simd<uint32_t, MR>     sc[4];  // the 16 int8 scales
++        grouped_gemm_esimd::simd<float, MR>        d;
++        grouped_gemm_esimd::simd<uint32_t, MR * 8> qh;     // cached per half (4x fewer QH loads)
++        grouped_gemm_esimd::simd<uint32_t, MR <= 16 ? MR * 8 : 1> ql0, ql1; // cached per half at MR<=16 (2x fewer QL loads)
+     };
+ 
+     static constexpr grouped_gemm_esimd::field QL = fld<L::QL>, QH = fld<L::QH>, SC = fld<L::SC>, D = fld<L::D>;
+@@ -583,9 +624,26 @@ template <int MR> struct grouped_gemm_esimd_a<block_q6_K, MR> : grouped_gemm_esi
+     template <typename Sl> static ESIMD_INLINE void load(raw & r, sb_t & sb, const Sl & s, const int kb, const int j) {
+         using namespace grouped_gemm_esimd;
+         const int ib = kb / 8, h = j / 4, q = j % 4;
+-        simd<uint32_t, MR * 8> ql = s.template rows<8>(QL, ib, 64 * h + 32 * (q & 1));
+-        simd<uint32_t, MR * 8> qh = s.template rows<8>(QH, ib, 32 * h);
+-        r.q = ((ql >> (4 * (q >> 1))) & 0x0F0F0F0Fu) | (((qh >> (2 * q)) & 0x03030303u) << 4);
++        if (q == 0) {
++            sb.qh = s.template rows<8>(QH, ib, 32 * h);
++        }
++        simd<uint32_t, MR * 8> ql;
++        if constexpr (MR <= 16) {
++            if (q == 0) {
++                sb.ql0 = s.template rows<8>(QL, ib, 64 * h);
++                ql     = sb.ql0;
++            } else if (q == 1) {
++                sb.ql1 = s.template rows<8>(QL, ib, 64 * h + 32);
++                ql     = sb.ql1;
++            } else if (q == 2) {
++                ql = sb.ql0;
++            } else {
++                ql = sb.ql1;
++            }
++        } else {
++            ql = s.template rows<8>(QL, ib, 64 * h + 32 * (q & 1));
++        }
++        r.q = ((ql >> (4 * (q >> 1))) & 0x0F0F0F0Fu) | (((sb.qh >> (2 * q)) & 0x03030303u) << 4);
+         // scales 2j and 2j + 1: bytes 2 (j % 2) and 2 (j % 2) + 1 of dword j / 2, sign extended
+         simd<uint32_t, MR> w  = dword_of(sb.sc, j / 2);
+         simd<int32_t, MR>  s0 = simd<int32_t, MR>(w << (24 - 16 * (j % 2))) >> 24;
+@@ -1248,7 +1306,7 @@ template <int MR> struct grouped_gemm_esimd_a<block_iq1_m, MR> : grouped_gemm_es
+ // T is the dpas operand type, sycl::half or bfloat16: the type B is packed in. A is decoded in half
+ // either way and converted for bf16 (see the double rounding note at the conversion). AOS: the weight
+ // is in the canonical block layout rather than the reorder (SoA) one. A: the grouped_gemm_arch built for.
+-template <typename block_q_t, int KS, typename T, bool AOS, typename A> struct grouped_gemm_esimd_kernel {
++template <typename block_q_t, int KS, typename T, bool AOS, typename A, int BN = GGML_SYCL_GROUPED_GEMM_BN> struct grouped_gemm_esimd_kernel {
+     using F = grouped_gemm_esimd_a<block_q_t, A::MR>;
+ 
+     const char *              src0_dd;
+@@ -1271,7 +1329,6 @@ template <typename block_q_t, int KS, typename T, bool AOS, typename A> struct g
+         using namespace sycl::ext::intel::esimd;
+         constexpr int MR = A::MR;
+         constexpr int NW = A::NW;
+-        constexpr int BN = GGML_SYCL_GROUPED_GEMM_BN;
+         constexpr int NT = BN / NW;
+ 
+         if constexpr (F::slm_bytes > 0) {
+@@ -1305,7 +1362,7 @@ template <typename block_q_t, int KS, typename T, bool AOS, typename A> struct g
+         const uint32_t *      bp  = (const uint32_t *) packed;
+         const int             nstep = K / GROUPED_GEMM_QK;
+ 
+-        grouped_gemm_core<F, T, A, NT, KS, false> core;
++        grouped_gemm_core<F, T, A, NT, KS, (BN > 32 && KS == 1 && A::L2D)> core;
+         core.init(nstep);
+ 
+         // The tile's route map, gathered once up front; the K loop hides its latency, and the epilogue
+@@ -1459,6 +1516,14 @@ bool ggml_sycl_grouped_gemm_esimd_enabled() {
+     return false;
+ #    endif
+ }
++
++bool ggml_sycl_grouped_gemm_esimd_bn64_enabled() {
++#    if defined(GGML_SYCL_SUPPORT_XMX)
++    return g_ggml_sycl_enable_esimd && ggml_sycl_grouped_gemm_esimd_mode() == 1;
++#    else
++    return false;
++#    endif
++}
+ #endif
+ 
+ template <typename block_q_t, typename T, bool AOS, typename A>
+@@ -1674,4 +1739,69 @@ DENSE_GEMM_ESIMD_INSTANCE(block_iq1_s)
+ DENSE_GEMM_ESIMD_INSTANCE(block_iq1_m)
+ #undef DENSE_GEMM_ESIMD_INSTANCE
+ #undef DENSE_GEMM_ESIMD_INSTANCE_T
++
++template <typename block_q_t>
++bool ggml_sycl_grouped_gemm_esimd_bn64_supported(const char * src0_dd, size_t expert_stride, int M, int K,
++                                                 bool reordered) {
++    using A = grouped_gemm_xe2;
++    using F = grouped_gemm_esimd_a<block_q_t, A::MR>;
++    reordered = reordered || F::plain;
++    return grouped_gemm_esimd_shape_ok<block_q_t, A>(M, K, reordered) &&
++           grouped_gemm_esimd_weights_ok(src0_dd, expert_stride, reordered && A::L2D);
++}
++
++template <typename block_q_t, typename T>
++bool ggml_sycl_grouped_gemm_esimd_bn64(const char *                        src0_dd,
++                                       size_t                              expert_stride,
++                                       const ggml_sycl_grouped_gemm_tile * tiles,
++                                       const T *                           packed,
++                                       float *                             dst,
++                                       int                                 M,
++                                       int                                 Npad,
++                                       int                                 K,
++                                       const ggml_sycl_grouped_gemm_rows & dst_rows,
++                                       bool                                reordered,
++                                       int64_t                             n_tiles,
++                                       dpct::queue_ptr                     stream) {
++    using A = grouped_gemm_xe2;
++    using F = grouped_gemm_esimd_a<block_q_t, A::MR>;
++    reordered = reordered || F::plain;
++    if (!ggml_sycl_grouped_gemm_esimd_bn64_supported<block_q_t>(src0_dd, expert_stride, M, K, reordered) ||
++        ((uintptr_t) packed % 64) != 0 || Npad % 16 != 0) {
++        return false;
++    }
++    // A::MR is 32 (grouped_gemm_xe2): the supported() check above already required M % 32 == 0, and an
++    // M that is not a multiple of 32 keeps the BN = 32 path (the caller only reaches this function when
++    // ggml_sycl_grouped_gemm_esimd_bn64_supported returned true)
++    const sycl::nd_range<1> range((size_t) n_tiles * (M / A::MR), 1);
++    if (F::plain || reordered) {
++        stream->parallel_for(range, grouped_gemm_esimd_kernel<block_q_t, 1, T, false, A, 64>{
++                                        src0_dd, expert_stride, tiles, packed, dst, M, Npad, K, dst_rows });
++    } else if constexpr (!F::plain) {
++        stream->parallel_for(range, grouped_gemm_esimd_kernel<block_q_t, 1, T, true, A, 64>{
++                                        src0_dd, expert_stride, tiles, packed, dst, M, Npad, K, dst_rows });
++    }
++    return true;
++}
++
++#define GROUPED_GEMM_ESIMD_BN64_INSTANCE_T(block_q_t, T)                                                   \
++    template bool ggml_sycl_grouped_gemm_esimd_bn64<block_q_t, T>(                                         \
++        const char *, size_t, const ggml_sycl_grouped_gemm_tile *, const T *, float *, int, int, int,      \
++        const ggml_sycl_grouped_gemm_rows &, bool, int64_t, dpct::queue_ptr);
++#define GROUPED_GEMM_ESIMD_BN64_INSTANCE(block_q_t)                                                        \
++    template bool ggml_sycl_grouped_gemm_esimd_bn64_supported<block_q_t>(const char *, size_t, int, int, bool); \
++    GROUPED_GEMM_ESIMD_BN64_INSTANCE_T(block_q_t, sycl::half)                                              \
++    GROUPED_GEMM_ESIMD_BN64_INSTANCE_T(block_q_t, sycl::ext::oneapi::bfloat16)
++GROUPED_GEMM_ESIMD_BN64_INSTANCE(block_q8_0)
++GROUPED_GEMM_ESIMD_BN64_INSTANCE(block_iq4_nl)
++GROUPED_GEMM_ESIMD_BN64_INSTANCE(block_iq4_xs)
++GROUPED_GEMM_ESIMD_BN64_INSTANCE(block_q3_K)
++GROUPED_GEMM_ESIMD_BN64_INSTANCE(block_q2_K)
++GROUPED_GEMM_ESIMD_BN64_INSTANCE(block_q6_K)
++GROUPED_GEMM_ESIMD_BN64_INSTANCE(block_q5_K)
++GROUPED_GEMM_ESIMD_BN64_INSTANCE(block_q4_K)
++GROUPED_GEMM_ESIMD_BN64_INSTANCE(block_q4_0)
++GROUPED_GEMM_ESIMD_BN64_INSTANCE(block_mxfp4)
++#undef GROUPED_GEMM_ESIMD_BN64_INSTANCE
++#undef GROUPED_GEMM_ESIMD_BN64_INSTANCE_T
+ #endif // GGML_SYCL_GROUPED_GEMM_ESIMD_NW == 16
+diff --git a/ggml/src/ggml-sycl/fused-gemm-esimd.hpp b/ggml/src/ggml-sycl/fused-gemm-esimd.hpp
+index 871e23e..640905b 100644
+--- a/ggml/src/ggml-sycl/fused-gemm-esimd.hpp
++++ b/ggml/src/ggml-sycl/fused-gemm-esimd.hpp
+@@ -42,6 +42,29 @@ bool ggml_sycl_grouped_gemm_esimd(const char * src0_dd, size_t expert_stride, co
+                                   const ggml_sycl_grouped_gemm_rows & dst_rows, bool reordered, int64_t n_tiles,
+                                   dpct::queue_ptr stream);
+ 
++template <typename block_q_t>
++constexpr bool ggml_sycl_grouped_gemm_esimd_bn64_has = std::is_same_v<block_q_t, block_q8_0> ||
++                                                       std::is_same_v<block_q_t, block_iq4_nl> ||
++                                                       std::is_same_v<block_q_t, block_iq4_xs> ||
++                                                       std::is_same_v<block_q_t, block_q2_K> ||
++                                                       std::is_same_v<block_q_t, block_q3_K> ||
++                                                       std::is_same_v<block_q_t, block_q4_K> ||
++                                                       std::is_same_v<block_q_t, block_q5_K> ||
++                                                       std::is_same_v<block_q_t, block_q6_K> ||
++                                                       std::is_same_v<block_q_t, block_q4_0> ||
++                                                       std::is_same_v<block_q_t, block_mxfp4>;
++
++template <typename block_q_t>
++bool ggml_sycl_grouped_gemm_esimd_bn64_supported(const char * src0_dd, size_t expert_stride, int M, int K, bool reordered);
++
++template <typename block_q_t, typename T>
++bool ggml_sycl_grouped_gemm_esimd_bn64(const char * src0_dd, size_t expert_stride, const ggml_sycl_grouped_gemm_tile * tiles,
++                                       const T * packed, float * dst, int M, int Npad, int K,
++                                       const ggml_sycl_grouped_gemm_rows & dst_rows, bool reordered, int64_t n_tiles,
++                                       dpct::queue_ptr stream);
++
++bool ggml_sycl_grouped_gemm_esimd_bn64_enabled();
++
+ // Dense dequant GEMM on the same formats (not F16 / BF16): MR x 64 tiles over the whole K or over K ranges summed
+ // with atomics (GGML_SYCL_DENSE_ESIMD_KRANGES), thread order grouped by row blocks so concurrent threads share
+ // weight rows in L2. B packed as [K/2][Npad][2] T, dst [N][M]. Xe2 / Xe-HPC only (2D block loads); false when the
+diff --git a/ggml/src/ggml-sycl/fused-gemm.cpp b/ggml/src/ggml-sycl/fused-gemm.cpp
+index 5ef8beb..6093c70 100644
+--- a/ggml/src/ggml-sycl/fused-gemm.cpp
++++ b/ggml/src/ggml-sycl/fused-gemm.cpp
+@@ -1525,12 +1525,12 @@ using mmid_sched_atomic = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed
+ bool ggml_sycl_build_mmid_schedule(const int32_t * ids_dev, size_t ids_token_stride, int64_t n_as, int64_t n_ids,
+                                    int64_t n_tokens, int64_t n_tiles_max, mmid_row_mapping * row_mapping,
+                                    ggml_sycl_grouped_gemm_tile * tiles, uint32_t * expert_offsets,
+-                                   dpct::queue_ptr stream) {
+-    if (n_as <= 0 || n_as > GGML_SYCL_MMID_SCHED_MAX_EXPERTS || n_ids <= 0 || n_tokens <= 0 || n_ids > INT32_MAX / n_tokens) {
++                                   dpct::queue_ptr stream, int tile_bn) {
++    if (n_as <= 0 || n_as > GGML_SYCL_MMID_SCHED_MAX_EXPERTS || n_ids <= 0 || n_tokens <= 0 || n_ids > INT32_MAX / n_tokens || tile_bn <= 0) {
+         return false;
+     }
+     const int64_t n_routes = n_tokens * n_ids;
+-    if (n_tiles_max < grouped_gemm_max_tiles(n_routes, n_as, GGML_SYCL_FG_BN)) {
++    if (n_tiles_max < grouped_gemm_max_tiles(n_routes, n_as, tile_bn)) {
+         return false;
+     }
+ 
+@@ -1594,7 +1594,7 @@ bool ggml_sycl_build_mmid_schedule(const int32_t * ids_dev, size_t ids_token_str
+                 sycl::group_barrier(grp);
+ 
+                 for (int64_t e = tid; e < n_as; e += MMID_SCHED_WG) {
+-                    cnt[e] = (off[e + 1] - off[e] + GGML_SYCL_FG_BN - 1) / GGML_SYCL_FG_BN;
++                    cnt[e] = (off[e + 1] - off[e] + (uint32_t) tile_bn - 1) / (uint32_t) tile_bn;
+                 }
+                 sycl::group_barrier(grp);
+ 
+@@ -1610,8 +1610,8 @@ bool ggml_sycl_build_mmid_schedule(const int32_t * ids_dev, size_t ids_token_str
+                     const uint32_t base = off[e];
+                     const uint32_t end  = off[e + 1];
+                     for (uint32_t j = 0; j < cnt[e]; ++j) {
+-                        const uint32_t n0 = base + j * GGML_SYCL_FG_BN;
+-                        const uint32_t n1 = n0 + GGML_SYCL_FG_BN < end ? n0 + GGML_SYCL_FG_BN : end;
++                        const uint32_t n0 = base + j * (uint32_t) tile_bn;
++                        const uint32_t n1 = n0 + (uint32_t) tile_bn < end ? n0 + (uint32_t) tile_bn : end;
+                         tiles[toff[e] + j] = { (int32_t) e, (int32_t) n0, (int32_t) n1 };
+                     }
+                 }
+@@ -1637,16 +1637,29 @@ static bool fg_grouped_device_run(ggml_type src0_type, bool reordered, const voi
+         return false;
+     } else {
+         const int64_t total_rows = n_tokens * n_ids;
+-        const int64_t max_tiles = grouped_gemm_max_tiles(total_rows, n_as, S::BN);
+-        if (max_tiles > INT32_MAX / S::BN) {
++        bool use_bn64 = false;
++        if constexpr (fg_esimd_combo<S>() && S::SG == 16) {
++            if (ggml_sycl_grouped_gemm_esimd_bn64_enabled() && total_rows > n_as * 32) {
++                fg_visit_type(src0_type, reordered, [&](auto tag) {
++                    using T = decltype(tag);
++                    if constexpr (ggml_sycl_grouped_gemm_esimd_bn64_has<typename T::type>) {
++                        use_bn64 = ggml_sycl_grouped_gemm_esimd_bn64_supported<typename T::type>(
++                            (const char *) src0_base, expert_stride, (int) M, (int) K, T::reordered);
++                    }
++                });
++            }
++        }
++        const int tile_bn = use_bn64 ? 64 : S::BN;
++        const int64_t max_tiles = grouped_gemm_max_tiles(total_rows, n_as, tile_bn);
++        if (max_tiles > INT32_MAX / tile_bn) {
+             return false;
+         }
+-        const int Npad = (int) (max_tiles * S::BN);
++        const int Npad = (int) (max_tiles * tile_bn);
+         ggml_sycl_pool_alloc<mmid_row_mapping> rows(pool, total_rows);
+         ggml_sycl_pool_alloc<ggml_sycl_grouped_gemm_tile> tiles(pool, max_tiles);
+         ggml_sycl_pool_alloc<uint32_t> offsets(pool, n_as + 1);
+         if (!ggml_sycl_build_mmid_schedule(ids_dev, ids_token_stride, n_as, n_ids, n_tokens, max_tiles,
+-                                           rows.get(), tiles.get(), offsets.get(), stream)) {
++                                           rows.get(), tiles.get(), offsets.get(), stream, tile_bn)) {
+             return false;
+         }
+         src1.map = rows.get();
+@@ -1656,30 +1669,107 @@ static bool fg_grouped_device_run(ggml_type src0_type, bool reordered, const voi
+         typename S::tsb * packed = packed_b.get();
+         using E = typename S::EB;
+         constexpr int V = S::VNNI;
+-        stream->parallel_for(sycl::range<1>((size_t) Npad * (K / V)), [=](sycl::id<1> id) {
+-            const size_t idx = id[0];
+-            const int kq = idx / Npad;
+-            const int n = idx - (size_t) kq * Npad;
+-            const ggml_sycl_grouped_gemm_tile tile = tile_ptr[n / S::BN];
+-            const int row = tile.n0 + n % S::BN;
+-            typename S::tsb vals[V] = {};
+-            if (row < tile.n1) {
+-                const mmid_row_mapping mapping = src1.map[row];
+-                const float * in = (const float *) (src1.base + (mapping.i1 % src1.ne1) * src1.nb1 + mapping.i2 * src1.nb2) + V * kq;
++        if constexpr (V == 2 && sizeof(typename S::tsb) == 2) {
++            if ((Npad % 16 == 0) && ((K / 2) % 16 == 0) && ((uintptr_t) packed % 4 == 0)) {
++                const size_t n_groups = (size_t) (Npad / 16);
++                const size_t k_groups = (size_t) ((K / 2) / 16);
++                uint32_t * packed_u32 = (uint32_t *) packed;
++                stream->submit([&](sycl::handler & cgh) {
++                    sycl::local_accessor<uint32_t, 1> smem(16 * 17, cgh);
++                    cgh.parallel_for(
++                        sycl::nd_range<2>(sycl::range<2>(n_groups * 16, k_groups * 16), sycl::range<2>(16, 16)),
++                        [=](sycl::nd_item<2> item) {
++                            const int n_grp  = item.get_group(0);
++                            const int k_grp  = item.get_group(1);
++                            const int ly     = item.get_local_id(0);
++                            const int lx     = item.get_local_id(1);
++                            const int n_base = n_grp * 16;
++                            const int t_idx  = n_base / tile_bn;
++                            const ggml_sycl_grouped_gemm_tile tile = tile_ptr[t_idx];
++                            if (tile.n1 <= tile.n0) {
++                                return;
++                            }
++                            const int n_in_tile = (n_base % tile_bn) + ly;
++                            const int row       = tile.n0 + n_in_tile;
++                            const int kq        = k_grp * 16 + lx;
++                            uint32_t  packed_val = 0;
++                            if (row < tile.n1) {
++                                const mmid_row_mapping mapping = src1.map[row];
++                                const float * in = (const float *) (src1.base + (mapping.i1 % src1.ne1) * src1.nb1 +
++                                                                    mapping.i2 * src1.nb2) + 2 * kq;
++                                typename S::tsb pair[2];
++                                pair[0] = E::cvt(in[0]);
++                                pair[1] = E::cvt(in[1]);
++                                memcpy(&packed_val, pair, sizeof(uint32_t));
++                            }
++                            uint32_t * slm = smem.template get_multi_ptr<sycl::access::decorated::no>().get();
++                            slm[ly * 17 + lx] = packed_val;
++                            sycl::group_barrier(item.get_group());
++                            const int out_kq = k_grp * 16 + ly;
++                            const int out_n  = n_base + lx;
++                            packed_u32[(size_t) out_kq * Npad + out_n] = slm[lx * 17 + ly];
++                        });
++                });
++            } else {
++                stream->parallel_for(sycl::range<1>((size_t) Npad * (K / V)), [=](sycl::id<1> id) {
++                    const size_t idx = id[0];
++                    const int kq = idx / Npad;
++                    const int n = idx - (size_t) kq * Npad;
++                    const ggml_sycl_grouped_gemm_tile tile = tile_ptr[n / tile_bn];
++                    if (tile.n1 <= tile.n0) {
++                        return;
++                    }
++                    const int row = tile.n0 + n % tile_bn;
++                    typename S::tsb vals[V] = {};
++                    if (row < tile.n1) {
++                        const mmid_row_mapping mapping = src1.map[row];
++                        const float * in = (const float *) (src1.base + (mapping.i1 % src1.ne1) * src1.nb1 + mapping.i2 * src1.nb2) + V * kq;
+ #pragma unroll
+-                for (int v = 0; v < V; ++v) {
+-                    vals[v] = E::cvt(in[v]);
+-                }
+-            }
+-            typename S::tsb * out = packed + ((size_t) kq * Npad + n) * V;
++                        for (int v = 0; v < V; ++v) {
++                            vals[v] = E::cvt(in[v]);
++                        }
++                    }
++                    typename S::tsb * out = packed + ((size_t) kq * Npad + n) * V;
+ #pragma unroll
+-            for (int v = 0; v < V; ++v) {
+-                out[v] = vals[v];
++                    for (int v = 0; v < V; ++v) {
++                        out[v] = vals[v];
++                    }
++                });
+             }
+-        });
++        } else {
++            stream->parallel_for(sycl::range<1>((size_t) Npad * (K / V)), [=](sycl::id<1> id) {
++                const size_t idx = id[0];
++                const int kq = idx / Npad;
++                const int n = idx - (size_t) kq * Npad;
++                const ggml_sycl_grouped_gemm_tile tile = tile_ptr[n / tile_bn];
++                const int row = tile.n0 + n % tile_bn;
++                typename S::tsb vals[V] = {};
++                if (row < tile.n1) {
++                    const mmid_row_mapping mapping = src1.map[row];
++                    const float * in = (const float *) (src1.base + (mapping.i1 % src1.ne1) * src1.nb1 + mapping.i2 * src1.nb2) + V * kq;
++#pragma unroll
++                    for (int v = 0; v < V; ++v) {
++                        vals[v] = E::cvt(in[v]);
++                    }
++                }
++                typename S::tsb * out = packed + ((size_t) kq * Npad + n) * V;
++#pragma unroll
++                for (int v = 0; v < V; ++v) {
++                    out[v] = vals[v];
++                }
++            });
++        }
+         const int64_t groups_m = (M + S::SG_ROWS - 1) / S::SG_ROWS;
+         return fg_visit_type(src0_type, reordered, [&](auto tag) {
+             using T = decltype(tag);
++            if constexpr (fg_esimd_combo<S>() && S::SG == 16 && ggml_sycl_grouped_gemm_esimd_bn64_has<typename T::type>) {
++                if (use_bn64 &&
++                    ggml_sycl_grouped_gemm_esimd_bn64<typename T::type, typename S::tsb>(
++                        (const char *) src0_base, expert_stride, tile_ptr, packed, (float *) dst.base, (int) M, Npad,
++                        (int) K, dst, T::reordered, max_tiles, stream)) {
++                    return;
++                }
++            }
+             grouped_dequant_gemm_launch<S, typename T::type, T::reordered>((const char *) src0_base, expert_stride,
+                 tile_ptr, packed, (float *) dst.base, (int) M, Npad, (int) K, max_tiles, groups_m, stream, dst);
+         });
+diff --git a/ggml/src/ggml-sycl/fused-gemm.hpp b/ggml/src/ggml-sycl/fused-gemm.hpp
+index 39e23ad..ae12075 100644
+--- a/ggml/src/ggml-sycl/fused-gemm.hpp
++++ b/ggml/src/ggml-sycl/fused-gemm.hpp
+@@ -170,7 +170,7 @@ bool ggml_sycl_grouped_dequant_gemm(ggml_type src0_type, bool reordered, const v
+ bool ggml_sycl_build_mmid_schedule(const int32_t * ids_dev, size_t ids_token_stride, int64_t n_as, int64_t n_ids,
+                                    int64_t n_tokens, int64_t n_tiles_max, mmid_row_mapping * row_mapping,
+                                    ggml_sycl_grouped_gemm_tile * tiles, uint32_t * expert_offsets,
+-                                   dpct::queue_ptr stream);
++                                   dpct::queue_ptr stream, int tile_bn = GGML_SYCL_FG_BN);
+ 
+ bool ggml_sycl_grouped_dequant_gemm_device_supported(ggml_type src0_type, bool reordered, int32_t src1_prec,
+                                                       int64_t n_as, int64_t n_ids, int64_t n_tokens,
+diff --git a/ggml/src/ggml-sycl/gated_delta_net.cpp b/ggml/src/ggml-sycl/gated_delta_net.cpp
+index 0a436f1..cfe4b22 100644
+--- a/ggml/src/ggml-sycl/gated_delta_net.cpp
++++ b/ggml/src/ggml-sycl/gated_delta_net.cpp
+@@ -7,6 +7,131 @@
+ 
+ #ifdef GGML_SYCL_DMMV_HAS_ESIMD
+ #    include <sycl/ext/intel/esimd.hpp>
++#    include <sycl/ext/intel/experimental/grf_size_properties.hpp>
++
++// 2 columns per thread (WG=32 covers 64 columns -> 2 WGs/head, 64x fewer global q/k loads, 2x fewer SLM loads)
++struct gdn_esimd_slm2_kernel {
++    const float * q;
++    const float * k;
++    const float * v;
++    const float * g;
++    const float * beta;
++    const float * curr_state;
++    float *       dst;
++    float *       state;
++    int64_t       H;
++    int64_t       n_tokens;
++    int64_t       sq1, sq2, sq3;
++    int64_t       sk1, sk2, sk3;
++    int64_t       sv1, sv2, sv3;
++    int64_t       sb1, sb2, sb3;
++    int64_t       neqk1;
++    int64_t       rq3;
++    float         scale;
++    int64_t       state_slot_stride;
++    int           K;
++
++    void operator()(sycl::nd_item<3> it) const SYCL_ESIMD_KERNEL {
++        using namespace sycl::ext::intel::esimd;
++        constexpr int S_v        = 128;
++        constexpr int WG         = 32;
++        constexpr int COLS_WG    = 64; // 2 columns per thread
++        constexpr int TC         = 16;
++        constexpr int OFF_Q      = 0;
++        constexpr int OFF_K      = OFF_Q + TC * S_v * 4;           // 8192
++        constexpr int OFF_V      = OFF_K + TC * S_v * 4;           // 16384
++        constexpr int OFF_ATTN   = OFF_V + TC * COLS_WG * 4;       // 20480
++        constexpr int OFF_GB     = OFF_ATTN + TC * COLS_WG * 4;    // 24576
++        constexpr int SLM_BYTES  = OFF_GB + TC * 2 * 4;            // 24704
++
++        slm_init<SLM_BYTES>();
++
++        const int lid         = it.get_local_id(2);
++        const int wg_col_base = it.get_group(2) * COLS_WG;
++        const int col0        = wg_col_base + lid;
++        const int col1        = wg_col_base + lid + WG;
++        const int h_idx       = it.get_group(1);
++        const int sequence    = it.get_group(0);
++        const int iq1         = h_idx % (int) neqk1;
++        const int iq3         = sequence / (int) rq3;
++
++        const int64_t    head       = sequence * H + h_idx;
++        simd<float, S_v> s0         = block_load<float, S_v>(curr_state + head * S_v * S_v + col0 * S_v);
++        simd<float, S_v> s1         = block_load<float, S_v>(curr_state + head * S_v * S_v + col1 * S_v);
++        float *          state_col0 = state + head * S_v * S_v + col0 * S_v;
++        float *          state_col1 = state + head * S_v * S_v + col1 * S_v;
++        const float *    q_head     = q + iq3 * sq3 + iq1 * sq1;
++        const float *    k_head     = k + iq3 * sk3 + iq1 * sk1;
++        const float *    v_head     = v + sequence * sv3 + h_idx * sv1 + wg_col_base;
++        const float *    g_head     = g + sequence * sb3 + h_idx * sb1;
++        const float *    b_head     = beta + sequence * sb3 + h_idx * sb1;
++        float *          attn_head  = dst + (sequence * n_tokens * H + h_idx) * S_v + wg_col_base;
++
++        for (int t0 = 0; t0 < n_tokens; t0 += TC) {
++            const int tc = (int) (n_tokens - t0 < TC ? n_tokens - t0 : TC);
++
++            if (lid < tc) {
++                const int t = t0 + lid;
++                simd<float, S_v> qv = block_load<float, S_v>(q_head + (int64_t) t * sq2, element_aligned_tag{});
++                slm_block_store<float, S_v>(OFF_Q + lid * S_v * 4, qv);
++                simd<float, COLS_WG> vv = block_load<float, COLS_WG>(v_head + (int64_t) t * sv2, element_aligned_tag{});
++                slm_block_store<float, COLS_WG>(OFF_V + lid * COLS_WG * 4, vv);
++                simd<float, 2> gb_val;
++                gb_val[0] = exp(g_head[(int64_t) t * sb2]);
++                gb_val[1] = b_head[(int64_t) t * sb2];
++                slm_block_store<float, 2>(OFF_GB + lid * 8, gb_val);
++            } else if (lid >= 16 && (lid - 16) < tc) {
++                const int dt = lid - 16;
++                const int t  = t0 + dt;
++                simd<float, S_v> kv = block_load<float, S_v>(k_head + (int64_t) t * sk2, element_aligned_tag{});
++                slm_block_store<float, S_v>(OFF_K + dt * S_v * 4, kv);
++            }
++
++            barrier();
++
++            for (int dt = 0; dt < tc; ++dt) {
++                const simd<float, S_v> q_t      = slm_block_load<float, S_v>(OFF_Q + dt * S_v * 4);
++                const simd<float, S_v> k_t      = slm_block_load<float, S_v>(OFF_K + dt * S_v * 4);
++                const float            v_val0   = slm_scalar_load<float>(OFF_V + (dt * COLS_WG + lid) * 4);
++                const float            v_val1   = slm_scalar_load<float>(OFF_V + (dt * COLS_WG + lid + WG) * 4);
++                const simd<float, 2>   gb_val   = slm_block_load<float, 2>(OFF_GB + dt * 8);
++                const float            g_val    = gb_val[0];
++                const float            beta_val = gb_val[1];
++
++                const float kv0    = reduce<float>(s0 * k_t, std::plus<>());
++                const float delta0 = (v_val0 - g_val * kv0) * beta_val;
++                s0                 = g_val * s0 + k_t * delta0;
++                const float a_val0 = reduce<float>(s0 * q_t, std::plus<>()) * scale;
++                slm_scalar_store<float>(OFF_ATTN + (dt * COLS_WG + lid) * 4, a_val0);
++
++                const float kv1    = reduce<float>(s1 * k_t, std::plus<>());
++                const float delta1 = (v_val1 - g_val * kv1) * beta_val;
++                s1                 = g_val * s1 + k_t * delta1;
++                const float a_val1 = reduce<float>(s1 * q_t, std::plus<>()) * scale;
++                slm_scalar_store<float>(OFF_ATTN + (dt * COLS_WG + lid + WG) * 4, a_val1);
++
++                const int t    = t0 + dt;
++                const int slot = (int) n_tokens - 1 - t;
++                if (slot < K) {
++                    block_store<float, S_v>(state_col0 + slot * state_slot_stride, s0);
++                    block_store<float, S_v>(state_col1 + slot * state_slot_stride, s1);
++                }
++            }
++
++            barrier();
++
++            if (lid < tc) {
++                const int t = t0 + lid;
++                simd<float, COLS_WG> av = slm_block_load<float, COLS_WG>(OFF_ATTN + lid * COLS_WG * 4);
++                block_store<float, COLS_WG>(attn_head + (int64_t) t * S_v * H, av, element_aligned_tag{});
++            }
++        }
++    }
++
++    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
++        return sycl::ext::oneapi::experimental::properties{ sycl::ext::intel::experimental::grf_size<128> };
++    }
++};
+ 
+ static void launch_gated_delta_net_esimd(const float *   q,
+                                          const float *   k,
+@@ -1019,6 +1144,14 @@ static void ggml_sycl_op_gated_delta_net_impl(ggml_backend_sycl_context & ctx, g
+ 
+ #ifdef GGML_SYCL_DMMV_HAS_ESIMD
+     if (src_pk == nullptr && !kda && S_v == 128 && g_ggml_sycl_enable_esimd && state_slot_stride % 4 == 0 && (uintptr_t) state_d % 16 == 0) {
++        if (n_tokens >= 16) {
++            stream->parallel_for(
++                sycl::nd_range<3>(sycl::range<3>((size_t) n_seqs, (size_t) H, 64), sycl::range<3>(1, 1, 32)),
++                gdn_esimd_slm2_kernel{ q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens,
++                                       sq1, sq2, sq3, sk1, sk2, sk3, sv1, sv2, sv3, sb1, sb2, sb3,
++                                       neqk1, rq3, scale, state_slot_stride, K });
++            return;
++        }
+         launch_gated_delta_net_esimd(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, n_seqs, sq1, sq2, sq3,
+                                      sk1, sk2, sk3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, stream);
+         return;
+diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
+index ff5d442..0c624c9 100644
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -186,8 +186,8 @@ int64_t g_ggml_sycl_dense_iq4nl_i8_min_weights = 4 * 1024 * 1024;
+ int g_ggml_sycl_mmid_iq4nl_i8_dpas = 1;
+ // 0746: the dense Q8_0 INT8 DPAS arm, gated like the Q4_K one (0704)
+ int g_ggml_sycl_dense_q8_0_i8_dpas = 1;
+-int g_ggml_sycl_dense_q8_0_i8_max_cols = 1024;
+-int64_t g_ggml_sycl_dense_q8_0_i8_min_weights = 4 * 1024 * 1024;
++int g_ggml_sycl_dense_q8_0_i8_max_cols = 4096;
++int64_t g_ggml_sycl_dense_q8_0_i8_min_weights = 128 * 1024;
+ // 0756: the LOOP_CONTROL prefill GEMM arm (nt >= 64 rows), its fire log, and its red instrument
+ int g_ggml_sycl_loop_control_gemm = 1;
+ int g_ggml_sycl_loop_control_gemm_break = 0;
+@@ -553,8 +553,8 @@ static void ggml_check_sycl() try {
+         g_ggml_sycl_dense_iq4nl_i8_max_cols = ggml_sycl_get_env("GGML_SYCL_DENSE_IQ4NL_I8_MAX_COLS", 1024);
+         g_ggml_sycl_dense_iq4nl_i8_min_weights = ggml_sycl_get_env("GGML_SYCL_DENSE_IQ4NL_I8_MIN_WEIGHTS", 4 * 1024 * 1024);
+         g_ggml_sycl_dense_q8_0_i8_dpas = ggml_sycl_get_env("GGML_SYCL_DENSE_Q8_0_I8_DPAS", 1);
+-        g_ggml_sycl_dense_q8_0_i8_max_cols = ggml_sycl_get_env("GGML_SYCL_DENSE_Q8_0_I8_MAX_COLS", 1024);
+-        g_ggml_sycl_dense_q8_0_i8_min_weights = ggml_sycl_get_env("GGML_SYCL_DENSE_Q8_0_I8_MIN_WEIGHTS", 4 * 1024 * 1024);
++        g_ggml_sycl_dense_q8_0_i8_max_cols = ggml_sycl_get_env("GGML_SYCL_DENSE_Q8_0_I8_MAX_COLS", 4096);
++        g_ggml_sycl_dense_q8_0_i8_min_weights = ggml_sycl_get_env("GGML_SYCL_DENSE_Q8_0_I8_MIN_WEIGHTS", 128 * 1024);
+         g_ggml_sycl_loop_control_gemm = ggml_sycl_get_env("GGML_SYCL_LOOP_CONTROL_GEMM", 1);
+         g_ggml_sycl_loop_control_gemm_break = ggml_sycl_get_env("GGML_SYCL_LOOP_CONTROL_GEMM_BREAK", 0);
+         g_ggml_sycl_loop_control_log = ggml_sycl_get_env("GGML_SYCL_LOOP_CONTROL_LOG", 0);

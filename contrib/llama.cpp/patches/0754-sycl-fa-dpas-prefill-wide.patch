@@ -1,0 +1,120 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Thu, 31 Dec 2026 07:00:00 +0100
+Subject: [PATCH] sycl: 0754 - the DPAS FA kernel takes a wide prefill tile (NR16 = 4)
+
+0747 admitted the prefill rows (Q > 31) to the 0744 DPAS kernel but on the
+decode-sized tile: one work-group took NR16 = 1..2 (16 or 32 query-head rows,
+about 10 query tokens at GQA 3), so each staged q8_0 K/V tile was reused over
+only a handful of query rows and the served Inkling shape (hsk=128, nh=8,
+nr23=[3,1], q8_0:q8_0, indexed bias) measured 4.27 TFLOPS against the card's
+~24.5 TFLOPS XMX ceiling.
+
+A wide prefill variant (NR16 = 4, 64 query-head rows - up to 21 query tokens
+at GQA 3) now takes the prefill rows of the head-size-128 q8_0 K path. Each
+staged K/V tile is reused over twice the query rows. The key tile is KG = 2
+(TK = 32 keys) so S, P and the SLM K/V stage still fit the card's 128 KiB SLM
+at 64 rows: on the B60 the served shape reads KG = 8 (TK 128) 2.08 TFLOPS
+(TC = 1) / 2.16 (TC = 2), KG = 4 (TK 64) 4.64, KG = 2 (TK 32) 6.00. TC = 1
+spreads the 8 row tiles over the 16 sub-groups. The wave rule counts one wide
+work-group per Xe core, and the 256-register file is taken from 4K keys like
+the 32-row tile.
+
+The gate: head size 128, q8_0 K (q8_0:q8_0 or the served q8_0:q4_0), Q > 31,
+the aligned4 staging path. The decode rows (Q <= 31), other head sizes and
+q4_0 K keep the 0747 path; the 0709 indexed-bias and the 0708 kv_rows forms
+are not excluded by the gate - they enter the wide tile through the same
+kernel template (the KR / bias-set instantiations), with the same key clamp
+and the same bias/bin gating the 0747 path used. GGML_SYCL_FA_DPAS_WIDE
+(default 1) turns the wide tile off (WIDE=0: the 0747 NR16 = 2 prefill tile).
+GGML_SYCL_FA_DPAS_LOG now names the tile in its counted prefill line
+(wide=1/0), and GGML_SYCL_FA_DPAS_WIDE_BREAK=1 is a red-case instrument that
+halves the Q scale host-side only in the wide tile, so every wide-tile case
+must FAIL while WIDE=0 passes.
+
+Measured on the B60 (8086:e211), SYCL0, test-backend-ops perf, the served
+Inkling FA shape (hsk=128, nh=8, nr23=[3,1], q8_0:q8_0, indexed bias,
+nb=512, kv=1536), two windows on the shipped-source binary: 2539.47 us/run
+(3.81 TFLOPS, WIDE=0) -> 1799.47 us/run (5.37 TFLOPS, NR16=4 KG=2 TC=1,
+1.41x); the earlier window on the sweep binary read 2261.21 -> 1607.81 us/run
+(4.27 -> 6.01 TFLOPS), the same 1.41x. test mode, the served-shape filter
+(hsk=128, nh=8, nr23=[3,1], kv=1536, nb=512): 5/5 green (the two q8_0 wide
+cases and the three f16 cases), 3/5 with GGML_SYCL_FA_DPAS_WIDE_BREAK=1 - the
+two q8_0 wide cases FAIL, the three f16 cases (TILE) pass.
+
+Co-Authored-By: pi ds41-flash <noreply@example.invalid>
+diff --git a/ggml/src/ggml-sycl/fattn-dpas.cpp b/ggml/src/ggml-sycl/fattn-dpas.cpp
+index d2e3d8c..18f28e8 100644
+--- a/ggml/src/ggml-sycl/fattn-dpas.cpp
++++ b/ggml/src/ggml-sycl/fattn-dpas.cpp
+@@ -701,8 +701,8 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst)
+             static int prefill_fires = 0;
+             prefill_fires++;
+             if (prefill_fires == 1 || prefill_fires % 100 == 0) {
+-                GGML_LOG_INFO("fattn-dpas: prefill fires=%d q=%d n_kv=%d hsk=%d kvh=%d\n",
+-                              prefill_fires, ne01, ne11, (int) K->ne[0], nkvh);
++                GGML_LOG_INFO("fattn-dpas: prefill fires=%d q=%d n_kv=%d hsk=%d kvh=%d wide=%d\n",
++                              prefill_fires, ne01, ne11, (int) K->ne[0], nkvh, NR16 >= 4 ? 1 : 0);
+             }
+         }
+     }
+@@ -719,6 +719,21 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst)
+         }
+     }
+     memcpy(&p.scale, (const float *) dst->op_params + 0, sizeof(float));
++    if constexpr (NR16 >= 4) {
++        // 0754 red-case instrument: the wide prefill tile (NR16 = 4) halves the Q scale host-side, so
++        // every wide-tile case must FAIL while the NR16 = 2 prefill rows (GGML_SYCL_FA_DPAS_WIDE=0)
++        // keep passing. A test instrument, never a served config.
++        static const int wide_break = ggml_sycl_get_env("GGML_SYCL_FA_DPAS_WIDE_BREAK", 0);
++        if (wide_break == 1) {
++            static bool warned = false;
++            if (!warned) {
++                warned = true;
++                GGML_LOG_WARN("fattn-dpas: GGML_SYCL_FA_DPAS_WIDE_BREAK=1: the Q scale is halved on the wide "
++                              "prefill tile (NR16 = 4) (a red-case instrument, every wide-tile case must FAIL)\n");
++            }
++            p.scale *= 0.5f;
++        }
++    }
+     {
+         // 0747 red-case instrument: the prefill rows (Q > 31) halve the Q scale host-side, so every
+         // prefill-row case must FAIL while the decode rows still pass. A test instrument, never a
+@@ -756,7 +771,7 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst)
+     // split the keys so that all work-groups run in one wave
+     // SLM fits about 4 work-groups per Xe2 core with 16 rows, 2 with 32. Xe2 core = 8 EUs, nsm = EUs / 16.
+     const int xe_cores = std::max(1, ggml_sycl_info().devices[ctx.device].nsm * 2);
+-    const int wave     = xe_cores * (NR16 == 1 ? 4 : 2);
++    const int wave     = xe_cores * (NR16 == 1 ? 4 : NR16 >= 4 ? 1 : 2);
+     const int ntiles   = (ne11 + TK - 1) / TK;
+     int nsplit = std::max(1, std::min(wave / (nkvh * ne03 * p.nqc), ntiles));
+     p.chunk    = ((ntiles + nsplit - 1) / nsplit) * TK;
+@@ -781,8 +796,8 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst)
+             fattn_dpas_kernel<D, NR16, KG, TC, ST, LG, QK8, QV8, false>(p, nkvh, ne03, stream);
+         }
+     };
+-    // the large register file pays off for 32-row launches from about 4K keys
+-    if constexpr (NR16 == 2) {
++    // the large register file pays off for 32-row and wide launches from about 4K keys
++    if constexpr (NR16 == 2 || NR16 >= 4) {
+         if (ne11 >= 4096) {
+             launch(std::true_type{});
+         } else {
+@@ -844,6 +859,18 @@ template <bool QK8, bool QV8> static void fattn_dpas_dispatch(ggml_backend_sycl_
+     for (const ggml_tensor * t : { K, V }) {
+         aligned4 = aligned4 && t->nb[1] % 4 == 0 && t->nb[2] % 4 == 0 && t->nb[3] % 4 == 0 && (uintptr_t) t->data % 4 == 0;
+     }
++    // 0754: wide prefill tile - one work-group takes NR16 = 4 (64 query-head rows, up to 21 query
++    // tokens at GQA 3) instead of 32, so each staged q8_0 K/V tile is reused over twice the query
++    // rows. KG = 2 (TK = 32 keys a tile) keeps S, P and the SLM K/V stage inside the card's 128 KiB
++    // SLM at 64 rows (measured on the B60: KG = 8 2.08 TFLOPS, KG = 4 4.64, KG = 2 6.00); TC = 1
++    // (one 8-row tile a job) spreads the 8 row tiles over the 16 sub-groups. Only the prefill rows
++    // (Q > FA_DPAS_MAX_Q) at head size 128 with a q8_0 K take it; the decode rows keep NR16 = 1..2,
++    // and GGML_SYCL_FA_DPAS_WIDE=0 or a shape outside the gate falls to the 0747 path below.
++    static const int wide_on = ggml_sycl_get_env("GGML_SYCL_FA_DPAS_WIDE", 1);
++    if (QK8 && D == 128 && aligned4 && ne01 > FA_DPAS_MAX_Q && wide_on) {
++        fattn_dpas_case<128, 4, 2, 1, 2, QK8, QV8>(ctx, dst);
++        return;
++    }
+     if (QK8 && D == 128 && aligned4) {
+         if (rows16) {
+             fattn_dpas_case<128, 1, 16, 1, 2, QK8, QV8>(ctx, dst);

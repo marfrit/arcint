@@ -1,0 +1,183 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sun, 27 Dec 2026 11:48:00 +0100
+Subject: [PATCH] sycl: 0705 - backend downgrade watcher lines and counts
+
+Mirror OpenCL patch 0100 (ggml_backend_opencl_downgrades) for ggml-sycl:
+expose ggml_backend_sycl_downgrades(char * buf, size_t size) returning
+"src=sycl <key>\t<count>\n" lines and logging one DOWNGRADE src=sycl
+warning on first occurrence per key.
+
+Hooks:
+- ggml_backend_sycl_device_supports_op() returning false on compute ops
+  (CPU fallback / graph splits, excluding views/reshapes/no-ops)
+- 0704 Xe2 INT8 DPAS Q4_K fallback to FP16 ESIMD / oneDNN
+- Wide-batch (cols >= 16) DMMV fallback on MUL_MAT
+- FLASH_ATTN_EXT falling back to scalar fattn-tile (prefill Q>=32, K>=256)
+  or fattn-vec (decode hsk=128 q8_0/f16)
+
+Wired into arcint's /props downgrades and startup admission warning under
+ARCINT_LLAMA_SYCL_DOWNGRADES alongside 0111 llama_placement_downgrades.
+
+Co-Authored-By: Antigravity <noreply@google.com>
+---
+ ggml/include/ggml-sycl.h         |  5 ++++
+ ggml/src/ggml-sycl/common.hpp    |  3 +++
+ ggml/src/ggml-sycl/fattn.cpp     | 19 +++++++++++--
+ ggml/src/ggml-sycl/ggml-sycl.cpp | 58 +++++++++++++++++++++++++++++++++++++++-
+ 4 files changed, 82 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/include/ggml-sycl.h b/ggml/include/ggml-sycl.h
+index 1e353ff..ba131a1 100644
+--- a/ggml/include/ggml-sycl.h
++++ b/ggml/include/ggml-sycl.h
+@@ -54,6 +54,11 @@ GGML_BACKEND_API void ggml_backend_sycl_get_device_memory(int device, size_t *fr
+ 
+ GGML_BACKEND_API ggml_backend_reg_t ggml_backend_sycl_reg(void);
+ 
++// ARC-LAB 0705: paths taken other than the one a weight's type promises (op declines to CPU
++// and in-GPU slow-path fallbacks), one "src=sycl <key>\t<count>\n" a line.
++// Writes at most size bytes, NUL-terminated; returns the full length.
++GGML_BACKEND_API size_t ggml_backend_sycl_downgrades(char * buf, size_t size);
++
+ #ifdef  __cplusplus
+ }
+ #endif
+diff --git a/ggml/src/ggml-sycl/common.hpp b/ggml/src/ggml-sycl/common.hpp
+index 6e6a0f6..76f8bcd 100644
+--- a/ggml/src/ggml-sycl/common.hpp
++++ b/ggml/src/ggml-sycl/common.hpp
+@@ -81,6 +81,9 @@ extern int g_ggml_sycl_dense_esimd_kranges;
+ extern int g_ggml_sycl_dense_i8_dpas;
+ extern int g_ggml_sycl_dense_i8_max_cols;
+ extern int64_t g_ggml_sycl_dense_i8_min_weights;
++
++// ARC-LAB 0705: record a backend downgrade (logged once per distinct key, counted for /props).
++void ggml_sycl_downgrade(const char * fmt, ...) GGML_ATTRIBUTE_FORMAT(1, 2);
+ extern int g_ggml_sycl_mmvq_wide;
+ extern int g_ggml_sycl_enable_xmx_esimd;
+ extern int g_ggml_sycl_xmx_max_cols;
+diff --git a/ggml/src/ggml-sycl/fattn.cpp b/ggml/src/ggml-sycl/fattn.cpp
+index e3783c8..693fa86 100644
+--- a/ggml/src/ggml-sycl/fattn.cpp
++++ b/ggml/src/ggml-sycl/fattn.cpp
+@@ -370,14 +370,29 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
+             ggml_sycl_flash_attn_ext_onednn(ctx, dst);
+ #endif
+             break;
+-        case BEST_FATTN_KERNEL_TILE:
++        case BEST_FATTN_KERNEL_TILE: {
+             g_sycl_ftrace_kernel = "sycl_fa_tile";
++            const ggml_tensor * Q_dg = dst->src[0];
++            const ggml_tensor * K_dg = dst->src[1];
++            if (Q_dg && K_dg && Q_dg->ne[1] >= 32 && K_dg->ne[1] >= 256) {
++                ggml_sycl_downgrade("op=FLASH_ATTN_EXT type_k=%s hsk=%d path=tile reason=onednn-declined",
++                                    ggml_type_name(K_dg->type), (int) K_dg->ne[0]);
++            }
+             ggml_sycl_flash_attn_ext_tile(ctx, dst);
+             break;
+-        case BEST_FATTN_KERNEL_VEC:
++        }
++        case BEST_FATTN_KERNEL_VEC: {
+             g_sycl_ftrace_kernel = "sycl_fa_vec";
++            const ggml_tensor * Q_dg = dst->src[0];
++            const ggml_tensor * K_dg = dst->src[1];
++            if (Q_dg && K_dg && Q_dg->ne[1] == 1 && K_dg->ne[0] == 128 &&
++                (K_dg->type == GGML_TYPE_Q8_0 || K_dg->type == GGML_TYPE_F16)) {
++                ggml_sycl_downgrade("op=FLASH_ATTN_EXT type_k=%s hsk=128 path=vec reason=dpas-declined",
++                                    ggml_type_name(K_dg->type));
++            }
+             ggml_sycl_flash_attn_ext_vec(ctx, dst);
+             break;
++        }
+         case BEST_FATTN_KERNEL_DPAS:
+             g_sycl_ftrace_kernel = "sycl_fa_dpas";
+             ggml_sycl_flash_attn_ext_dpas(ctx, dst);
+diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
+index 61bd225..19faa5b 100644
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -102,6 +102,42 @@
+ #define MEM_SIZE_2M	0x00200000
+ #define MEM_SIZE_1G	0x40000000
+ 
++#include <cstdarg>
++#include <map>
++#include <mutex>
++
++// ARC-LAB 0705: backend-internal downgrade watcher (mirrors OpenCL 0100).
++// Records CPU op declines in supports_op() and in-GPU slow-path fallbacks, logging one
++// DOWNGRADE src=sycl line on first occurrence per key and exposing counts via /props.
++static std::mutex g_sycl_downgrade_mu;
++static std::map<std::string, uint64_t> g_sycl_downgrades;
++
++void ggml_sycl_downgrade(const char * fmt, ...) {
++    char buf[256];
++    va_list args;
++    va_start(args, fmt);
++    vsnprintf(buf, sizeof(buf), fmt, args);
++    va_end(args);
++    std::lock_guard<std::mutex> lock(g_sycl_downgrade_mu);
++    if (g_sycl_downgrades[buf]++ == 0) {
++        GGML_LOG_WARN("DOWNGRADE src=sycl %s\n", buf);
++    }
++}
++
++size_t ggml_backend_sycl_downgrades(char * buf, size_t size) {
++    std::string out;
++    {
++        std::lock_guard<std::mutex> lock(g_sycl_downgrade_mu);
++        for (const auto & kv : g_sycl_downgrades) {
++            out += "src=sycl " + kv.first + "\t" + std::to_string(kv.second) + "\n";
++        }
++    }
++    if (buf != nullptr && size > 0) {
++        snprintf(buf, size, "%s", out.c_str());
++    }
++    return out.size();
++}
++
+ static bool g_sycl_loaded = false;
+ int g_ggml_sycl_debug = 0;
+ int g_ggml_sycl_dev_debug = 0;
+@@ -5381,6 +5416,9 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
+             g_sycl_ftrace_kernel = "sycl_mm_dense_i8_dpas";
+             return;
+         }
++        ggml_sycl_downgrade("op=MUL_MAT type=%s k=%d cols=%s path=fallback reason=i8-dpas-declined",
++                            ggml_type_name(src0->type), (int) src0->ne[0],
++                            dense_n <= 80 ? "9-80" : dense_n <= 512 ? "81-512" : "513+");
+     }
+     if (g_ggml_sycl_dense_esimd_max_cols != 0 && g_ggml_sycl_enable_esimd && !split && dst->op == GGML_OP_MUL_MAT &&
+         ggml_is_quantized(src0->type) && src0->ne[2] == 1 && src0->ne[3] == 1 && src1->type == GGML_TYPE_F32 &&
+@@ -5469,6 +5507,10 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
+         ggml_sycl_mul_mat_batched_sycl(ctx, src0, src1, dst);
+     } else if (use_dequantize_mul_mat_vec) {
+         g_sycl_ftrace_kernel = "sycl_mm_dmmv";
++        if (src1->ne[1] >= 16) {
++            ggml_sycl_downgrade("op=MUL_MAT type=%s k=%d cols=16+ path=dmmv reason=no-fast-path",
++                                ggml_type_name(src0->type), (int) src0->ne[0]);
++        }
+         opt_for_reorder(&ctx, src0, src1, dst, mul_mat_algo::DMMV);
+         ggml_sycl_op_mul_mat<no_quantize_q8_1>(ctx, src0, src1, dst, ggml_sycl_op_dequantize_mul_mat_vec);
+     } else if (use_mul_mat_vec_q) {
+@@ -8224,6 +8266,20 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+ 
+ static bool ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
+     bool res = do_ggml_backend_sycl_device_supports_op(dev, op);
++    if (!res && op != nullptr &&
++        op->op != GGML_OP_NONE && op->op != GGML_OP_VIEW && op->op != GGML_OP_RESHAPE &&
++        op->op != GGML_OP_PERMUTE && op->op != GGML_OP_TRANSPOSE) {
++        if ((op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID) && op->src[0] != nullptr) {
++            ggml_sycl_downgrade("op=%s type=%s k=%d path=cpu reason=unsupported",
++                                ggml_op_name(op->op), ggml_type_name(op->src[0]->type), (int) op->src[0]->ne[0]);
++        } else if (op->op == GGML_OP_FLASH_ATTN_EXT && op->src[1] != nullptr) {
++            ggml_sycl_downgrade("op=FLASH_ATTN_EXT type_k=%s hsk=%d path=cpu reason=unsupported",
++                                ggml_type_name(op->src[1]->type), (int) op->src[1]->ne[0]);
++        } else {
++            ggml_sycl_downgrade("op=%s type=%s path=cpu reason=unsupported",
++                                ggml_op_name(op->op), ggml_type_name(op->type));
++        }
++    }
+     GGML_SYCL_DEBUG("[SYCL] call %s op->op=%s op->type=%s -> %s\n", __func__, ggml_op_name(op->op),
+                     ggml_type_name(op->type), res ? "true" : "false");
+     return res;

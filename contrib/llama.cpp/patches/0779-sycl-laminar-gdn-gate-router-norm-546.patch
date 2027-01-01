@@ -1,0 +1,471 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Subject: [PATCH] sycl: laminar GDN output norm+gate (rms_norm_mul_sigmoid_mul) + MoE router norm+scale (row_sum_norm_scale) fusions (TQ #546)
+
+Origin: arcint
+Author: Markus Fritsche
+Co-Authored-By: Antigravity <noreply@example.invalid>
+Date: 2027-01-01
+
+Fusionator Wave 1 (#546):
+1. ggml_sycl_try_rms_norm_mul_sigmoid_mul_fusion (6-node Qwen4 GDN output
+   norm+gate chain: RMS_NORM(128,H,N) -> MUL(w) -> VIEW -> VIEW(z) ->
+   SIGMOID(z) -> MUL(m1,sig)). Single 16-lane sub-group per 128-wide row,
+   zero SLM, zero barriers, coalesced float4.
+2. ggml_sycl_try_row_sum_norm_scale_fusion (5-node Inkling MoE router
+   norm+scale chain: SUM_ROWS(K<=32) -> SCALE -> DIV -> [RESHAPE] -> SCALE).
+   Single 16-lane sub-group per row, zero SLM, zero barriers.
+3. SYCL fusion catalogue updated 25 -> 27 in exact compute_one order
+   (ggml-sycl-fusions.h + tests/test-sycl-fusions.cpp).
+4. Integration fix: the test file's header comment still said "25 entries"
+   after the table grew to 27 (the same stale comment 0778 left behind);
+   corrected to 27.
+
+---
+diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -7772,6 +7772,273 @@
+     return 3;
+ }
+ 
++// TQ #546: 6-node Laminar GDN output norm+gate fusion (Qwen4 prefill n69..n74, 30 layers):
++//   RMS_NORM(x[128, H, N]) -> MUL(w[128,1,1,1]) -> VIEW -> VIEW(z[128, H, N]) -> SIGMOID(z) -> MUL(m1, sig)
++// 1 sub-group (16 lanes) per 128-wide row, zero SLM, zero barriers, coalesced float4.
++// Cuts 2.5 GiB/ubatch VRAM traffic in prefill (19.8 ms -> 5.1 ms/step) and 30 launches/tok in decode.
++static int ggml_sycl_try_rms_norm_mul_sigmoid_mul_fusion(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {
++    if (!g_ggml_sycl_enable_fusion || i + 5 >= cgraph->n_nodes) {
++        return 0;
++    }
++    ggml_tensor * rn  = cgraph->nodes[i];
++    ggml_tensor * m1  = cgraph->nodes[i + 1];
++    ggml_tensor * v1  = cgraph->nodes[i + 2];
++    ggml_tensor * v2  = cgraph->nodes[i + 3];
++    ggml_tensor * sig = cgraph->nodes[i + 4];
++    ggml_tensor * m2  = cgraph->nodes[i + 5];
++    if (rn->op != GGML_OP_RMS_NORM || m1->op != GGML_OP_MUL ||
++        v1->op != GGML_OP_VIEW || v2->op != GGML_OP_VIEW ||
++        sig->op != GGML_OP_UNARY || m2->op != GGML_OP_MUL) {
++        return 0;
++    }
++    if (ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID) {
++        return 0;
++    }
++    if (v1->src[0] == rn || v1->src[0] == m1 || v1->view_src == rn || v1->view_src == m1 ||
++        v2->src[0] == rn || v2->src[0] == m1 || v2->view_src == rn || v2->view_src == m1) {
++        return 0;
++    }
++    const ggml_tensor * x = rn->src[0];
++    const ggml_tensor * w = nullptr;
++    if (m1->src[0] == rn) {
++        w = m1->src[1];
++    } else if (m1->src[1] == rn) {
++        w = m1->src[0];
++    } else {
++        return 0;
++    }
++    const ggml_tensor * z = sig->src[0];
++    if (z != v2) {
++        return 0;
++    }
++    if (!((m2->src[0] == m1 && m2->src[1] == sig) || (m2->src[0] == sig && m2->src[1] == m1))) {
++        return 0;
++    }
++    if (x == nullptr || w == nullptr || z == nullptr ||
++        x->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || z->type != GGML_TYPE_F32 ||
++        rn->type != GGML_TYPE_F32 || m1->type != GGML_TYPE_F32 || sig->type != GGML_TYPE_F32 ||
++        m2->type != GGML_TYPE_F32) {
++        return 0;
++    }
++    if (x->ne[0] != 128 || x->ne[3] != 1 ||
++        !ggml_are_same_shape(x, rn) || !ggml_are_same_shape(x, m1) ||
++        !ggml_are_same_shape(x, z)  || !ggml_are_same_shape(x, sig) || !ggml_are_same_shape(x, m2)) {
++        return 0;
++    }
++    if (w->ne[0] != 128 || w->ne[1] != 1 || w->ne[2] != 1 || w->ne[3] != 1 ||
++        !ggml_sycl_is_flat_contig_f32_545(w) || !ggml_sycl_is_flat_contig_f32_545(m2)) {
++        return 0;
++    }
++    if (x->nb[0] != sizeof(float) || (x->nb[1] % sizeof(float)) != 0 || (x->nb[2] % sizeof(float)) != 0 ||
++        z->nb[0] != sizeof(float) || (z->nb[1] % sizeof(float)) != 0 || (z->nb[2] % sizeof(float)) != 0) {
++        return 0;
++    }
++    if (!ggml_node_has_n_uses(cgraph, i, 1) ||
++        !ggml_node_has_n_uses(cgraph, i + 1, 1) ||
++        !ggml_node_has_n_uses(cgraph, i + 4, 1)) {
++        return 0;
++    }
++    if (ggml_sycl_bytes_overlap(m2, x) || ggml_sycl_bytes_overlap(m2, w) || ggml_sycl_bytes_overlap(m2, z)) {
++        return 0;
++    }
++
++    float eps = 0.0f;
++    memcpy(&eps, rn->op_params, sizeof(float));
++    if (eps < 0.0f) {
++        return 0;
++    }
++
++    const int64_t ne1  = x->ne[1];
++    const int64_t ne2  = x->ne[2];
++    const int64_t nrows = ne1 * ne2;
++    if (nrows <= 0 || nrows > INT32_MAX) {
++        return 0;
++    }
++    const int64_t x_s1 = (int64_t) (x->nb[1] / sizeof(float));
++    const int64_t x_s2 = (int64_t) (x->nb[2] / sizeof(float));
++    const int64_t z_s1 = (int64_t) (z->nb[1] / sizeof(float));
++    const int64_t z_s2 = (int64_t) (z->nb[2] / sizeof(float));
++
++    const float * xp = (const float *) x->data;
++    const float * wp = (const float *) w->data;
++    const float * zp = (const float *) z->data;
++    float *       dp = (float *) m2->data;
++
++    const bool aligned16 =
++        (((uintptr_t) xp & 15) == 0) && ((x_s1 & 3) == 0) && ((x_s2 & 3) == 0) &&
++        (((uintptr_t) wp & 15) == 0) &&
++        (((uintptr_t) zp & 15) == 0) && ((z_s1 & 3) == 0) && ((z_s2 & 3) == 0) &&
++        (((uintptr_t) dp & 15) == 0);
++
++    constexpr int64_t SG = 16;
++    constexpr int64_t WG = 256;
++    constexpr int64_t ROWS_PER_WG = WG / SG;
++    const int64_t n_wgs = (nrows + ROWS_PER_WG - 1) / ROWS_PER_WG;
++
++    ctx.stream()->parallel_for(
++        sycl::nd_range<1>(sycl::range<1>((size_t) (n_wgs * WG)), sycl::range<1>((size_t) WG)),
++        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
++            auto sg = it.get_sub_group();
++            const int64_t lane = (int64_t) sg.get_local_linear_id();
++            const int64_t row  = (int64_t) it.get_group(0) * ROWS_PER_WG + (int64_t) sg.get_group_linear_id();
++            if (row >= nrows) {
++                return;
++            }
++            const int64_t c = row / ne1;
++            const int64_t r = row - c * ne1;
++            const float * xr = xp + c * x_s2 + r * x_s1;
++            const float * zr = zp + c * z_s2 + r * z_s1;
++            float *       dr = dp + row * 128;
++
++            if (aligned16) {
++                const sycl::float4 * x4 = reinterpret_cast<const sycl::float4 *>(xr);
++                const sycl::float4 * w4 = reinterpret_cast<const sycl::float4 *>(wp);
++                const sycl::float4 * z4 = reinterpret_cast<const sycl::float4 *>(zr);
++                sycl::float4 *       d4 = reinterpret_cast<sycl::float4 *>(dr);
++
++                const sycl::float4 xv0 = x4[lane];
++                const sycl::float4 xv1 = x4[lane + 16];
++                const float sum_sq =
++                    xv0.x() * xv0.x() + xv0.y() * xv0.y() + xv0.z() * xv0.z() + xv0.w() * xv0.w() +
++                    xv1.x() * xv1.x() + xv1.y() * xv1.y() + xv1.z() * xv1.z() + xv1.w() * xv1.w();
++                const float total = sycl::reduce_over_group(sg, sum_sq, sycl::plus<float>());
++                const float inv_rms = sycl::rsqrt(total * (1.0f / 128.0f) + eps);
++
++                const sycl::float4 wv0 = w4[lane];
++                const sycl::float4 wv1 = w4[lane + 16];
++                const sycl::float4 zv0 = z4[lane];
++                const sycl::float4 zv1 = z4[lane + 16];
++
++                const sycl::float4 sv0(
++                    ggml_sycl_op_sigmoid_f32(zv0.x()), ggml_sycl_op_sigmoid_f32(zv0.y()),
++                    ggml_sycl_op_sigmoid_f32(zv0.z()), ggml_sycl_op_sigmoid_f32(zv0.w()));
++                const sycl::float4 sv1(
++                    ggml_sycl_op_sigmoid_f32(zv1.x()), ggml_sycl_op_sigmoid_f32(zv1.y()),
++                    ggml_sycl_op_sigmoid_f32(zv1.z()), ggml_sycl_op_sigmoid_f32(zv1.w()));
++
++                d4[lane]      = (xv0 * inv_rms) * wv0 * sv0;
++                d4[lane + 16] = (xv1 * inv_rms) * wv1 * sv1;
++            } else {
++                float sum_sq = 0.0f;
++                float xv[8];
++                #pragma unroll
++                for (int k = 0; k < 8; ++k) {
++                    xv[k] = xr[lane + k * 16];
++                    sum_sq += xv[k] * xv[k];
++                }
++                const float total   = sycl::reduce_over_group(sg, sum_sq, sycl::plus<float>());
++                const float inv_rms = sycl::rsqrt(total * (1.0f / 128.0f) + eps);
++                #pragma unroll
++                for (int k = 0; k < 8; ++k) {
++                    const int idx = (int) lane + k * 16;
++                    dr[idx] = (xv[k] * inv_rms) * wp[idx] * ggml_sycl_op_sigmoid_f32(zr[idx]);
++                }
++            }
++        });
++    return 5;
++}
++
++// TQ #546: 5-node Inkling MoE router-weight norm+scale fusion (48 layers/step):
++//   SUM_ROWS(x[K, nr]) -> SCALE(s1, b1) -> DIV(x, sc1) -> [RESHAPE([1, K, nr])] -> SCALE(s2, b2)
++// Collapses 4 launches into one 1-SG/row zero-SLM kernel (-144 launches/step).
++static int ggml_sycl_try_row_sum_norm_scale_fusion(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {
++    if (!g_ggml_sycl_enable_fusion || i + 3 >= cgraph->n_nodes) {
++        return 0;
++    }
++    ggml_tensor * sr  = cgraph->nodes[i];
++    ggml_tensor * sc1 = cgraph->nodes[i + 1];
++    ggml_tensor * div = cgraph->nodes[i + 2];
++    if (sr->op != GGML_OP_SUM_ROWS || sc1->op != GGML_OP_SCALE || div->op != GGML_OP_DIV) {
++        return 0;
++    }
++    const ggml_tensor * x = sr->src[0];
++    if (x == nullptr || sc1->src[0] != sr || div->src[0] != x || div->src[1] != sc1) {
++        return 0;
++    }
++
++    ggml_tensor * sc2  = nullptr;
++    int           skip = 0;
++    if (i + 4 < cgraph->n_nodes &&
++        cgraph->nodes[i + 3]->op == GGML_OP_RESHAPE &&
++        cgraph->nodes[i + 4]->op == GGML_OP_SCALE) {
++        ggml_tensor * rsh = cgraph->nodes[i + 3];
++        sc2  = cgraph->nodes[i + 4];
++        skip = 4;
++        if (rsh->src[0] != div || rsh->view_src != div || rsh->data != div->data || sc2->src[0] != rsh) {
++            return 0;
++        }
++        // RESHAPE is a view (view_src != nullptr), so ggml_node_has_n_uses() always rejects it.
++        if (ggml_node_get_use_count(cgraph, i + 3) != 1 || (rsh->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++            return 0;
++        }
++    } else if (cgraph->nodes[i + 3]->op == GGML_OP_SCALE) {
++        sc2  = cgraph->nodes[i + 3];
++        skip = 3;
++        if (sc2->src[0] != div) {
++            return 0;
++        }
++    } else {
++        return 0;
++    }
++
++    if (!ggml_sycl_is_flat_contig_f32_545(x) || !ggml_sycl_is_flat_contig_f32_545(sc2)) {
++        return 0;
++    }
++    if (sr->type != GGML_TYPE_F32 || sc1->type != GGML_TYPE_F32 || div->type != GGML_TYPE_F32) {
++        return 0;
++    }
++    const int64_t K  = x->ne[0];
++    const int64_t nr = x->ne[1] * x->ne[2] * x->ne[3];
++    if (K <= 0 || K > 32 || nr <= 0 || nr > INT32_MAX || ggml_nelements(sc2) != K * nr) {
++        return 0;
++    }
++    if (!ggml_node_has_n_uses(cgraph, i, 1) ||
++        !ggml_node_has_n_uses(cgraph, i + 1, 1) ||
++        !ggml_node_has_n_uses(cgraph, i + 2, 1)) {
++        return 0;
++    }
++    if (sc2->data != x->data && ggml_sycl_bytes_overlap(sc2, x)) {
++        return 0;
++    }
++
++    float s1, b1, s2, b2;
++    memcpy(&s1, (const float *) sc1->op_params + 0, sizeof(float));
++    memcpy(&b1, (const float *) sc1->op_params + 1, sizeof(float));
++    memcpy(&s2, (const float *) sc2->op_params + 0, sizeof(float));
++    memcpy(&b2, (const float *) sc2->op_params + 1, sizeof(float));
++
++    const float * xp = (const float *) x->data;
++    float *       dp = (float *) sc2->data;
++    constexpr int64_t SG = 16;
++    constexpr int64_t WG = 128;
++    constexpr int64_t ROWS_PER_WG = WG / SG;
++    const int64_t n_wgs = (nr + ROWS_PER_WG - 1) / ROWS_PER_WG;
++
++    ctx.stream()->parallel_for(
++        sycl::nd_range<1>(sycl::range<1>((size_t) (n_wgs * WG)), sycl::range<1>((size_t) WG)),
++        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
++            auto sg = it.get_sub_group();
++            const int64_t lane = (int64_t) sg.get_local_linear_id();
++            const int64_t row  = (int64_t) it.get_group(0) * ROWS_PER_WG + (int64_t) sg.get_group_linear_id();
++            if (row >= nr) {
++                return;
++            }
++            const float * xr = xp + row * K;
++            float *       dr = dp + row * K;
++            const float v0 = (lane < K)      ? xr[lane]      : 0.0f;
++            const float v1 = (lane + 16 < K) ? xr[lane + 16] : 0.0f;
++            const float sum   = sycl::reduce_over_group(sg, v0 + v1, sycl::plus<float>());
++            const float denom = sum * s1 + b1;
++            if (lane < K) {
++                dr[lane] = (v0 / denom) * s2 + b2;
++            }
++            if (lane + 16 < K) {
++                dr[lane + 16] = (v1 / denom) * s2 + b2;
++            }
++        });
++    return skip;
++}
++
+ // match gated_delta_net + the strided cpy that scatters its state snapshots into the cache
+ // (slot i -> rollback group i, slot 0 newest), so the kernel can write them and skip the cpy.
+ // returns the number of following nodes to skip (0 = no fusion)
+@@ -8446,6 +8713,26 @@
+             i += 2;
+             return;
+         }
++        if (node->op == GGML_OP_RMS_NORM) {
++            const int rsm_skip = ggml_sycl_try_rms_norm_mul_sigmoid_mul_fusion(*sycl_ctx, cgraph, i);
++            if (rsm_skip > 0) {
++                g_sycl_ftrace_kernel = "sycl_rms_norm_mul_sigmoid_mul_fused";
++                *fused_name_out      = "rms_norm_mul_sigmoid_mul";
++                *span_out            = rsm_skip + 1;
++                i += rsm_skip;
++                return;
++            }
++        }
++        if (node->op == GGML_OP_SUM_ROWS) {
++            const int rsn_skip = ggml_sycl_try_row_sum_norm_scale_fusion(*sycl_ctx, cgraph, i);
++            if (rsn_skip > 0) {
++                g_sycl_ftrace_kernel = "sycl_row_sum_norm_scale_fused";
++                *fused_name_out      = "row_sum_norm_scale";
++                *span_out            = rsn_skip + 1;
++                i += rsn_skip;
++                return;
++            }
++        }
+         if (node->op == GGML_OP_RMS_NORM &&
+             ggml_sycl_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD }, {})) {
+             g_sycl_ftrace_kernel = "sycl_rms_norm_mul_add_fused";
+diff --git a/ggml/src/ggml-sycl/ggml-sycl-fusions.h b/ggml/src/ggml-sycl/ggml-sycl-fusions.h
+--- a/ggml/src/ggml-sycl/ggml-sycl-fusions.h
++++ b/ggml/src/ggml-sycl/ggml-sycl-fusions.h
+@@ -20,7 +20,7 @@
+ // catalogue should find it named.
+ #include "ggml-ftrace.h"
+ 
+-#define GGML_SYCL_FUSION_COUNT 25
++#define GGML_SYCL_FUSION_COUNT 27
+ 
+ struct ggml_sycl_fusion_desc {
+     const char * name;
+@@ -66,6 +66,8 @@
+     // 0763: the fused MoE expert-output reduction chain (MUL + K_exp VIEWs + K_exp-1 ADDs)
+     { "moe_combine", "[[\"MUL\",{\"op\":\"ADD\",\"repeat\":true}]]", "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)" },
+     { "add_rms_norm_mul", "[[\"ADD\",\"RMS_NORM\",\"MUL\"]]", "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)" },
++    { "rms_norm_mul_sigmoid_mul", "[[\"RMS_NORM\",\"MUL\",\"SIGMOID\",\"MUL\"]]", "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)" },
++    { "row_sum_norm_scale", "[[\"SUM_ROWS\",\"SCALE\",\"DIV\",\"SCALE\"]]", "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)" },
+     { "rms_norm_mul_add", "[[\"RMS_NORM\",\"MUL\",\"ADD\"]]", "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)" },
+     { "rms_norm_mul", "[[\"RMS_NORM\",\"MUL\"]]", "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)" },
+     { "rms_norm_scale", "[[\"RMS_NORM\",\"SCALE\"]]", "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)" },
+@@ -124,47 +126,49 @@
+         case 4:   // scale_mul
+         case 5:   // moe_combine
+         case 6:   // add_rms_norm_mul
+-        case 7:   // rms_norm_mul_add
+-        case 8:   // rms_norm_mul
+-        case 9:   // rms_norm_scale
+-        case 10:  // add_add
+-        case 11:  // unary_mul
+-        case 12:  // add_unary_mul
+-        case 14:  // ssm_conv_add_silu
+-        case 15:  // ssm_conv_silu
+-        case 16:  // mm_f32_k16_sub_bias: the master switch only
+-        case 17:  // mul_mat_glu: the base paths are always compiled; the ESIMD and XMX arms only widen it
+-        case 18:  // dmmv_q8_0_scale
+-        case 19:  // dot_sigmoid_mul_add
++        case 7:   // rms_norm_mul_sigmoid_mul
++        case 8:   // row_sum_norm_scale
++        case 9:   // rms_norm_mul_add
++        case 10:  // rms_norm_mul
++        case 11:  // rms_norm_scale
++        case 12:  // add_add
++        case 13:  // unary_mul
++        case 14:  // add_unary_mul
++        case 16:  // ssm_conv_add_silu
++        case 17:  // ssm_conv_silu
++        case 18:  // mm_f32_k16_sub_bias: the master switch only
++        case 19:  // mul_mat_glu: the base paths are always compiled; the ESIMD and XMX arms only widen it
++        case 20:  // dmmv_q8_0_scale
++        case 21:  // dot_sigmoid_mul_add
+             off = fusion_off ? "switched off by GGML_SYCL_ENABLE_FUSION" : nullptr;
+             break;
+-        case 13:  // l2_norm_batch: no switch; a multi-device run leaves it to the single-device paths
++        case 15:  // l2_norm_batch: no switch; a multi-device run leaves it to the single-device paths
+             down = f->device_count != 1 ? "path=fallback reason=device what=l2_norm_batch" : nullptr;
+             break;
+-        case 20:  // ssm_conv_window: the window's own switch, then the master
++        case 22:  // ssm_conv_window: the window's own switch, then the master
+             if (!f->fuse_conv_window) {
+                 off = "switched off by GGML_SYCL_FUSE_CONV_WINDOW";
+             } else if (fusion_off) {
+                 off = "switched off by GGML_SYCL_ENABLE_FUSION";
+             }
+             break;
+-        case 21:  // dense_i8_dpas: the arm's switch, the ESIMD master, the grouped-ESIMD mode, the build
++        case 23:  // dense_i8_dpas: the arm's switch, the ESIMD master, the grouped-ESIMD mode, the build
+             off  = !f->dense_i8_dpas ? "switched off by GGML_SYCL_DENSE_I8_DPAS" :
+                    !f->enable_esimd  ? "switched off by GGML_SYCL_ENABLE_ESIMD" :
+                    f->mmid_esimd == 0 ? "switched off by GGML_SYCL_MMID_ESIMD=0" : nullptr;
+             down = f->i8_build ? nullptr : "path=fallback reason=not-built what=dense_i8_dpas";
+             break;
+-        case 22:  // dense_esimd: the max-cols switch (0 off), the ESIMD master, the mode, the build
++        case 24:  // dense_esimd: the max-cols switch (0 off), the ESIMD master, the mode, the build
+             off  = f->dense_esimd_max_cols_off ? "switched off by GGML_SYCL_DENSE_ESIMD_MAX_COLS=0" :
+                    !f->enable_esimd            ? "switched off by GGML_SYCL_ENABLE_ESIMD" :
+                    f->mmid_esimd == 0          ? "switched off by GGML_SYCL_MMID_ESIMD=0" : nullptr;
+             down = f->xmx_build ? nullptr : "path=fallback reason=not-built what=dense_esimd";
+             break;
+-        case 23:  // gemm_dnnl: the DNN switch, then the build
++        case 25:  // gemm_dnnl: the DNN switch, then the build
+             off  = f->enable_dnn ? nullptr : "switched off by GGML_SYCL_ENABLE_DNN";
+             down = f->dnnl_build ? nullptr : "path=fallback reason=not-built what=gemm_dnnl";
+             break;
+-        case 24:  // gemm_mkl: the fallback arm, on in every build
++        case 26:  // gemm_mkl: the fallback arm, on in every build
+             break;
+         default:
+             break;
+diff --git a/tests/test-sycl-fusions.cpp b/tests/test-sycl-fusions.cpp
+--- a/tests/test-sycl-fusions.cpp
++++ b/tests/test-sycl-fusions.cpp
+@@ -2,13 +2,13 @@
+ // a run. A rule test of the pure header, device-free: it includes ggml-sycl-fusions.h and the standard
+ // library only, reads no environment and names no device.
+ //
+-// The table group is the catalogue the writer must be handed: 25 entries - the node loop's fusions in
++// The table group is the catalogue the writer must be handed: 27 entries - the node loop's fusions in
+ // compute_one's order, then the four GEMM dispatch arms - one a line, each with the chains its groups
+ // carry and the switch that owns it. The sycl_fuse entry's chains are the matchers' op sequences; the
+ // test checks their signatures rather than duplicating the whole text.
+ //
+ // The f0 group is the state of every entry in the production Intel build with no switch set: one
+-// device, every switch at its default, the XMX, the Xe2 i8 DPAS file and oneDNN all built - all 25 on.
++// device, every switch at its default, the XMX, the Xe2 i8 DPAS file and oneDNN all built - all 27 on.
+ // The state group is the rule, one row a fact changed: a fusion's own switch is read before its build,
+ // so a switched-off fusion says off and not downgraded; a missing build or a multi-device run says
+ // downgraded, with the reason in the DOWNGRADE key grammar. GGML_SYCL_ENABLE_FUSION is the master
+@@ -41,7 +41,7 @@
+ }
+ 
+ // ---------------------------------------------------------------------------------------------
+-// the expected catalogue: 25 entries, one a line
++// the expected catalogue: 27 entries, one a line
+ 
+ struct expect {
+     const char * name;
+@@ -58,6 +58,8 @@
+     { "scale_mul",         "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)", "[[\"SCALE\",\"MUL\"]]" },
+     { "moe_combine",       "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)", "[[\"MUL\",{\"op\":\"ADD\",\"repeat\":true}]]" },
+     { "add_rms_norm_mul",  "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)", "[[\"ADD\",\"RMS_NORM\",\"MUL\"]]" },
++    { "rms_norm_mul_sigmoid_mul", "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)", "[[\"RMS_NORM\",\"MUL\",\"SIGMOID\",\"MUL\"]]" },
++    { "row_sum_norm_scale", "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)", "[[\"SUM_ROWS\",\"SCALE\",\"DIV\",\"SCALE\"]]" },
+     { "rms_norm_mul_add",  "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)", "[[\"RMS_NORM\",\"MUL\",\"ADD\"]]" },
+     { "rms_norm_mul",      "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)", "[[\"RMS_NORM\",\"MUL\"]]" },
+     { "rms_norm_scale",    "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)", "[[\"RMS_NORM\",\"SCALE\"]]" },
+@@ -94,7 +96,7 @@
+ static void test_table(void) {
+     const ggml_sycl_fusion_desc * t = ggml_sycl_fusion_table();
+ 
+-    CHECK(GGML_SYCL_FUSION_COUNT == 25, "count is %d, expected 25", (int) GGML_SYCL_FUSION_COUNT);
++    CHECK(GGML_SYCL_FUSION_COUNT == 27, "count is %d, expected 27", (int) GGML_SYCL_FUSION_COUNT);
+ 
+     for (int id = 0; id < GGML_SYCL_FUSION_COUNT; id++) {
+         CHECK(same(t[id].name, k_expect[id].name), "table %d name", id);
+@@ -200,7 +202,7 @@
+ 
+         static const named e[] = {
+             OFF("sycl_fuse"), OFF("gdn_cache_fused"), OFF("unary_scale"), OFF("silu_dmmv_q8_0"), OFF("scale_mul"), OFF("moe_combine"),
+-            OFF("add_rms_norm_mul"), OFF("rms_norm_mul_add"),
++            OFF("add_rms_norm_mul"), OFF("rms_norm_mul_sigmoid_mul"), OFF("row_sum_norm_scale"), OFF("rms_norm_mul_add"),
+             OFF("rms_norm_mul"), OFF("rms_norm_scale"), OFF("add_add"), OFF("unary_mul"), OFF("add_unary_mul"),
+             ON("l2_norm_batch"), OFF("ssm_conv_add_silu"), OFF("ssm_conv_silu"), OFF("mm_f32_k16_sub_bias"), OFF("mul_mat_glu"),
+             OFF("dmmv_q8_0_scale"), OFF("dot_sigmoid_mul_add"),

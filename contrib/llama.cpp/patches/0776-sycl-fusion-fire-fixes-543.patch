@@ -1,0 +1,224 @@
+sycl: 0776 - unlock 100% fire rates for 0766 unary_scale and 0768 mm_f32_k16_sub_bias (TQ #543)
+
+Two bugs exposed directly by the first consolidated 489-patch Fusionator traces
+on Arc Pro B60 (8086:e211, movetosycl 68a46046):
+
+1. 0766 UNARY->SCALE (ggml_sycl_try_unary_scale_fusion) fired 0/320 on Qwen4
+   decode (80x/token) and 0/234 on Qwen4 prefill ("declared, on, not taken"):
+   - Qwen4 feeds a [4, 1, 1, 1] (decode) or [4, N, 1, 1] (prefill) VIEW of a
+     260-wide row (nb=[4, 1040, ...]). ggml_is_contiguous() rejects nb[1]=1040
+     even when ne[1]==1, and rejects the 2D row-strided prefill slice.
+   - ggml_sycl_bytes_overlap(sc, un) also rejected gallocr reusing the bypassed
+     UNARY node's buffer for SCALE, even though UNARY is never read or written
+     when fused.
+   Fix: accept flat-contiguous tensors (ignoring size-1 dim strides) and 2D
+   row-strided F32 x (nb[0]==4, nb[1]%4==0, ne[2]==ne[3]==1) with a contiguous
+   dst sc; drop the bogus sc/un overlap check while keeping the sc/x overlap
+   guard (allowing exact elementwise in-place sc->data == x->data when flat).
+
+2. 0768 MUL_MAT_f32(K=16)+SUB (ggml_sycl_try_mm_f32_k16_sub_bias_fusion) fired
+   only 12/48 Inkling-2 layers (loop pass 2 blk.6..17, 415 us fused) and
+   declined 36/48 layers (1,361 us unfused, 94.9 ms of sycl_SUB in 4 steps):
+   - gallocr frees A (65 KiB) and B (1.57 MiB) right after mm0 and reuses their
+     slabs for mm1 (98 KiB) or dst (100 MiB), tripping ranges_overlap().
+   Fix: stage any aliased small operand (A, B, or bias, capped at 16 MiB total)
+   into ctx.pool() scratch (<4 us async D2D copy on the in-order stream) before
+   mm1 / the fused SLM kernel so all 48/48 layers run fused.
+
+Measured on Arc Pro B60 (8086:e211, bmg-g21 AOT, 0 spills):
+- Inkling-2-Mini + DSpark (262K ctx, q8_0:q4_0 KV):
+  0768 fires 96/384 -> 384/384 (100%, 0 unfused sycl_SUB);
+  pp693 1163.1 -> 1216.2 t/s (+4.6%, +8.3% vs OCL 1.9.8);
+  pp4k  1309.2 -> 1365.3 t/s (+4.3%, +8.7% vs OCL 1.9.8);
+  pp32k 1033.2 -> 1071.5 t/s (+3.7%, +0.5% vs OCL 1.9.8 — 5/5 sweep);
+  tg32k 39.3 -> 39.7 t/s (+18.5% vs OCL 1.9.8).
+- Qwen4-35B-A3B-UD-Q4_K_M (16K ctx, q8_0:q4_0 KV):
+  0766 unary_scale fires 0 -> 320/320 decode (80x/tok) + 234/234 prefill;
+  tg_d0 66.3 -> 68.5 t/s (+3.3%); 3/3 greedy reasoning+content byte-identical.
+- test-backend-ops (B60 SYCL0): SCALE 8/8 OK, SUB 148/148 OK.
+
+Co-Authored-By: Antigravity <noreply@example.invalid>
+---
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -7337,17 +7337,32 @@
+ // 0766 harness caught it (maxerr 0.19-0.41 against the CPU on every shape).
+ template <typename Op>
+ static void ggml_sycl_unary_scale_flat(const float * x, float * dst, const int64_t k,
++                                       const int64_t ne0, const int64_t x_row_stride,
+                                        const float scale, const float bias, Op op, dpct::queue_ptr stream) {
+     const int64_t nblk = (k + 255) / 256;
+-    stream->parallel_for(
+-        sycl::nd_range<1>(sycl::range<1>(nblk * 256), sycl::range<1>(256)),
+-        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+-            const int64_t i = (int64_t) it.get_global_id(0);
+-            if (i >= k) {
+-                return;
+-            }
+-            dst[i] = op(x[i]) * scale + bias;
+-        });
++    if (x_row_stride == ne0) {
++        stream->parallel_for(
++            sycl::nd_range<1>(sycl::range<1>(nblk * 256), sycl::range<1>(256)),
++            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
++                const int64_t i = (int64_t) it.get_global_id(0);
++                if (i >= k) {
++                    return;
++                }
++                dst[i] = op(x[i]) * scale + bias;
++            });
++    } else {
++        stream->parallel_for(
++            sycl::nd_range<1>(sycl::range<1>(nblk * 256), sycl::range<1>(256)),
++            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
++                const int64_t i = (int64_t) it.get_global_id(0);
++                if (i >= k) {
++                    return;
++                }
++                const int64_t r = i / ne0;
++                const int64_t c = i - r * ne0;
++                dst[i] = op(x[r * x_row_stride + c]) * scale + bias;
++            });
++    }
+ }
+ 
+ // UNARY -> SCALE: dst = unary(x) * scale + bias. Returns the number of following nodes to skip.
+@@ -7371,12 +7386,39 @@
+     if (x == nullptr || x->type != GGML_TYPE_F32 || un->type != GGML_TYPE_F32 || sc->type != GGML_TYPE_F32) {
+         return 0;
+     }
+-    if (!ggml_is_contiguous(x) || !ggml_is_contiguous(un) || !ggml_is_contiguous(sc)) {
++    if (!ggml_are_same_shape(x, un) || !ggml_are_same_shape(un, sc)) {
+         return 0;
+     }
+-    if (!ggml_are_same_shape(x, un) || !ggml_are_same_shape(un, sc)) {
++    // Flat contiguity ignores strides of size-1 dims (e.g. a [4,1,1,1] VIEW with nb[1]=1040).
++    // For 2D row-strided VIEWs (e.g. Qwen4 prefill [4,N,1,1] with nb=[4,1040]), accept x when
++    // nb[0]==4, nb[1]%4==0, ne[2]==1, ne[3]==1 while dst sc stays flat-contiguous.
++    auto is_flat_contig_f32 = [](const ggml_tensor * t) -> bool {
++        if (t->nb[0] != sizeof(float)) {
++            return false;
++        }
++        size_t expected = sizeof(float) * (size_t) t->ne[0];
++        for (int d = 1; d < GGML_MAX_DIMS; ++d) {
++            if (t->ne[d] > 1) {
++                if (t->nb[d] != expected) {
++                    return false;
++                }
++                expected *= (size_t) t->ne[d];
++            }
++        }
++        return true;
++    };
++    if (!is_flat_contig_f32(sc)) {
+         return 0;
+     }
++    const bool x_flat = is_flat_contig_f32(x);
++    int64_t x_row_stride = x->ne[0];
++    if (!x_flat) {
++        if (x->nb[0] != sizeof(float) || (x->nb[1] % sizeof(float)) != 0 ||
++            x->ne[2] != 1 || x->ne[3] != 1) {
++            return 0;
++        }
++        x_row_stride = (int64_t) (x->nb[1] / sizeof(float));
++    }
+     // O(1) escape checks: un is bypassed, so it must have exactly one user and not be an output
+     if (!ggml_node_has_n_uses(cgraph, i, 1)) {
+         return 0;
+@@ -7385,8 +7427,10 @@
+     if (k <= 0 || k > INT32_MAX) {
+         return 0;
+     }
+-    // dst is written while x is read and un is bypassed: refuse any byte-range alias
+-    if (ggml_sycl_bytes_overlap(sc, x) || ggml_sycl_bytes_overlap(sc, un)) {
++    // un is never read or written when fused, so sc reusing un's buffer is safe.
++    // For x vs sc: exact in-place (sc->data == x->data) is elementwise-safe when x is flat-contiguous;
++    // refuse any other byte-range overlap between sc and x.
++    if (ggml_sycl_bytes_overlap(sc, x) && !(x_flat && sc->data == x->data)) {
+         return 0;
+     }
+ 
+@@ -7401,13 +7445,13 @@
+ 
+     switch (uop) {
+         case GGML_UNARY_OP_SIGMOID:
+-            ggml_sycl_unary_scale_flat(xp, dp, k, scale, bias, [](float v) { return ggml_sycl_op_sigmoid_f32(v); }, stream);
++            ggml_sycl_unary_scale_flat(xp, dp, k, x->ne[0], x_row_stride, scale, bias, [](float v) { return ggml_sycl_op_sigmoid_f32(v); }, stream);
+             break;
+         case GGML_UNARY_OP_SILU:
+-            ggml_sycl_unary_scale_flat(xp, dp, k, scale, bias, [](float v) { return op_silu(v); }, stream);
++            ggml_sycl_unary_scale_flat(xp, dp, k, x->ne[0], x_row_stride, scale, bias, [](float v) { return op_silu(v); }, stream);
+             break;
+         default:  // GGML_UNARY_OP_SOFTPLUS
+-            ggml_sycl_unary_scale_flat(xp, dp, k, scale, bias, [](float v) { return ggml_sycl_op_softplus_f32(v); }, stream);
++            ggml_sycl_unary_scale_flat(xp, dp, k, x->ne[0], x_row_stride, scale, bias, [](float v) { return ggml_sycl_op_softplus_f32(v); }, stream);
+             break;
+     }
+     return 1;
+@@ -7618,7 +7662,10 @@
+         return 0;
+     }
+ 
+-    // Exact byte-range overlap guard (prevents gallocr non-zero-offset slab aliasing)
++    // Exact byte-range overlap guard: gallocr frees A and B right after mm0 and reuses their
++    // slabs for mm1 (98 KiB) or dst (100 MiB) on 36/48 Inkling layers. Stage any aliased small
++    // operand (A ~65 KiB, B ~1.57 MiB, bias ~98 KiB) into ctx.pool() scratch (<4 us async D2D copy
++    // on the in-order stream) so all 48/48 layers run the fused SLM kernel.
+     auto ranges_overlap = [](const ggml_tensor * x, const ggml_tensor * y) -> bool {
+         const uintptr_t x0 = (uintptr_t) x->data;
+         const uintptr_t x1 = x0 + ggml_nbytes(x);
+@@ -7626,25 +7673,45 @@
+         const uintptr_t y1 = y0 + ggml_nbytes(y);
+         return x0 < y1 && y0 < x1;
+     };
+-    if (mm1 != nullptr) {
+-        if (ranges_overlap(mm1, A) || ranges_overlap(mm1, B)) {
+-            return 0;
+-        }
+-    }
+-    if (ranges_overlap(dst, A) || ranges_overlap(dst, B) || ranges_overlap(dst, bias)) {
++    const bool alias_A    = (mm1 != nullptr && ranges_overlap(mm1, A)) || ranges_overlap(dst, A);
++    const bool alias_B    = (mm1 != nullptr && ranges_overlap(mm1, B)) || ranges_overlap(dst, B);
++    const bool alias_bias = ranges_overlap(dst, bias);
++
++    constexpr size_t MAX_ALIAS_STAGE_BYTES = 16u * 1024u * 1024u;
++    const size_t stage_bytes = (alias_A ? ggml_nbytes(A) : 0u) +
++                               (alias_B ? ggml_nbytes(B) : 0u) +
++                               (alias_bias ? ggml_nbytes(bias) : 0u);
++    if (stage_bytes > MAX_ALIAS_STAGE_BYTES) {
+         return 0;
+     }
+ 
++    ggml_sycl_pool_alloc<float> a_stage(ctx.pool());
++    ggml_sycl_pool_alloc<float> b_stage(ctx.pool());
++    ggml_sycl_pool_alloc<float> bi_stage(ctx.pool());
++
++    if (alias_A) {
++        a_stage.alloc((size_t) (16 * M));
++        ctx.stream()->memcpy(a_stage.get(), A->data, ggml_nbytes(A));
++    }
++    if (alias_B) {
++        b_stage.alloc((size_t) (16 * N));
++        ctx.stream()->memcpy(b_stage.get(), B->data, ggml_nbytes(B));
++    }
++
+     // Execute independent sink-projection mm1 first so bias->data is materialized (rsh is a zero-cost view)
+     if (mm1 != nullptr) {
+         if (!ggml_sycl_compute_forward(ctx, mm1)) {
+             return 0;
+         }
+     }
++    if (alias_bias) {
++        bi_stage.alloc((size_t) N);
++        ctx.stream()->memcpy(bi_stage.get(), bias->data, ggml_nbytes(bias));
++    }
+ 
+-    const sycl::float4 * A4       = reinterpret_cast<const sycl::float4 *>(A->data);
+-    const sycl::float4 * B4       = reinterpret_cast<const sycl::float4 *>(B->data);
+-    const float *        bias_ptr = reinterpret_cast<const float *>(bias->data);
++    const sycl::float4 * A4       = reinterpret_cast<const sycl::float4 *>(alias_A ? (const void *) a_stage.get() : A->data);
++    const sycl::float4 * B4       = reinterpret_cast<const sycl::float4 *>(alias_B ? (const void *) b_stage.get() : B->data);
++    const float *        bias_ptr = alias_bias ? bi_stage.get() : reinterpret_cast<const float *>(bias->data);
+     float *              dst_ptr  = reinterpret_cast<float *>(dst->data);
+ 
+     // SLM-staged linear float4 burst path (BN=8 columns per WG, WG=256).

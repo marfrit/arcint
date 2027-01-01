@@ -1,0 +1,1178 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Thu, 31 Dec 2026 20:20:00 +0100
+Subject: [PATCH] sycl: 0731 - calibrate SYCL Fusionator trace drain floor + real-kernel hardware event profiling (TQ #527)
+
+Follow-up to 0730 after the #523b finding on Intel Level Zero: empty
+SYCL command-group markers ([](sycl::handler &) {}) submit zero device
+work and complete out-of-order at host submission time rather than GPU
+execution completion, causing device_us to under-report real GPU compute
+by orders of magnitude on context-scaling kernels.
+
+Strictly opt-in behind GGML_SYCL_FUSIONATOR_TRACE (zero cost, zero
+allocation, zero waits when unset):
+
+ - ggml-sycl-ftrace-calib.h (pure, CPU-testable header) +
+   tests/test-sycl-ftrace-calib.cpp (74 device-free rule checks):
+   flag parsing (GGML_SYCL_FTRACE_DRAIN and legacy alias
+   GGML_SYCL_FTRACE_HOSTCLOCK), tiny/NOP op classification, real-kernel
+   marker hardware ordering check (marker_start >= work_end), drain
+   floor calibration (median of tiny/NOP ops in graph with probe NOP
+   fallback), and hardware-event accounting with unsigned underflow
+   protection and launch-bubble separation.
+
+ - Replace every empty command-group marker in ggml-sycl.cpp with a
+   real 1-work-item device kernel marker targeting a 4-byte sentinel
+   allocated once on the traced device when tracing is enabled. During
+   init, probe real-kernel marker ordering directly after the 1024 MiB
+   read kernel (falling back to calibrated drain mode with a WARN if
+   marker_start < work_end), measure back-to-back marker floor/self
+   durations, and measure the NOP per-node drain fence floor.
+
+ - Support explicit calibrated drain mode (GGML_SYCL_FTRACE_DRAIN=1),
+   sampling uninstrumented graph wall during skipped warm-up graphs
+   (SKIP >= 1) and recording floor calibration and untraced-wall
+   reconciliation metadata into the trace header run object
+   (sycl_ftrace_mode, sycl_ftrace_marker_ordered,
+   sycl_ftrace_marker_floor_ns, sycl_ftrace_marker_self_ns,
+   sycl_ftrace_drain_floor_ns, sycl_ftrace_untraced_wall_ns), plus a
+   per-graph ftrace-reconcile INFO summary separating sum(hw_kernel_ns)
+   or sum(cal_ns) from launch bubbles and removed fence floor.
+
+Co-Authored-By: Antigravity <noreply@example.invalid>
+---
+diff --git a/ggml/src/ggml-sycl/ggml-sycl-ftrace-calib.h b/ggml/src/ggml-sycl/ggml-sycl-ftrace-calib.h
+new file mode 100644
+index 0000000..a207dc3
+--- /dev/null
++++ b/ggml/src/ggml-sycl/ggml-sycl-ftrace-calib.h
+@@ -0,0 +1,350 @@
++#pragma once
++// 0731: SYCL Fusionator trace calibration & hardware-event accounting, pure (CPU-testable).
++//
++// Follow-up to 0730 after the #523b finding on Intel Level Zero: empty SYCL command-group markers
++// ([](sycl::handler &) {}) submit zero device work and complete out-of-order at host submit time
++// instead of GPU execution completion. This header holds the pure rules used by ggml-sycl.cpp:
++//
++//  1. Opt-in calibrated drain mode (GGML_SYCL_FTRACE_DRAIN=1, alias GGML_SYCL_FTRACE_HOSTCLOCK=1):
++//     estimates the per-node wait fence floor t_floor from the median of tiny/NOP ops in the graph
++//     (falling back to the init probe NOP drain floor when a graph lacks tiny ops), subtracts
++//     t_floor clamped at 0, and reconciles sum(raw), sum(cal), and sum(floor) against host wall.
++//  2. Hardware-event marker verification and accounting: checks that a real 1-work-item device
++//     kernel marker executes strictly after a preceding real GPU work kernel on the in-order queue
++//     (marker_start >= work_end), guards against unsigned timestamp underflow, and separates
++//     sum(hw_kernel_ns) from marker time and untraced-wall launch bubbles.
++//
++// Zero overhead when GGML_SYCL_FUSIONATOR_TRACE is unset: ggml-sycl.cpp only enters these paths
++// behind ggml_ftrace_config_env()->enabled.
++
++#include "ggml.h"
++
++#include <algorithm>
++#include <cctype>
++#include <cstdint>
++#include <cstring>
++#include <vector>
++
++// Parse a boolean-style env flag (GGML_SYCL_FTRACE_DRAIN / GGML_SYCL_FTRACE_HOSTCLOCK).
++// Unset, empty, "0", "false", "off", "no" -> false. "1", "true", "on", "yes", or >0 -> true.
++static inline bool ggml_sycl_ftrace_parse_flag(const char * val) {
++    if (val == nullptr || val[0] == 0) {
++        return false;
++    }
++    // Trim leading ASCII whitespace
++    while (*val && std::isspace((unsigned char) *val)) {
++        ++val;
++    }
++    if (*val == 0) {
++        return false;
++    }
++    auto ieq = [](const char * a, const char * b) -> bool {
++        while (*a && *b) {
++            if (std::tolower((unsigned char) *a) != std::tolower((unsigned char) *b)) {
++                return false;
++            }
++            ++a;
++            ++b;
++        }
++        while (*a && std::isspace((unsigned char) *a)) {
++            ++a;
++        }
++        return *a == 0 && *b == 0;
++    };
++    if (ieq(val, "0") || ieq(val, "false") || ieq(val, "off") || ieq(val, "no")) {
++        return false;
++    }
++    if (ieq(val, "1") || ieq(val, "true") || ieq(val, "on") || ieq(val, "yes")) {
++        return true;
++    }
++    char * end = nullptr;
++    const long long n = std::strtoll(val, &end, 10);
++    if (end != val) {
++        return n > 0;
++    }
++    return false;
++}
++
++// Resolve explicit drain mode from primary and legacy alias env strings.
++// Primary (GGML_SYCL_FTRACE_DRAIN) wins whenever it is set (even if "0"), so a caller can
++// explicitly turn drain off even if GGML_SYCL_FTRACE_HOSTCLOCK is set in the environment.
++static inline bool ggml_sycl_ftrace_drain_requested(const char * drain_val, const char * hostclock_val) {
++    if (drain_val != nullptr && drain_val[0] != 0) {
++        return ggml_sycl_ftrace_parse_flag(drain_val);
++    }
++    return ggml_sycl_ftrace_parse_flag(hostclock_val);
++}
++
++// Classify tiny/NOP ops whose drain-and-clock time is dominated by the per-node fence floor t_floor.
++// Heavy compute/memory ops (GEMM, FA, GDN, SSM, norms, RoPE, softmax) are never treated as tiny.
++static inline bool ggml_sycl_ftrace_is_tiny_op(enum ggml_op op, int64_t nelements) {
++    if (nelements <= 0) {
++        return false;
++    }
++    switch (op) {
++        // Always excluded: compute-bound or large reduction/attention ops
++        case GGML_OP_MUL_MAT:
++        case GGML_OP_MUL_MAT_ID:
++        case GGML_OP_OUT_PROD:
++        case GGML_OP_FLASH_ATTN_EXT:
++        case GGML_OP_GATED_DELTA_NET:
++        case GGML_OP_SSM_CONV:
++        case GGML_OP_SSM_SCAN:
++        case GGML_OP_RWKV_WKV6:
++        case GGML_OP_RWKV_WKV7:
++        case GGML_OP_SOFT_MAX:
++        case GGML_OP_RMS_NORM:
++        case GGML_OP_NORM:
++        case GGML_OP_GROUP_NORM:
++        case GGML_OP_L2_NORM:
++        case GGML_OP_ROPE:
++            return false;
++
++        // Tiny / metadata / trivial ops (matching #523b floor calibration class)
++        case GGML_OP_ARANGE:
++        case GGML_OP_FILL:
++        case GGML_OP_LOG:
++        case GGML_OP_CLAMP:
++        case GGML_OP_SCALE:
++        case GGML_OP_CPY:
++        case GGML_OP_CONT:
++        case GGML_OP_DUP:
++        case GGML_OP_SET_ROWS:
++        case GGML_OP_GET_ROWS:
++        case GGML_OP_ARGSORT:
++        case GGML_OP_ARGMAX:
++        case GGML_OP_ACC:
++            return nelements <= 4096;
++
++        // Other lightweight elementwise ops qualify only for very small tensors
++        case GGML_OP_ADD:
++        case GGML_OP_SUB:
++        case GGML_OP_MUL:
++        case GGML_OP_DIV:
++        case GGML_OP_SQR:
++        case GGML_OP_SQRT:
++        case GGML_OP_UNARY:
++        case GGML_OP_REPEAT:
++        case GGML_OP_CONCAT:
++        case GGML_OP_PAD:
++            return nelements <= 1024;
++
++        default:
++            return false;
++    }
++}
++
++static inline uint64_t ggml_sycl_ftrace_delta_u64(uint64_t hi, uint64_t lo) {
++    return hi >= lo ? (hi - lo) : 0ull;
++}
++
++static inline uint64_t ggml_sycl_ftrace_median_u64(std::vector<uint64_t> v) {
++    if (v.empty()) {
++        return 0ull;
++    }
++    std::sort(v.begin(), v.end());
++    const size_t n = v.size();
++    if ((n & 1u) != 0u) {
++        return v[n / 2];
++    }
++    const uint64_t a = v[n / 2 - 1];
++    const uint64_t b = v[n / 2];
++    return a + (b - a) / 2;
++}
++
++// Verify that a real-kernel marker event executes strictly in-order AFTER a real GPU work kernel
++// on the in-order queue and reports non-inverted hardware timestamps.
++// Catches Intel Level Zero empty command-group out-of-order completion deterministically.
++static inline bool ggml_sycl_ftrace_check_marker_order(
++    uint64_t work_start_ns,
++    uint64_t work_end_ns,
++    uint64_t marker_start_ns,
++    uint64_t marker_end_ns
++) {
++    if (work_end_ns <= work_start_ns) {
++        return false;
++    }
++    if (marker_end_ns < marker_start_ns) {
++        return false;
++    }
++    if (marker_start_ns < work_end_ns) {
++        return false;
++    }
++    return true;
++}
++
++enum ggml_sycl_ftrace_floor_source {
++    GGML_SYCL_FTRACE_FLOOR_NONE = 0,
++    GGML_SYCL_FTRACE_FLOOR_GRAPH_TINY_MEDIAN,
++    GGML_SYCL_FTRACE_FLOOR_PROBE_NOP_MEDIAN,
++};
++
++static inline const char * ggml_sycl_ftrace_floor_source_name(enum ggml_sycl_ftrace_floor_source src) {
++    switch (src) {
++        case GGML_SYCL_FTRACE_FLOOR_GRAPH_TINY_MEDIAN: return "graph-tiny-median";
++        case GGML_SYCL_FTRACE_FLOOR_PROBE_NOP_MEDIAN:  return "probe-nop-median";
++        default:                                       return "none";
++    }
++}
++
++struct ggml_sycl_ftrace_drain_summary {
++    size_t   n_measured;
++    size_t   n_tiny_samples;
++    uint64_t t_floor_ns;
++    enum ggml_sycl_ftrace_floor_source floor_source;
++    uint64_t sum_raw_ns;
++    uint64_t sum_cal_ns;
++    uint64_t sum_floor_removed_ns;
++    uint64_t graph_wall_ns;
++    int64_t  untraced_wall_ns;   // < 0 when unavailable (e.g. SKIP=0)
++    double   unattributed_us;
++    double   reconcile_ratio;    // sum_cal_ns / untraced_wall_ns, or -1.0 if untraced_wall_ns <= 0
++};
++
++// Calibrate per-node drain-and-clock measurements for one graph.
++// Writes floor-subtracted device_us into out_device_us[i] for every measured node (i where measured[i] != 0).
++static inline ggml_sycl_ftrace_drain_summary ggml_sycl_ftrace_calibrate_drain(
++    const std::vector<uint64_t> & raw_ns,
++    const std::vector<uint8_t>  & measured,
++    const std::vector<uint8_t>  & is_tiny,
++    uint64_t                      probe_floor_ns,
++    uint64_t                      graph_wall_ns,
++    int64_t                       untraced_wall_ns,
++    std::vector<double>         & out_device_us,
++    size_t                        min_tiny_samples = 5
++) {
++    ggml_sycl_ftrace_drain_summary s{};
++    s.graph_wall_ns    = graph_wall_ns;
++    s.untraced_wall_ns = untraced_wall_ns;
++    s.reconcile_ratio  = -1.0;
++
++    const size_t n = raw_ns.size();
++    out_device_us.assign(n, -1.0);
++
++    std::vector<uint64_t> tiny_samples;
++    tiny_samples.reserve(64);
++
++    for (size_t i = 0; i < n; i++) {
++        if (i < measured.size() && measured[i]) {
++            ++s.n_measured;
++            if (i < is_tiny.size() && is_tiny[i]) {
++                tiny_samples.push_back(raw_ns[i]);
++            }
++        }
++    }
++
++    s.n_tiny_samples = tiny_samples.size();
++    if (tiny_samples.size() >= min_tiny_samples) {
++        s.t_floor_ns   = ggml_sycl_ftrace_median_u64(tiny_samples);
++        s.floor_source = GGML_SYCL_FTRACE_FLOOR_GRAPH_TINY_MEDIAN;
++    } else if (probe_floor_ns > 0ull) {
++        s.t_floor_ns   = probe_floor_ns;
++        s.floor_source = GGML_SYCL_FTRACE_FLOOR_PROBE_NOP_MEDIAN;
++    } else {
++        s.t_floor_ns   = 0ull;
++        s.floor_source = GGML_SYCL_FTRACE_FLOOR_NONE;
++    }
++
++    for (size_t i = 0; i < n; i++) {
++        if (i < measured.size() && measured[i]) {
++            const uint64_t raw = raw_ns[i];
++            const uint64_t cal = ggml_sycl_ftrace_delta_u64(raw, s.t_floor_ns);
++            s.sum_raw_ns += raw;
++            s.sum_cal_ns += cal;
++            out_device_us[i] = (double) cal / 1000.0;
++        }
++    }
++
++    s.sum_floor_removed_ns = ggml_sycl_ftrace_delta_u64(s.sum_raw_ns, s.sum_cal_ns);
++    const uint64_t unattrib_ns = ggml_sycl_ftrace_delta_u64(graph_wall_ns, s.sum_cal_ns);
++    s.unattributed_us = (double) unattrib_ns / 1000.0;
++    if (untraced_wall_ns > 0) {
++        s.reconcile_ratio = (double) s.sum_cal_ns / (double) untraced_wall_ns;
++    }
++    return s;
++}
++
++struct ggml_sycl_ftrace_hw_stamp {
++    uint64_t start_ns;
++    uint64_t end_ns;
++    bool     ok;
++};
++
++struct ggml_sycl_ftrace_hw_summary {
++    size_t   n_bursts;
++    bool     any_bad;
++    uint64_t sum_hw_kernel_ns;
++    uint64_t sum_marker_ns;
++    uint64_t hw_span_ns;
++    uint64_t unattributed_hw_ns;
++    uint64_t graph_wall_ns;
++    int64_t  untraced_wall_ns;   // < 0 when unavailable
++    uint64_t launch_bubble_ns;   // max(0, untraced_wall_ns - sum_hw_kernel_ns) when untraced_wall_ns > 0
++    double   unattributed_us;    // -1.0 when any_bad
++};
++
++// Account hardware-event timestamps from real-kernel markers bracketing each node burst.
++// stamps[0] = graph begin marker, stamps[1..M-2] = per-burst markers, stamps[M-1] = graph end marker.
++// Writes per-burst device_us (in microseconds, or -1.0 on bad stamp) into out_burst_us[0..M-3].
++static inline ggml_sycl_ftrace_hw_summary ggml_sycl_ftrace_account_hw(
++    const std::vector<ggml_sycl_ftrace_hw_stamp> & stamps,
++    uint64_t                                       graph_wall_ns,
++    int64_t                                        untraced_wall_ns,
++    std::vector<double>                          & out_burst_us
++) {
++    ggml_sycl_ftrace_hw_summary s{};
++    s.graph_wall_ns    = graph_wall_ns;
++    s.untraced_wall_ns = untraced_wall_ns;
++    s.unattributed_us  = -1.0;
++
++    if (stamps.size() < 2) {
++        s.any_bad = true;
++        out_burst_us.clear();
++        return s;
++    }
++
++    const size_t n_bursts = stamps.size() - 2;
++    s.n_bursts = n_bursts;
++    out_burst_us.assign(n_bursts, -1.0);
++
++    const bool ok_begin = stamps.front().ok;
++    const bool ok_end   = stamps.back().ok;
++    uint64_t prev_end   = stamps.front().end_ns;
++    bool     prev_ok    = ok_begin;
++    bool     any_bad    = !ok_begin || !ok_end;
++
++    for (size_t k = 0; k < n_bursts; k++) {
++        const ggml_sycl_ftrace_hw_stamp & st = stamps[k + 1];
++        if (!st.ok) {
++            any_bad = true;
++            prev_ok = false;
++            out_burst_us[k] = -1.0;
++            continue;
++        }
++        s.sum_marker_ns += ggml_sycl_ftrace_delta_u64(st.end_ns, st.start_ns);
++        if (prev_ok) {
++            const uint64_t gap_ns = ggml_sycl_ftrace_delta_u64(st.start_ns, prev_end);
++            s.sum_hw_kernel_ns += gap_ns;
++            out_burst_us[k] = (double) gap_ns / 1000.0;
++        } else {
++            out_burst_us[k] = -1.0;
++            any_bad = true;
++        }
++        prev_end = st.end_ns;
++        prev_ok  = true;
++    }
++
++    s.any_bad = any_bad;
++    if (!any_bad) {
++        s.hw_span_ns = ggml_sycl_ftrace_delta_u64(stamps.back().start_ns, stamps.front().end_ns);
++        const uint64_t accounted = s.sum_hw_kernel_ns + s.sum_marker_ns;
++        s.unattributed_hw_ns = ggml_sycl_ftrace_delta_u64(s.hw_span_ns, accounted);
++        s.unattributed_us = (double) s.unattributed_hw_ns / 1000.0;
++        if (untraced_wall_ns > 0) {
++            s.launch_bubble_ns = ggml_sycl_ftrace_delta_u64((uint64_t) untraced_wall_ns, s.sum_hw_kernel_ns);
++        } else {
++            s.launch_bubble_ns = s.unattributed_hw_ns;
++        }
++    }
++    return s;
++}
+diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
+index 3458c72..4da5be6 100644
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -16,6 +16,8 @@
+ #include <time.h>
+ // 0730: the trace's fusion catalogue (the declared fusions and the state of each in a run)
+ #include "ggml-sycl-fusions.h"
++// 0731: calibrated drain floor & real-kernel hardware-event marker accounting
++#include "ggml-sycl-ftrace-calib.h"
+ 
+ thread_local const char * g_sycl_ftrace_kernel = nullptr;
+ #include <array>
+@@ -7313,13 +7315,39 @@ static void ggml_backend_sycl_graph_compute_one(ggml_backend_sycl_context * sycl
+ // and says so in the log once (not silently).
+ 
+ struct ggml_sycl_ftrace_profile {
+-    bool   ok;
+-    double gbs;        // the read kernel's bandwidth, GB/s (10^9 bytes/s)
+-    double us;         // one minimal launch, end to end, microseconds
+-    char   reason[96]; // set when ok is false: what failed
++    bool     ok;
++    double   gbs;              // the read kernel's bandwidth, GB/s (10^9 bytes/s)
++    double   us;               // one minimal launch, end to end, microseconds
++    bool     marker_ordered;   // 0731: real-kernel marker ran strictly after work kernel on in-order queue
++    uint64_t marker_floor_ns;  // 0731: median inter-marker gap (ns) between back-to-back real-kernel markers
++    uint64_t marker_self_ns;   // 0731: median single real-kernel marker execution time (ns)
++    uint64_t drain_floor_ns;   // 0731: median per-node drain-and-clock NOP fence floor (ns)
++    char     reason[96];       // set when ok is false: what failed
+ };
+ 
+-static bool g_sycl_ftrace_profiling = false;   // the queue's stamps are readable: set once at the init
++static bool       g_sycl_ftrace_profiling        = false;   // the queue's stamps are readable and ordered: set once at the init
++static bool       g_sycl_ftrace_drain_mode       = false;   // 0731: explicit calibrated drain mode (GGML_SYCL_FTRACE_DRAIN=1)
++static bool       g_sycl_ftrace_marker_ordered   = false;   // 0731: ordering self-check verdict
++static uint64_t   g_sycl_ftrace_marker_floor_ns  = 0;       // 0731: probed inter-marker floor (ns)
++static uint64_t   g_sycl_ftrace_marker_self_ns   = 0;       // 0731: probed marker kernel self duration (ns)
++static uint64_t   g_sycl_ftrace_drain_floor_ns   = 0;       // 0731: probed NOP drain fence floor (ns)
++static int64_t    g_sycl_ftrace_untraced_wall_ns[GGML_FTRACE_PHASE_COUNT] = { -1, -1, -1, -1, -1, -1 }; // 0731: per-phase skipped uninstrumented graph wall (ns)
++static int        g_sycl_ftrace_skipped_graphs[GGML_FTRACE_PHASE_COUNT]   = { 0, 0, 0, 0, 0, 0 };       // 0731: per-phase skipped graphs measured before recording
++
++static int ggml_sycl_ftrace_phase_bucket(const char ** out_name = nullptr) {
++    int64_t rows = 0, pos0 = -1;
++    const uint64_t gen = ggml_ftrace_get_ubatch(&rows, &pos0);
++    const char * name = ggml_ftrace_phase_name(ggml_ftrace_get_phase(), gen > 0 ? rows : 0);
++    if (out_name) {
++        *out_name = name;
++    }
++    if (std::strcmp(name, "prefill") == 0)       { return (int) GGML_FTRACE_PHASE_PREFILL; }
++    if (std::strcmp(name, "decode") == 0)        { return (int) GGML_FTRACE_PHASE_DECODE; }
++    if (std::strcmp(name, "mtp") == 0)           { return (int) GGML_FTRACE_PHASE_MTP; }
++    if (std::strcmp(name, "dspark-verify") == 0) { return (int) GGML_FTRACE_PHASE_DSPARK_VERIFY; }
++    return (int) GGML_FTRACE_PHASE_OTHER;
++}
++static uint32_t * g_sycl_ftrace_marker_buf       = nullptr; // 0731: 4-byte device sentinel for real-kernel markers
+ 
+ static const char * ggml_sycl_ftrace_method_bw() {
+     static std::string text;
+@@ -7361,10 +7389,14 @@ static double ggml_sycl_ftrace_median(std::vector<double> v) {
+ // xorshift bytes with a read-back check for the bandwidth, and 10000 minimal launches end to end
+ // for the launch cost. One gigabyte of host and device memory, once, at the first traced graph.
+ static void ggml_sycl_ftrace_probe(queue_ptr stream, struct ggml_sycl_ftrace_profile * out) {
+-    out->ok       = false;
+-    out->gbs      = 0.0;
+-    out->us       = 0.0;
+-    out->reason[0] = '\0';
++    out->ok              = false;
++    out->gbs             = 0.0;
++    out->us              = 0.0;
++    out->marker_ordered  = false;
++    out->marker_floor_ns = 0;
++    out->marker_self_ns  = 0;
++    out->drain_floor_ns  = 0;
++    out->reason[0]       = '\0';
+ 
+     const size_t bytes  = 1073741824;                        // 1024 MiB, the read kernel's stream
+     const size_t nwords = bytes / sizeof(uint64_t);          // 134217728 xorshift words
+@@ -7432,18 +7464,43 @@ static void ggml_sycl_ftrace_probe(queue_ptr stream, struct ggml_sycl_ftrace_pro
+             res4[gid] = acc[0] ^ acc[1] ^ acc[2] ^ acc[3];
+         };
+ 
++        // 0731: real 1-work-item device kernel used for launch probe, ordering self-check, and floor calibration
++        auto knop = [nop](sycl::handler & h) {
++            h.parallel_for(sycl::range<1>(1), [nop](sycl::id<1> i) {
++                if (i[0] == 0xffffffffu) {
++                    *(uint32_t *) nop = 0u;
++                }
++            });
++        };
++
+         std::vector<double> bw_samples;
+         for (int run = 0; run < 10; run++) {
+             const auto t0 = std::chrono::steady_clock::now();
+             sycl::event ev = stream->submit([kread, rng](sycl::handler & h) {
+                 h.parallel_for(rng, kread);
+             });
++            // 0731: on the last timed run, enqueue a real-kernel marker immediately after the work
++            // kernel (no host wait in between) and verify strict in-order GPU timestamp ordering.
++            if (g_sycl_ftrace_profiling && run == 9) {
++                sycl::event ev_mark = stream->submit(knop);
++                ev_mark.wait();
++                const uint64_t wa = ev.get_profiling_info<sycl::info::event_profiling::command_start>();
++                const uint64_t wb = ev.get_profiling_info<sycl::info::event_profiling::command_end>();
++                const uint64_t ma = ev_mark.get_profiling_info<sycl::info::event_profiling::command_start>();
++                const uint64_t mb = ev_mark.get_profiling_info<sycl::info::event_profiling::command_end>();
++                out->marker_ordered = ggml_sycl_ftrace_check_marker_order(wa, wb, ma, mb);
++                const double us = (double) ggml_sycl_ftrace_delta_u64(wb, wa) / 1000.0;
++                if (us > 0.0) {
++                    bw_samples.push_back(bytes / us / 1000.0);
++                }
++                continue;
++            }
+             ev.wait();
+             double us;
+             if (g_sycl_ftrace_profiling) {
+                 const uint64_t a = ev.get_profiling_info<sycl::info::event_profiling::command_start>();
+                 const uint64_t b = ev.get_profiling_info<sycl::info::event_profiling::command_end>();
+-                us = (double) (b - a) / 1000.0;
++                us = (double) ggml_sycl_ftrace_delta_u64(b, a) / 1000.0;
+             } else {
+                 us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+             }
+@@ -7464,13 +7521,6 @@ static void ggml_sycl_ftrace_probe(queue_ptr stream, struct ggml_sycl_ftrace_pro
+         } else {
+             // 4. the launch cost: 10000 minimal launches end to end, divided by 10000 (0278's
+             // method); one warm-up round for the JIT, then nine rounds, median
+-            auto knop = [nop](sycl::handler & h) {
+-                h.parallel_for(sycl::range<1>(1), [nop](sycl::id<1> i) {
+-                    if (i[0] == 0xffffffffu) {
+-                        *(uint32_t *) nop = 0u;
+-                    }
+-                });
+-            };
+             std::vector<double> lc_samples;
+             for (int run = 0; run < 10; run++) {
+                 const auto t0 = std::chrono::steady_clock::now();
+@@ -7486,6 +7536,47 @@ static void ggml_sycl_ftrace_probe(queue_ptr stream, struct ggml_sycl_ftrace_pro
+             }
+             out->us = ggml_sycl_ftrace_median(lc_samples);
+ 
++            // 5. 0731: real-kernel marker gap floor & marker self duration (65 back-to-back markers)
++            if (g_sycl_ftrace_profiling && out->marker_ordered) {
++                std::vector<sycl::event> mevs;
++                mevs.reserve(65);
++                for (int j = 0; j < 65; j++) {
++                    mevs.push_back(stream->submit(knop));
++                }
++                stream->wait();
++                std::vector<uint64_t> gaps;
++                std::vector<uint64_t> selfs;
++                gaps.reserve(64);
++                selfs.reserve(64);
++                uint64_t prev_e = mevs[0].get_profiling_info<sycl::info::event_profiling::command_end>();
++                for (int j = 1; j < 65; j++) {
++                    const uint64_t ms = mevs[j].get_profiling_info<sycl::info::event_profiling::command_start>();
++                    const uint64_t me = mevs[j].get_profiling_info<sycl::info::event_profiling::command_end>();
++                    gaps.push_back(ggml_sycl_ftrace_delta_u64(ms, prev_e));
++                    selfs.push_back(ggml_sycl_ftrace_delta_u64(me, ms));
++                    prev_e = me;
++                }
++                out->marker_floor_ns = ggml_sycl_ftrace_median_u64(gaps);
++                out->marker_self_ns  = ggml_sycl_ftrace_median_u64(selfs);
++            }
++
++            // 6. 0731: per-node drain-and-clock NOP fence floor (16 warm-up + 64 timed)
++            {
++                std::vector<uint64_t> drain_samples;
++                drain_samples.reserve(64);
++                for (int j = 0; j < 80; j++) {
++                    stream->wait();
++                    const auto dt0 = std::chrono::steady_clock::now();
++                    stream->submit(knop);
++                    stream->wait();
++                    const auto dt1 = std::chrono::steady_clock::now();
++                    if (j >= 16) {
++                        drain_samples.push_back((uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(dt1 - dt0).count());
++                    }
++                }
++                out->drain_floor_ns = ggml_sycl_ftrace_median_u64(drain_samples);
++            }
++
+             if (!(out->us > 0.0)) {
+                 std::snprintf(out->reason, sizeof(out->reason), "the launch loop measured nothing");
+             } else {
+@@ -7569,20 +7660,39 @@ static void ggml_sycl_ftrace_init(ggml_backend_sycl_context * sycl_ctx) {
+     g_sycl_ftrace_init_done   = true;
+     g_sycl_ftrace_init_device = sycl_ctx->device;
+ 
+-    // the queue's stamps are the trace's device times. The queues were created with
+-    // enable_profiling() when the knob is on (dpct/helper.hpp); a driver that does not stamp them
+-    // anyway is told here, once, and the trace falls back to the host clock (0701's drain).
++    // 0731: explicit calibrated drain mode (strictly opt-in behind GGML_SYCL_FUSIONATOR_TRACE)
++    g_sycl_ftrace_drain_mode = ggml_sycl_ftrace_drain_requested(
++        std::getenv("GGML_SYCL_FTRACE_DRAIN"),
++        std::getenv("GGML_SYCL_FTRACE_HOSTCLOCK"));
++
++    // 0731: allocate persistent 4-byte device sentinel for real-kernel markers and verify hardware
++    // event profiling with a real 1-work-item device kernel (never an empty command group, which
++    // Intel Level Zero completes out-of-order at host submit time).
+     {
+         queue_ptr st = sycl_ctx->stream();
+-        try {
+-            sycl::event ev = st->submit([](sycl::handler &) {});
+-            ev.wait();
+-            (void) ev.get_profiling_info<sycl::info::event_profiling::command_start>();
+-            g_sycl_ftrace_profiling = true;
+-        } catch (const sycl::exception &) {
++        g_sycl_ftrace_marker_buf = sycl::malloc_device<uint32_t>(1, *st);
++        if (g_sycl_ftrace_marker_buf != nullptr) {
++            uint32_t * mbuf = g_sycl_ftrace_marker_buf;
++            try {
++                sycl::event ev = st->submit([mbuf](sycl::handler & h) {
++                    h.parallel_for(sycl::range<1>(1), [mbuf](sycl::id<1> idx) {
++                        if (idx[0] == 0xffffffffu) {
++                            *mbuf = 0u;
++                        }
++                    });
++                });
++                ev.wait();
++                (void) ev.get_profiling_info<sycl::info::event_profiling::command_start>();
++                (void) ev.get_profiling_info<sycl::info::event_profiling::command_end>();
++                g_sycl_ftrace_profiling = true;
++            } catch (const sycl::exception &) {
++                g_sycl_ftrace_profiling = false;
++                GGML_LOG_WARN("ggml_sycl: fusionator: queue profiling is unavailable: node timings fall "
++                              "back to calibrated drain mode (a wait per node), not the device's stamps\n");
++            }
++        } else {
+             g_sycl_ftrace_profiling = false;
+-            GGML_LOG_WARN("ggml_sycl: fusionator: queue profiling is unavailable: node timings fall "
+-                          "back to the host clock (a wait per node), not the device's stamps\n");
++            GGML_LOG_WARN("ggml_sycl: fusionator: marker buffer allocation failed: falling back to calibrated drain mode\n");
+         }
+     }
+ 
+@@ -7602,13 +7712,40 @@ static void ggml_sycl_ftrace_init(ggml_backend_sycl_context * sycl_ctx) {
+ 
+     struct ggml_sycl_ftrace_profile prof;
+     ggml_sycl_ftrace_probe(sycl_ctx->stream(), &prof);
++    g_sycl_ftrace_marker_ordered  = prof.marker_ordered;
++    g_sycl_ftrace_marker_floor_ns = prof.marker_floor_ns;
++    g_sycl_ftrace_marker_self_ns  = prof.marker_self_ns;
++    g_sycl_ftrace_drain_floor_ns  = prof.drain_floor_ns;
++
++    if (g_sycl_ftrace_profiling && !g_sycl_ftrace_marker_ordered) {
++        g_sycl_ftrace_profiling = false;
++        GGML_LOG_WARN("ggml_sycl: fusionator: real-kernel marker ordering check failed "
++                      "(marker_start < work_end): falling back to calibrated drain mode\n");
++    }
++
++    const char * mode_name = g_sycl_ftrace_drain_mode ? "drain-calibrated"
++                           : (g_sycl_ftrace_profiling ? "hw-marker" : "drain-fallback");
++    ggml_ftrace_set_run_str("sycl_ftrace_mode", mode_name);
++    ggml_ftrace_set_run_str("sycl_ftrace_marker_ordered", g_sycl_ftrace_marker_ordered ? "true" : "false");
++    ggml_ftrace_set_run_int("sycl_ftrace_marker_floor_ns", (int64_t) g_sycl_ftrace_marker_floor_ns);
++    ggml_ftrace_set_run_int("sycl_ftrace_marker_self_ns",  (int64_t) g_sycl_ftrace_marker_self_ns);
++    ggml_ftrace_set_run_int("sycl_ftrace_drain_floor_ns",  (int64_t) g_sycl_ftrace_drain_floor_ns);
++    if (ggml_ftrace_config_env()->skip == 0) {
++        ggml_ftrace_set_run_int("sycl_ftrace_untraced_wall_ns", -1);
++    }
++
+     if (prof.ok) {
+         fdev.bandwidth_gbs      = prof.gbs;
+         fdev.bandwidth_method   = ggml_sycl_ftrace_method_bw();
+         fdev.launch_cost_us     = prof.us;
+         fdev.launch_cost_method = ggml_sycl_ftrace_method_lc();
+-        GGML_LOG_INFO("ggml_sycl: fusionator trace: device %s, probe %.1f GB/s, %.2f us a launch\n",
+-                      dev_name.c_str(), prof.gbs, prof.us);
++        GGML_LOG_INFO("ggml_sycl: fusionator trace: device %s, probe %.1f GB/s, %.2f us a launch, "
++                      "mode=%s ordered=%s marker_floor=%.2f us marker_self=%.2f us drain_floor=%.2f us\n",
++                      dev_name.c_str(), prof.gbs, prof.us, mode_name,
++                      g_sycl_ftrace_marker_ordered ? "true" : "false",
++                      (double) g_sycl_ftrace_marker_floor_ns / 1000.0,
++                      (double) g_sycl_ftrace_marker_self_ns  / 1000.0,
++                      (double) g_sycl_ftrace_drain_floor_ns  / 1000.0);
+     } else {
+         // the probe failed: the row says so instead of quoting a figure this run never measured
+         fdev.bandwidth_gbs      = 0.0;
+@@ -7621,6 +7758,39 @@ static void ggml_sycl_ftrace_init(ggml_backend_sycl_context * sycl_ctx) {
+     ggml_ftrace_set_device("sycl", &fdev);
+ }
+ 
++// 0731: measure an uninstrumented graph's wall time during skipped warm-up graphs (strictly behind
++// GGML_SYCL_FUSIONATOR_TRACE, zero cost when tracing is off) so the header and per-graph reconcile
++// lines can compare sum(hw_kernel_ns) or sum(cal_ns) against untraced_wall_ns.
++static void ggml_sycl_ftrace_run_untraced_graph(
++    ggml_backend_sycl_context   * sycl_ctx,
++    ggml_cgraph                 * cgraph,
++    ggml_sycl_conv_window_match & conv_window
++) {
++    const int bucket = ggml_sycl_ftrace_phase_bucket();
++    const int skip_cfg = ggml_ftrace_config_env()->skip;
++    const bool sample_wall = (skip_cfg > 0 && g_sycl_ftrace_skipped_graphs[bucket] < skip_cfg);
++    queue_ptr st = sycl_ctx->stream();
++    std::chrono::steady_clock::time_point t0;
++    if (sample_wall) {
++        st->wait();
++        t0 = std::chrono::steady_clock::now();
++    }
++    const char * fn = nullptr;
++    int span = 1;
++    for (int i = 0; i < cgraph->n_nodes; i++) {
++        ggml_backend_sycl_graph_compute_one(sycl_ctx, cgraph, conv_window, i, &fn, &span);
++    }
++    if (sample_wall) {
++        st->wait();
++        const auto t1 = std::chrono::steady_clock::now();
++        g_sycl_ftrace_untraced_wall_ns[bucket] = std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
++        ++g_sycl_ftrace_skipped_graphs[bucket];
++        if (g_sycl_ftrace_skipped_graphs[bucket] == skip_cfg) {
++            ggml_ftrace_set_run_int("sycl_ftrace_untraced_wall_ns", g_sycl_ftrace_untraced_wall_ns[bucket]);
++        }
++    }
++}
++
+ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
+     const bool ftrace_cfg_on = ggml_ftrace_config_env()->enabled;
+     bool ftrace_rec = false;
+@@ -7631,6 +7801,10 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
+ 
+     ggml_sycl_conv_window_match conv_window;
+     if (!ftrace_rec) {
++        if (ftrace_cfg_on) {
++            ggml_sycl_ftrace_run_untraced_graph(sycl_ctx, cgraph, conv_window);
++            return;
++        }
+         const char * fn = nullptr;
+         int span = 1;
+         for (int i = 0; i < cgraph->n_nodes; i++) {
+@@ -7650,23 +7824,37 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
+     }
+ 
+     queue_ptr st = sycl_ctx->stream();
+-    const bool stamped = g_sycl_ftrace_profiling;
+-
+-    // 0730: the timing markers (see the block's head). With the queue's stamps readable, one
+-    // empty command group after each node's burst, plus one at the graph's begin and one at its
+-    // end, and a single wait at the graph's end harvests every stamp; no wait per node, so the
+-    // host runs ahead and the device stays busy. Without them, 0701's drain-and-clock is the
+-    // fallback (the init said so in the log, once).
+-    std::vector<sycl::event> mev;      // [0] the begin marker, then one a burst, last the end marker
+-    std::vector<int>         mev_node; // the node each burst marker follows; -1 for begin and end
+-    std::vector<double>      host_us;  // the fallback's per-node host wall
++    const bool stamped = g_sycl_ftrace_profiling && !g_sycl_ftrace_drain_mode && g_sycl_ftrace_marker_buf != nullptr;
++
++    // 0731: real 1-work-item device kernel marker (replaces 0730's empty command groups that
++    // completed out-of-order on Intel Level Zero). In hw-marker mode, one real-kernel marker at
++    // graph begin, one after each node burst, and one at graph end with a single st->wait() at end.
++    // In calibrated drain mode (GGML_SYCL_FTRACE_DRAIN=1 or fallback), per-node wait + floor
++    // calibration from tiny/NOP ops reconciles device time against untraced wall clock.
++    uint32_t * marker_buf = g_sycl_ftrace_marker_buf;
++    auto marker_cg = [marker_buf](sycl::handler & h) {
++        h.parallel_for(sycl::range<1>(1), [marker_buf](sycl::id<1> idx) {
++            if (idx[0] == 0xffffffffu) {
++                *marker_buf = 0u;
++            }
++        });
++    };
++
++    const auto graph_t0 = std::chrono::steady_clock::now();
++    std::vector<sycl::event> mev;        // [0] begin marker, then one per burst, last end marker
++    std::vector<int>         mev_node;   // node index each burst marker follows; -1 for begin/end
++    std::vector<uint64_t>    drain_ns;   // per-node raw drain wall (ns) in drain mode
++    std::vector<uint8_t>     drain_meas; // 1 for measured nodes in drain mode
++    std::vector<uint8_t>     drain_tiny; // 1 for tiny/NOP floor-calibration nodes in drain mode
+     if (stamped) {
+         mev.reserve(cgraph->n_nodes + 2);
+         mev_node.reserve(cgraph->n_nodes + 2);
+-        mev.push_back(st->submit([](sycl::handler &) {}));
++        mev.push_back(st->submit(marker_cg));
+         mev_node.push_back(-1);
+     } else {
+-        host_us.assign(cgraph->n_nodes, 0.0);
++        drain_ns.assign(cgraph->n_nodes, 0ull);
++        drain_meas.assign(cgraph->n_nodes, 0u);
++        drain_tiny.assign(cgraph->n_nodes, 0u);
+     }
+ 
+     int fg_id = 0;
+@@ -7685,17 +7873,20 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
+         g_sycl_ftrace_kernel = nullptr;
+         const char * fused_name = nullptr;
+         int span = 1;
+-        const auto t0 = std::chrono::steady_clock::now();   // the fallback's clock
+         if (!stamped) {
+             st->wait();
+         }
++        const auto t0 = std::chrono::steady_clock::now();
+         ggml_backend_sycl_graph_compute_one(sycl_ctx, cgraph, conv_window, i, &fused_name, &span);
+         if (stamped) {
+-            mev.push_back(st->submit([](sycl::handler &) {}));
++            mev.push_back(st->submit(marker_cg));
+             mev_node.push_back(start_i);
+         } else {
+             st->wait();
+-            host_us[start_i] = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
++            const auto t1 = std::chrono::steady_clock::now();
++            drain_ns[start_i]   = (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
++            drain_meas[start_i] = 1u;
++            drain_tiny[start_i] = (span == 1 && ggml_sycl_ftrace_is_tiny_op(node->op, ggml_nelements(node))) ? 1u : 0u;
+         }
+ 
+         std::string kname = g_sycl_ftrace_kernel ? std::string(g_sycl_ftrace_kernel)
+@@ -7710,9 +7901,6 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
+         kbufs.push_back(std::move(kname));
+         fnodes[start_i].kernel    = kbufs.back().c_str();
+         fnodes[start_i].launches  = 1;
+-        if (!stamped) {
+-            fnodes[start_i].device_us = host_us[start_i];
+-        }
+         if (span > 1 && fused_name != nullptr) {
+             (void) fg_id;
+             gbufs.push_back(std::to_string(start_i));
+@@ -7730,71 +7918,86 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
+     }
+ 
+     if (stamped) {
+-        // the graph's end marker, the single wait, and the stamps into the record
+-        mev.push_back(st->submit([](sycl::handler &) {}));
++        mev.push_back(st->submit(marker_cg));
+         mev_node.push_back(-1);
+         st->wait();
++        const uint64_t graph_wall_ns = (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
++            std::chrono::steady_clock::now() - graph_t0).count();
+ 
+-        auto stamp = [](const sycl::event & ev, uint64_t * a, uint64_t * b) -> bool {
++        auto stamp = [](const sycl::event & ev) -> ggml_sycl_ftrace_hw_stamp {
++            ggml_sycl_ftrace_hw_stamp s{ 0, 0, false };
+             try {
+-                *a = ev.get_profiling_info<sycl::info::event_profiling::command_start>();
+-                *b = ev.get_profiling_info<sycl::info::event_profiling::command_end>();
+-                return true;
++                s.start_ns = ev.get_profiling_info<sycl::info::event_profiling::command_start>();
++                s.end_ns   = ev.get_profiling_info<sycl::info::event_profiling::command_end>();
++                s.ok       = true;
+             } catch (const sycl::exception &) {
+-                return false;
++                s.ok = false;
+             }
++            return s;
+         };
+ 
+-        // a node's device time: the gap between the previous burst marker's end and this one's
+-        // start (the first node's gap starts at the graph's begin marker's end). The markers' own
+-        // runs are accounted separately, so the unattributed total is the queue's own time between
+-        // the graph's markers that belongs to neither.
+-        uint64_t t_begin_s = 0, t_begin_e = 0, t_end_s = 0, t_end_e = 0;
+-        const bool ok_begin = stamp(mev.front(), &t_begin_s, &t_begin_e);
+-        const bool ok_end   = stamp(mev.back(),  &t_end_s,   &t_end_e);
+-
+-        double sum_nodes   = 0.0;
+-        double sum_markers = 0.0;
+-        uint64_t prev_end  = t_begin_e;
+-        bool     prev_ok   = ok_begin;
+-        bool     any_bad   = !ok_begin || !ok_end;
+-
+-        for (size_t k = 1; k + 1 < mev.size(); k++) {
+-            uint64_t a = 0, b = 0;
+-            if (!stamp(mev[k], &a, &b)) {
+-                any_bad  = true;
+-                prev_ok  = false;
+-                fnodes[mev_node[k]].device_us = -1.0;
+-                continue;
+-            }
+-            sum_markers += (double) (b - a) / 1000.0;
+-            if (prev_ok) {
+-                const double us = (double) (a - prev_end) / 1000.0;
+-                const double pos = us > 0.0 ? us : 0.0;
+-                fnodes[mev_node[k]].device_us = pos;
+-                sum_nodes += pos;
+-            } else {
+-                fnodes[mev_node[k]].device_us = -1.0;
+-                any_bad = true;
+-            }
+-            prev_end = b;
+-            prev_ok  = true;
+-        }
+-
+-        double unus = -1.0;
+-        if (!any_bad) {
+-            const double total = (double) (t_end_s - t_begin_e) / 1000.0;
+-            unus = total - sum_nodes - sum_markers;
+-            if (unus < 0.0) {
+-                unus = 0.0;
+-            }
+-        }
++        std::vector<ggml_sycl_ftrace_hw_stamp> stamps;
++        stamps.reserve(mev.size());
++        for (const sycl::event & ev : mev) {
++            stamps.push_back(stamp(ev));
++        }
++
++        const char * phase_name = "other";
++        const int phase_bucket = ggml_sycl_ftrace_phase_bucket(&phase_name);
++        const int64_t phase_untraced_ns = g_sycl_ftrace_untraced_wall_ns[phase_bucket];
++        std::vector<double> burst_us;
++        const ggml_sycl_ftrace_hw_summary hsum = ggml_sycl_ftrace_account_hw(
++            stamps, graph_wall_ns, phase_untraced_ns, burst_us);
++        for (size_t k = 0; k < burst_us.size(); k++) {
++            fnodes[mev_node[k + 1]].device_us = burst_us[k];
++        }
++
++        GGML_LOG_INFO("ggml_sycl: ftrace-reconcile phase=%s mode=hw-marker bursts=%zu sum_hw_kernel_ms=%.3f "
++                      "hw_span_ms=%.3f markers_ms=%.3f unattrib_hw_ms=%.3f traced_wall_ms=%.3f "
++                      "untraced_wall_ms=%.3f launch_bubble_ms=%.3f\n",
++                      phase_name, hsum.n_bursts,
++                      (double) hsum.sum_hw_kernel_ns / 1e6,
++                      (double) hsum.hw_span_ns / 1e6,
++                      (double) hsum.sum_marker_ns / 1e6,
++                      (double) hsum.unattributed_hw_ns / 1e6,
++                      (double) hsum.graph_wall_ns / 1e6,
++                      hsum.untraced_wall_ns > 0 ? (double) hsum.untraced_wall_ns / 1e6 : -1.0,
++                      (double) hsum.launch_bubble_ns / 1e6);
+ 
+         // kernels_json stays NULL and launches stays 1: this backend has no launch wrapper to
+         // count through (the block's head says what that costs the record)
+-        ggml_ftrace_graph_end(cgraph, fnodes.data(), "{}", unus);
++        ggml_ftrace_graph_end(cgraph, fnodes.data(), "{}", hsum.unattributed_us);
+     } else {
+-        ggml_ftrace_graph_end(cgraph, fnodes.data(), nullptr, 0.0);
++        const uint64_t graph_wall_ns = (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
++            std::chrono::steady_clock::now() - graph_t0).count();
++        const char * phase_name = "other";
++        const int phase_bucket = ggml_sycl_ftrace_phase_bucket(&phase_name);
++        const int64_t phase_untraced_ns = g_sycl_ftrace_untraced_wall_ns[phase_bucket];
++        std::vector<double> cal_us;
++        const ggml_sycl_ftrace_drain_summary dsum = ggml_sycl_ftrace_calibrate_drain(
++            drain_ns, drain_meas, drain_tiny,
++            g_sycl_ftrace_drain_floor_ns, graph_wall_ns, phase_untraced_ns, cal_us);
++        for (int idx = 0; idx < cgraph->n_nodes; idx++) {
++            if (drain_meas[idx]) {
++                fnodes[idx].device_us = cal_us[idx];
++            }
++        }
++
++        const char * mode_name = g_sycl_ftrace_drain_mode ? "drain-calibrated" : "drain-fallback";
++        GGML_LOG_INFO("ggml_sycl: ftrace-reconcile phase=%s mode=%s nodes=%zu tiny=%zu t_floor_us=%.2f (%s) "
++                      "sum_raw_ms=%.3f sum_cal_ms=%.3f floor_removed_ms=%.3f traced_wall_ms=%.3f "
++                      "untraced_wall_ms=%.3f ratio=%.3f\n",
++                      phase_name, mode_name, dsum.n_measured, dsum.n_tiny_samples,
++                      (double) dsum.t_floor_ns / 1000.0,
++                      ggml_sycl_ftrace_floor_source_name(dsum.floor_source),
++                      (double) dsum.sum_raw_ns / 1e6,
++                      (double) dsum.sum_cal_ns / 1e6,
++                      (double) dsum.sum_floor_removed_ns / 1e6,
++                      (double) dsum.graph_wall_ns / 1e6,
++                      dsum.untraced_wall_ns > 0 ? (double) dsum.untraced_wall_ns / 1e6 : -1.0,
++                      dsum.reconcile_ratio);
++
++        ggml_ftrace_graph_end(cgraph, fnodes.data(), "{}", dsum.unattributed_us);
+     }
+ }
+ 
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 9f6f062..01d4bfb 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -939,6 +939,10 @@ target_include_directories(test-opencl-fusions PRIVATE ${PROJECT_SOURCE_DIR}/ggm
+ llama_build_and_test(test-sycl-fusions.cpp LINK ggml)
+ target_include_directories(test-sycl-fusions PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-sycl)
+ 
++# patch 0731 (TQ #527): SYCL Fusionator trace calibration & hardware-event marker accounting rules, pure
++llama_build_and_test(test-sycl-ftrace-calib.cpp LINK ggml)
++target_include_directories(test-sycl-ftrace-calib PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-sycl)
++
+ # 0400: the few-column F16 / BF16 matvec over 9-15 columns - its rule on the served shapes, the planned launches
+ # through the kernels' indexing, and the dispatch's and the kernels' text, device-free
+ llama_build_and_test(test-opencl-f16-nc.cpp LINK ggml)
+diff --git a/tests/test-sycl-ftrace-calib.cpp b/tests/test-sycl-ftrace-calib.cpp
+new file mode 100644
+index 0000000..1f8559a
+--- /dev/null
++++ b/tests/test-sycl-ftrace-calib.cpp
+@@ -0,0 +1,206 @@
++// 0731: pure device-free rule tests for ggml-sycl-ftrace-calib.h:
++//  - GGML_SYCL_FTRACE_DRAIN / GGML_SYCL_FTRACE_HOSTCLOCK flag parsing & precedence
++//  - tiny/NOP op classification (excluding compute-heavy ops and large tensors)
++//  - real-kernel marker ordering verification (catches empty-CG out-of-order completion)
++//  - calibrated drain mode (graph tiny median, probe fallback, floor clamping, wall reconciliation)
++//  - hardware-event marker accounting (sum_hw_kernel_ns vs untraced_wall_ns launch bubble,
++//    uint64 underflow protection, bad-stamp propagation)
++#include "ggml-sycl-ftrace-calib.h"
++
++#include <cmath>
++#include <cstdio>
++#include <cstring>
++#include <vector>
++
++static int g_checks = 0;
++static int g_failed = 0;
++
++#define CHECK(cond, ...) do { \
++    ++g_checks; \
++    if (!(cond)) { \
++        ++g_failed; \
++        std::printf("FAIL: sycl ftrace calib: "); \
++        std::printf(__VA_ARGS__); \
++        std::printf("\n"); \
++    } \
++} while (0)
++
++static bool approx(double a, double b, double eps = 1e-6) {
++    return std::fabs(a - b) <= eps;
++}
++
++static void test_flags(void) {
++    CHECK(!ggml_sycl_ftrace_parse_flag(nullptr), "null flag must be false");
++    CHECK(!ggml_sycl_ftrace_parse_flag(""), "empty flag must be false");
++    CHECK(!ggml_sycl_ftrace_parse_flag("0"), "0 must be false");
++    CHECK(!ggml_sycl_ftrace_parse_flag("false"), "false must be false");
++    CHECK(!ggml_sycl_ftrace_parse_flag("OFF"), "OFF must be false");
++    CHECK(!ggml_sycl_ftrace_parse_flag("no"), "no must be false");
++    CHECK(!ggml_sycl_ftrace_parse_flag("  0 "), "padded 0 must be false");
++
++    CHECK(ggml_sycl_ftrace_parse_flag("1"), "1 must be true");
++    CHECK(ggml_sycl_ftrace_parse_flag("true"), "true must be true");
++    CHECK(ggml_sycl_ftrace_parse_flag("ON"), "ON must be true");
++    CHECK(ggml_sycl_ftrace_parse_flag("yes"), "yes must be true");
++    CHECK(ggml_sycl_ftrace_parse_flag("2"), "2 must be true");
++
++    // Precedence: GGML_SYCL_FTRACE_DRAIN wins over GGML_SYCL_FTRACE_HOSTCLOCK when set
++    CHECK(!ggml_sycl_ftrace_drain_requested(nullptr, nullptr), "both unset -> false");
++    CHECK(ggml_sycl_ftrace_drain_requested("1", nullptr), "drain=1 -> true");
++    CHECK(ggml_sycl_ftrace_drain_requested(nullptr, "1"), "hostclock=1 fallback -> true");
++    CHECK(!ggml_sycl_ftrace_drain_requested("0", "1"), "drain=0 overrides hostclock=1");
++    CHECK(ggml_sycl_ftrace_drain_requested("1", "0"), "drain=1 overrides hostclock=0");
++}
++
++static void test_tiny_classifier(void) {
++    // Tiny/NOP class ops at small shapes qualify
++    CHECK(ggml_sycl_ftrace_is_tiny_op(GGML_OP_ARANGE, 64), "ARANGE 64 is tiny");
++    CHECK(ggml_sycl_ftrace_is_tiny_op(GGML_OP_FILL, 1024), "FILL 1024 is tiny");
++    CHECK(ggml_sycl_ftrace_is_tiny_op(GGML_OP_LOG, 256), "LOG 256 is tiny");
++    CHECK(ggml_sycl_ftrace_is_tiny_op(GGML_OP_CLAMP, 4096), "CLAMP 4096 is tiny");
++    CHECK(!ggml_sycl_ftrace_is_tiny_op(GGML_OP_CLAMP, 8192), "CLAMP 8192 is not tiny");
++    CHECK(ggml_sycl_ftrace_is_tiny_op(GGML_OP_ADD, 512), "ADD 512 is tiny");
++    CHECK(!ggml_sycl_ftrace_is_tiny_op(GGML_OP_ADD, 2048), "ADD 2048 is not tiny");
++    CHECK(!ggml_sycl_ftrace_is_tiny_op(GGML_OP_ARANGE, 0), "0 elements is not tiny");
++
++    // Heavy ops never qualify regardless of size
++    CHECK(!ggml_sycl_ftrace_is_tiny_op(GGML_OP_MUL_MAT, 64), "MUL_MAT never tiny");
++    CHECK(!ggml_sycl_ftrace_is_tiny_op(GGML_OP_MUL_MAT_ID, 64), "MUL_MAT_ID never tiny");
++    CHECK(!ggml_sycl_ftrace_is_tiny_op(GGML_OP_FLASH_ATTN_EXT, 64), "FLASH_ATTN_EXT never tiny");
++    CHECK(!ggml_sycl_ftrace_is_tiny_op(GGML_OP_RMS_NORM, 64), "RMS_NORM never tiny");
++    CHECK(!ggml_sycl_ftrace_is_tiny_op(GGML_OP_SOFT_MAX, 64), "SOFT_MAX never tiny");
++    CHECK(!ggml_sycl_ftrace_is_tiny_op(GGML_OP_ROPE, 64), "ROPE never tiny");
++}
++
++static void test_marker_ordering(void) {
++    // Green: real work took 500 us, marker ran strictly after work_end
++    CHECK(ggml_sycl_ftrace_check_marker_order(1000000, 1500000, 1502000, 1503500),
++          "in-order real-kernel marker must pass");
++    CHECK(ggml_sycl_ftrace_check_marker_order(1000000, 1500000, 1500000, 1500000),
++          "boundary work_end == marker_start must pass");
++
++    // Red: Level Zero empty-CG defect where marker finishes at submit time BEFORE work finishes
++    CHECK(!ggml_sycl_ftrace_check_marker_order(1000000, 1500000, 1005000, 1005500),
++          "out-of-order marker (marker_start < work_end) must FAIL");
++    // Red: degenerate work kernel (0 duration)
++    CHECK(!ggml_sycl_ftrace_check_marker_order(1000000, 1000000, 1002000, 1003000),
++          "zero-duration work stamp must FAIL");
++    // Red: inverted marker timestamps
++    CHECK(!ggml_sycl_ftrace_check_marker_order(1000000, 1500000, 1505000, 1504000),
++          "inverted marker end < start must FAIL");
++}
++
++static void test_drain_calibration(void) {
++    // Graph with 5 tiny ops (~9 us median, matching #523b B60 observation) + 2 real compute ops + 1 view
++    const std::vector<uint64_t> raw_ns   = { 8500, 9000, 9500, 8800, 9200, 0, 2500000, 4900000 };
++    const std::vector<uint8_t>  measured = { 1,    1,    1,    1,    1,    0, 1,       1       };
++    const std::vector<uint8_t>  is_tiny  = { 1,    1,    1,    1,    1,    0, 0,       0       };
++    const uint64_t probe_floor_ns   = 11000;
++    const uint64_t graph_wall_ns    = 7500000;
++    const int64_t  untraced_wall_ns = 7350000;
++
++    std::vector<double> out_us;
++    const ggml_sycl_ftrace_drain_summary s = ggml_sycl_ftrace_calibrate_drain(
++        raw_ns, measured, is_tiny, probe_floor_ns, graph_wall_ns, untraced_wall_ns, out_us);
++
++    CHECK(s.n_measured == 7, "n_measured=%zu want 7", s.n_measured);
++    CHECK(s.n_tiny_samples == 5, "n_tiny_samples=%zu want 5", s.n_tiny_samples);
++    CHECK(s.floor_source == GGML_SYCL_FTRACE_FLOOR_GRAPH_TINY_MEDIAN, "expected graph-tiny-median");
++    CHECK(std::strcmp(ggml_sycl_ftrace_floor_source_name(s.floor_source), "graph-tiny-median") == 0,
++          "floor source name mismatch");
++    CHECK(s.t_floor_ns == 9000, "t_floor_ns=%llu want 9000", (unsigned long long) s.t_floor_ns);
++
++    // Tiny ops below or equal to floor clamp to 0.0 us (not negative, not inflated by 9 us)
++    CHECK(approx(out_us[0], 0.0), "tiny[0]=%.3f want 0.0", out_us[0]);
++    CHECK(approx(out_us[1], 0.0), "tiny[1]=%.3f want 0.0", out_us[1]);
++    CHECK(approx(out_us[2], 0.5), "tiny[2]=%.3f want 0.5", out_us[2]);
++    CHECK(approx(out_us[3], 0.0), "tiny[3]=%.3f want 0.0", out_us[3]);
++    CHECK(approx(out_us[4], 0.2), "tiny[4]=%.3f want 0.2", out_us[4]);
++    CHECK(out_us[5] < 0.0, "unmeasured view stays -1.0");
++    CHECK(approx(out_us[6], 2491.0), "op[6]=%.3f want 2491.0", out_us[6]);
++    CHECK(approx(out_us[7], 4891.0), "op[7]=%.3f want 4891.0", out_us[7]);
++
++    // Totals reconcile cleanly
++    CHECK(s.sum_raw_ns == 7445000, "sum_raw_ns=%llu want 7445000", (unsigned long long) s.sum_raw_ns);
++    CHECK(s.sum_cal_ns == 7382700, "sum_cal_ns=%llu want 7382700", (unsigned long long) s.sum_cal_ns);
++    CHECK(s.sum_floor_removed_ns == 62300, "floor_removed=%llu want 62300", (unsigned long long) s.sum_floor_removed_ns);
++    CHECK(approx(s.unattributed_us, 117.3, 1e-3), "unattrib=%.3f want 117.3", s.unattributed_us);
++    CHECK(s.reconcile_ratio > 0.99 && s.reconcile_ratio < 1.02, "reconcile_ratio=%.4f", s.reconcile_ratio);
++
++    // Fallback to probe floor when graph has <5 tiny ops
++    const std::vector<uint64_t> raw2 = { 100000, 200000 };
++    const std::vector<uint8_t>  m2   = { 1, 1 };
++    const std::vector<uint8_t>  t2   = { 0, 0 };
++    std::vector<double> out2;
++    const ggml_sycl_ftrace_drain_summary s2 = ggml_sycl_ftrace_calibrate_drain(
++        raw2, m2, t2, 11000, 350000, -1, out2);
++    CHECK(s2.floor_source == GGML_SYCL_FTRACE_FLOOR_PROBE_NOP_MEDIAN, "expected probe-nop-median fallback");
++    CHECK(s2.t_floor_ns == 11000, "fallback floor=%llu want 11000", (unsigned long long) s2.t_floor_ns);
++    CHECK(approx(out2[0], 89.0), "out2[0]=%.3f want 89.0", out2[0]);
++    CHECK(approx(out2[1], 189.0), "out2[1]=%.3f want 189.0", out2[1]);
++    CHECK(s2.reconcile_ratio < 0.0, "reconcile_ratio must be <0 when untraced_wall unavailable");
++}
++
++static void test_hw_accounting(void) {
++    // 2 bursts between begin and end real-kernel markers:
++    // begin: [1000, 2000]
++    // burst0: kernel ran [2000..502000] (500 us), marker0 [502000..503500] (1.5 us)
++    // burst1: kernel ran [503500..1503500] (1000 us), marker1 [1503500..1505000] (1.5 us)
++    // end:    marker_end [1507000..1508000] (2 us trailing queue gap before end marker)
++    const std::vector<ggml_sycl_ftrace_hw_stamp> stamps = {
++        { 1000,    2000,    true },
++        { 502000,  503500,  true },
++        { 1503500, 1505000, true },
++        { 1507000, 1508000, true },
++    };
++    std::vector<double> burst_us;
++    const ggml_sycl_ftrace_hw_summary h = ggml_sycl_ftrace_account_hw(
++        stamps, 1650000 /* traced wall */, 1580000 /* untraced wall */, burst_us);
++
++    CHECK(!h.any_bad, "clean stamps must not set any_bad");
++    CHECK(h.n_bursts == 2, "n_bursts=%zu want 2", h.n_bursts);
++    CHECK(approx(burst_us[0], 500.0), "burst0=%.3f want 500.0", burst_us[0]);
++    CHECK(approx(burst_us[1], 1000.0), "burst1=%.3f want 1000.0", burst_us[1]);
++    CHECK(h.sum_hw_kernel_ns == 1500000, "sum_hw_kernel_ns=%llu want 1500000", (unsigned long long) h.sum_hw_kernel_ns);
++    CHECK(h.sum_marker_ns == 3000, "sum_marker_ns=%llu want 3000", (unsigned long long) h.sum_marker_ns);
++    CHECK(h.hw_span_ns == 1505000, "hw_span_ns=%llu want 1505000", (unsigned long long) h.hw_span_ns);
++    CHECK(h.unattributed_hw_ns == 2000, "unattributed_hw_ns=%llu want 2000", (unsigned long long) h.unattributed_hw_ns);
++    CHECK(approx(h.unattributed_us, 2.0), "unattributed_us=%.3f want 2.0", h.unattributed_us);
++    // sum(hw_kernel_ns)=1500000 vs untraced_wall_ns=1580000 => launch bubble = 80000 ns (80 us)
++    CHECK(h.launch_bubble_ns == 80000, "launch_bubble_ns=%llu want 80000", (unsigned long long) h.launch_bubble_ns);
++
++    // Unsigned underflow protection: if marker start < prev_end, gap must clamp to 0.0 (never ~1.8e16 us)
++    const std::vector<ggml_sycl_ftrace_hw_stamp> underflow = {
++        { 1000, 5000, true },
++        { 4000, 6000, true },
++        { 7000, 8000, true },
++    };
++    std::vector<double> uf_us;
++    const ggml_sycl_ftrace_hw_summary hu = ggml_sycl_ftrace_account_hw(underflow, 10000, -1, uf_us);
++    CHECK(!hu.any_bad, "underflow stamp ok flags are true");
++    CHECK(approx(uf_us[0], 0.0), "underflow burst must clamp to 0.0, got %.3f", uf_us[0]);
++
++    // Bad stamp propagates -1.0 and marks any_bad
++    const std::vector<ggml_sycl_ftrace_hw_stamp> bad = {
++        { 1000, 2000, true },
++        { 0,    0,    false },
++        { 5000, 6000, true },
++        { 7000, 8000, true },
++    };
++    std::vector<double> bad_us;
++    const ggml_sycl_ftrace_hw_summary hb = ggml_sycl_ftrace_account_hw(bad, 10000, -1, bad_us);
++    CHECK(hb.any_bad, "bad stamp must set any_bad");
++    CHECK(bad_us[0] < 0.0 && bad_us[1] < 0.0, "bad burst and successor must be -1.0");
++    CHECK(hb.unattributed_us < 0.0, "unattributed_us must be -1.0 on any_bad");
++}
++
++int main(void) {
++    test_flags();
++    test_tiny_classifier();
++    test_marker_ordering();
++    test_drain_calibration();
++    test_hw_accounting();
++
++    std::printf("sycl ftrace calib rules: %d checks, %d failed\n", g_checks, g_failed);
++    return g_failed ? 1 : 0;
++}

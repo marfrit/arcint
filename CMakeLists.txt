@@ -10,14 +10,23 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
-# The libllama executor -- ggml's OpenCL backend runs the GGUF.
+# The libllama executor -- ggml's GPU backend (OpenCL default, or SYCL via
+# -DARCINT_BACKEND=sycl on movetosycl) runs the GGUF.
 # ARCINT_LLAMA_DIR is a llama.cpp source tree at the pinned commit with
 # contrib/llama.cpp/patches applied (contrib/llama.cpp/README.md); it is built
-# as a subproject, static, OpenCL on.
-option(ARCINT_LLAMA "Build the libllama (ggml OpenCL) executor backend" OFF)
+# as a subproject, static.
+option(ARCINT_LLAMA "Build the libllama (ggml GPU) executor backend" OFF)
+set(ARCINT_BACKEND "opencl" CACHE STRING "GPU backend for ARCINT_LLAMA: opencl or sycl")
+set_property(CACHE ARCINT_BACKEND PROPERTY STRINGS opencl sycl)
+set(ARCINT_SYCL_AOT_TARGETS "" CACHE STRING "Optional ocloc AOT targets for SYCL (passed to GGML_SYCL_DEVICE_ARCH, e.g. bmg-g21,bmg-g31)")
 set(ARCINT_LLAMA_DIR "" CACHE PATH "llama.cpp source tree for ARCINT_LLAMA")
 option(ARCINT_WERROR   "Treat compiler warnings as errors"         OFF)
 option(ARCINT_TESTS    "Build the test binaries"                   ON)
+
+string(TOLOWER "${ARCINT_BACKEND}" ARCINT_BACKEND)
+if(NOT ARCINT_BACKEND STREQUAL "opencl" AND NOT ARCINT_BACKEND STREQUAL "sycl")
+  message(FATAL_ERROR "ARCINT_BACKEND must be 'opencl' or 'sycl' (got '${ARCINT_BACKEND}')")
+endif()
 
 find_package(Threads REQUIRED)
 
@@ -97,6 +106,7 @@ add_library(arcint_core STATIC
   src/core/chat.cpp
   src/exec/backend_stub.cpp
   src/exec/opencl_card_select.cpp
+  src/exec/sycl_card_select.cpp
   src/api/auth.cpp
   src/api/error.cpp
   src/api/handlers.cpp
@@ -170,13 +180,26 @@ if(ARCINT_LLAMA)
   if(NOT ARCINT_LLAMA_DIR OR NOT EXISTS "${ARCINT_LLAMA_DIR}/include/llama.h")
     message(FATAL_ERROR "ARCINT_LLAMA=ON needs ARCINT_LLAMA_DIR, a llama.cpp source tree")
   endif()
-  if(NOT EXISTS "${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/kernels/mul_mv_kq_q8_1.cl")
-    message(WARNING "ARCINT_LLAMA_DIR has no contrib/llama.cpp/patches: ggml's stock OpenCL kernels, "
-                    "a K-quant MoE's experts on the CPU (contrib/llama.cpp/README.md)")
+  if(ARCINT_BACKEND STREQUAL "opencl")
+    if(NOT EXISTS "${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/kernels/mul_mv_kq_q8_1.cl")
+      message(WARNING "ARCINT_LLAMA_DIR has no contrib/llama.cpp/patches: ggml's stock OpenCL kernels, "
+                      "a K-quant MoE's experts on the CPU (contrib/llama.cpp/README.md)")
+    endif()
+    set(GGML_OPENCL ON CACHE BOOL "" FORCE)
+    set(GGML_SYCL OFF CACHE BOOL "" FORCE)
+    set(GGML_OPENCL_USE_ADRENO_KERNELS OFF CACHE BOOL "" FORCE)
+    set(GGML_OPENCL_EMBED_KERNELS ON CACHE BOOL "" FORCE)
+  elseif(ARCINT_BACKEND STREQUAL "sycl")
+    message(STATUS "arcint: configuring libllama with GGML_SYCL (Level Zero)")
+    set(GGML_OPENCL OFF CACHE BOOL "" FORCE)
+    set(GGML_SYCL ON CACHE BOOL "" FORCE)
+    set(GGML_SYCL_F16 ON CACHE BOOL "" FORCE)
+    set(GGML_SYCL_TARGET "INTEL" CACHE STRING "" FORCE)
+    if(ARCINT_SYCL_AOT_TARGETS)
+      set(GGML_SYCL_DEVICE_ARCH "${ARCINT_SYCL_AOT_TARGETS}" CACHE STRING "" FORCE)
+      message(STATUS "arcint: SYCL AOT targets (GGML_SYCL_DEVICE_ARCH)=${ARCINT_SYCL_AOT_TARGETS}")
+    endif()
   endif()
-  set(GGML_OPENCL ON CACHE BOOL "" FORCE)
-  set(GGML_OPENCL_USE_ADRENO_KERNELS OFF CACHE BOOL "" FORCE)
-  set(GGML_OPENCL_EMBED_KERNELS ON CACHE BOOL "" FORCE)
   set(LLAMA_CURL OFF CACHE BOOL "" FORCE)
   set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
   set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
@@ -196,7 +219,13 @@ if(ARCINT_LLAMA)
   set(LLAMA_BUILD_COMMON ON CACHE BOOL "" FORCE)
   set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
   add_subdirectory("${ARCINT_LLAMA_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/llama.cpp" EXCLUDE_FROM_ALL)
-  find_package(OpenCL REQUIRED)
+  if(ARCINT_BACKEND STREQUAL "opencl")
+    find_package(OpenCL REQUIRED)
+  elseif(ARCINT_BACKEND STREQUAL "sycl")
+    find_path(ARCINT_ZE_INCLUDE_DIR NAMES level_zero/ze_api.h REQUIRED)
+    find_library(ARCINT_ZE_LIBRARY NAMES ze_loader REQUIRED)
+    message(STATUS "arcint: Level Zero headers=${ARCINT_ZE_INCLUDE_DIR} lib=${ARCINT_ZE_LIBRARY}")
+  endif()
   target_sources(arcint_core PRIVATE src/exec/backend_llama.cpp src/exec/llama_spec.cpp src/exec/llama_dflash.cpp
                                      src/exec/llama_dspark.cpp src/exec/llama_eagle3_v2.cpp
                                      src/exec/llama_dory_loop_draft.cpp
@@ -225,8 +254,31 @@ if(ARCINT_LLAMA)
   target_compile_definitions(arcint_core PRIVATE ARCINT_DSPARK_RED=${ARCINT_DSPARK_RED})
   # llama-ext.h: the pinned llama.cpp's staging API (nextn embeddings, MTP)
   target_include_directories(arcint_core PRIVATE "${ARCINT_LLAMA_DIR}/src" "${ARCINT_LLAMA_DIR}/tools/mtmd")
-  target_link_libraries(arcint_core PUBLIC llama mtmd OpenCL::OpenCL)
-  target_compile_definitions(arcint_core PUBLIC ARCINT_LLAMA=1)
+  if(ARCINT_BACKEND STREQUAL "opencl")
+    target_link_libraries(arcint_core PUBLIC llama mtmd OpenCL::OpenCL)
+    target_compile_definitions(arcint_core PUBLIC ARCINT_LLAMA=1 ARCINT_LLAMA_OPENCL=1)
+  elseif(ARCINT_BACKEND STREQUAL "sycl")
+    target_include_directories(arcint_core PRIVATE "${ARCINT_ZE_INCLUDE_DIR}")
+    target_link_libraries(arcint_core PUBLIC llama mtmd "${ARCINT_ZE_LIBRARY}")
+    target_compile_definitions(arcint_core PUBLIC ARCINT_LLAMA=1 ARCINT_LLAMA_SYCL=1)
+    # Static ggml-sycl device code requires the final executable link to run with -fsycl
+    # (and matching spir64_gen AOT options when GGML_SYCL_DEVICE_ARCH is set).
+    target_link_options(arcint_core PUBLIC -fsycl)
+    if(ARCINT_SYCL_AOT_TARGETS)
+      include(ProcessorCount)
+      ProcessorCount(_arcint_sycl_nproc)
+      if(_arcint_sycl_nproc LESS 1)
+        set(_arcint_sycl_nproc 1)
+      endif()
+      set(_arcint_sycl_aot_opts
+          "-device ${ARCINT_SYCL_AOT_TARGETS} -options '-ze-intel-greater-than-4GB-buffer-required -ze-opt-enable-auto-large-GRF-mode'")
+      target_link_options(arcint_core PUBLIC
+        -fsycl-targets=spir64_gen
+        "SHELL:-Xsycl-target-backend=spir64_gen \"${_arcint_sycl_aot_opts}\""
+        -fsycl-max-parallel-link-jobs=${_arcint_sycl_nproc}
+      )
+    endif()
+  endif()
   # libmtmd present in the tree (docs/milestone-1.2.0.md A1): the mmproj flag
   # and the multimodal branch are compiled only then
   if(EXISTS "${ARCINT_LLAMA_DIR}/tools/mtmd/mtmd.h")
@@ -268,6 +320,15 @@ if(ARCINT_LLAMA)
   else()
     message(WARNING "ARCINT_LLAMA_DIR lacks contrib/llama.cpp patch 0111: a weight the card declines at load is not reported")
   endif()
+  if(ARCINT_BACKEND STREQUAL "sycl")
+    file(READ "${ARCINT_LLAMA_DIR}/ggml/include/ggml-sycl.h" ARCINT_GGML_SYCL_H)
+    if(ARCINT_GGML_SYCL_H MATCHES "ggml_backend_sycl_downgrades")
+      target_compile_definitions(arcint_core PUBLIC ARCINT_LLAMA_SYCL_DOWNGRADES=1)
+      message(STATUS "contrib/llama.cpp 0705 present: ggml_backend_sycl_downgrades is built")
+    else()
+      message(WARNING "ARCINT_LLAMA_DIR lacks contrib/llama.cpp patch 0705: SYCL backend op/fast-path downgrades are not reported")
+    endif()
+  endif()
   # contrib/llama.cpp 0160: the driver's card figure (llama_device_card_memory) and the
   # reserved graph stats (llama_context_graph_stats). The backend uses the patch's types
   # outside the #ifdef, so a tree without it cannot compile: refused at configure.
@@ -297,17 +358,50 @@ if(ARCINT_LLAMA)
   # (a checkpoint restore's K / V cells). 0209 adds no API, so the marker is its function in
   # ggml-opencl.cpp. Without it a q8_0 / q4_0 sliding-window cache keeps no checkpoints
   # (core/swa_window.h, 1.8.1's refusal): such a restore would write positions and no bytes.
-  file(STRINGS "${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/ggml-opencl.cpp" ARCINT_LLAMA_0209
-       REGEX "ggml_cl_warn_view_write_dropped" LIMIT_COUNT 1)
-  # the scan is a configure step: a tree that changes under an existing build directory (0209
-  # reverted, another branch) must re-run it, or the define outlives the patch
-  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/ggml-opencl.cpp")
-  if(ARCINT_LLAMA_0209)
-    target_compile_definitions(arcint_core PUBLIC ARCINT_LLAMA_KV_VIEW_WRITES=1)
-    message(STATUS "contrib/llama.cpp 0209 present: q8_0 / q4_0 sliding-window checkpoints are restored")
+  if(ARCINT_BACKEND STREQUAL "opencl")
+    file(STRINGS "${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/ggml-opencl.cpp" ARCINT_LLAMA_0209
+         REGEX "ggml_cl_warn_view_write_dropped" LIMIT_COUNT 1)
+    # the scan is a configure step: a tree that changes under an existing build directory (0209
+    # reverted, another branch) must re-run it, or the define outlives the patch
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ARCINT_LLAMA_DIR}/ggml/src/ggml-opencl/ggml-opencl.cpp")
+    if(ARCINT_LLAMA_0209)
+      target_compile_definitions(arcint_core PUBLIC ARCINT_LLAMA_KV_VIEW_WRITES=1)
+      message(STATUS "contrib/llama.cpp 0209 present: q8_0 / q4_0 sliding-window checkpoints are restored")
+    else()
+      message(WARNING "ARCINT_LLAMA_DIR lacks contrib/llama.cpp patch 0209: a q8_0 / q4_0 sliding-window cache "
+                      "keeps no context checkpoints on OpenCL")
+    endif()
+  elseif(ARCINT_BACKEND STREQUAL "sycl")
+    # contrib/llama.cpp 0209 is the OpenCL fix for the q8_0 / q4_0 view write. The SYCL backend never had
+    # that defect: ggml_backend_sycl_buffer_set_tensor copies bytes at `tensor->data + offset` and
+    # ggml_new_tensor_impl folds the view's offset into `tensor->data` (ggml.c), so a restore through a
+    # view of a q8_0 / q4_0 cache writes the cells' bytes. The configure check asserts BOTH halves of
+    # that invariant in the llama.cpp tree the binary is built against: the plain byte copy in
+    # ggml-sycl.cpp and the folded view offset in ggml.c. A tree that changes either one (a set_tensor
+    # that branches on the type, a view that keeps its offset in view_offs alone) turns the define off
+    # and the q8_0 / q4_0 sliding-window checkpoints stay refused (core/swa_window.h, 1.8.1's rule).
+    # the regexes are anchored to a line start: a comment that quoted the pattern would otherwise
+    # set the define (fail-open)
+    file(STRINGS "${ARCINT_LLAMA_DIR}/ggml/src/ggml-sycl/ggml-sycl.cpp" ARCINT_LLAMA_0209_SYCL_WRITE
+         REGEX "^[ \\t]*char \\*[ \\t]+dst[ \\t]+=[ \\t]+\\(char \\*\\) tensor->data \\+ offset" LIMIT_COUNT 1)
+    file(STRINGS "${ARCINT_LLAMA_DIR}/ggml/src/ggml.c" ARCINT_LLAMA_0209_VIEW_OFFS
+         REGEX "^[ \\t]*data = \\(char \\*\\) data \\+ view_offs" LIMIT_COUNT 1)
+    # the scans are configure steps: a tree that changes under an existing build directory must re-run them
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+                 "${ARCINT_LLAMA_DIR}/ggml/src/ggml-sycl/ggml-sycl.cpp" "${ARCINT_LLAMA_DIR}/ggml/src/ggml.c")
+    if(ARCINT_LLAMA_0209_SYCL_WRITE AND ARCINT_LLAMA_0209_VIEW_OFFS)
+      target_compile_definitions(arcint_core PUBLIC ARCINT_LLAMA_KV_VIEW_WRITES=1)
+      message(STATUS "SYCL backend: q8_0 / q4_0 sliding-window checkpoints are restored (set_tensor writes "
+                     "through a view: a plain byte copy at tensor->data + offset, the view offset folded "
+                     "into tensor->data by ggml_new_tensor_impl; no OpenCL 0209 defect)")
+    else()
+      message(WARNING "ARCINT_LLAMA_DIR's SYCL backend does not carry the verified view-write path "
+                      "(set_tensor's plain byte copy at tensor->data + offset in ggml-sycl.cpp and "
+                      "ggml.c's folded view_offs): a q8_0 / q4_0 sliding-window cache keeps no context "
+                      "checkpoints on SYCL")
+    endif()
   else()
-    message(WARNING "ARCINT_LLAMA_DIR lacks contrib/llama.cpp patch 0209: a q8_0 / q4_0 sliding-window cache "
-                    "keeps no context checkpoints on OpenCL")
+    message(STATUS "arcint: no GPU backend configured — q8_0/q4_0 SWA checkpoint view-writes stay gated off")
   endif()
   # the series this source carries has 0209: the unit suite checks the tree agrees (a
   # renamed marker would otherwise turn the checkpoints off with every test green)
@@ -477,6 +571,7 @@ if(ARCINT_TESTS)
     tests/test_reqid.cpp
     tests/test_tokenize.cpp
     tests/test_opencl_card_select.cpp
+    tests/test_sycl_card_select.cpp
     tests/test_cache_prompt.cpp
     tests/test_completion_timings.cpp
     tests/test_ignored_fields.cpp
@@ -595,13 +690,14 @@ if(ARCINT_TESTS)
   # --allow-skip <case> (tests/harness.h's SKIP_UNLESS). Local, filtered runs
   # (`./build/arcint-test some_filter`) are unaffected; this only binds ctest's
   # own invocation.
-  # A stub build compiles swa_window_the_build_finds_0209_in_its_llama_tree and skips it (no libllama); the
-  # allow-list names that skip, so --max-skips 0 neither fails it nor lets the case disappear from the filter.
+  # A stub build compiles swa_window_the_build_finds_the_view_write_path_in_its_llama_tree and skips it (no
+  # libllama); the allow-list names that skip, so --max-skips 0 neither fails it nor lets the case disappear
+  # from the filter.
   if(ARCINT_LLAMA)
     add_test(NAME unit COMMAND arcint-test --max-skips 0)
   else()
     add_test(NAME unit COMMAND arcint-test --max-skips 0
-             --allow-skip swa_window_the_build_finds_0209_in_its_llama_tree
+             --allow-skip swa_window_the_build_finds_the_view_write_path_in_its_llama_tree
              --allow-skip outids_sampled_split_continues_with_the_sampled_ids)
   endif()
   set_tests_properties(unit PROPERTIES LABELS unit)
@@ -789,8 +885,8 @@ if(ARCINT_TESTS)
   # contrib/llama.cpp/apply-series.sh's byte order (GitHub issue #6), device-free; its locale case
   # runs where en_US.UTF-8 is installed and is skipped (not failed) on a C-locale host
   # the switches 1.9.7 adds ship off (source text, device-free) and the drafts directory is indexed
-  # (this block sits above the find_package(Python3) of the tools, so the two cells run by their own
-  # path, as patch-series-order and patch-attribution beside them do)
+  # (this block sits above the find_package(Python3) of the tools, so these cells run by their own
+  # path, as patch-series-order, patch-parse and patch-attribution beside them do)
   add_test(NAME new-switch-defaults
            COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_new_switch_defaults.py")
@@ -823,6 +919,14 @@ if(ARCINT_TESTS)
            COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_patch_series_order.py")
   set_tests_properties(patch-series-order PROPERTIES LABELS unit)
+
+  # every tracked *.patch parses (git apply --numstat, no target tree): the series under
+  # contrib/llama.cpp/patches and the reference drafts under contrib/llama.cpp/drafts (TQ #499:
+  # the cell had no runner and the drafts' hand-written hunk counts were never checked)
+  add_test(NAME patch-parse
+           COMMAND "${CMAKE_COMMAND}" -E env "PYTHONDONTWRITEBYTECODE=1"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_patches_parse.py")
+  set_tests_properties(patch-parse PROPERTIES LABELS unit)
 
   # tools/patch_attribution_lint.py: every patch that is not in the frozen baseline carries a
   # Co-Authored-By trailer, and a trailer's address never names a vendor its model does not. The
@@ -1551,6 +1655,14 @@ if(ARCINT_TESTS)
              COMMAND "${CMAKE_COMMAND}" -E env "LLAMA_SRC=${ARCINT_LLAMA_DIR}" "PYTHONDONTWRITEBYTECODE=1"
                      "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_ftrace_fusions_sites.py")
     set_tests_properties(ftrace-fusions-sites PROPERTIES LABELS unit)
+    # 0730 (TQ #493, red until the catalogue lands): the SYCL backend's fusion catalogue - the table of the
+    # node loop's fusions and the dense GEMM arms, and the state rule of each in a run, device-free
+    add_executable(arcint-sycl-fusions "${ARCINT_LLAMA_DIR}/tests/test-sycl-fusions.cpp")
+    target_link_libraries(arcint-sycl-fusions PRIVATE arcint_core)
+    target_include_directories(arcint-sycl-fusions PRIVATE "${ARCINT_LLAMA_DIR}/ggml/include"
+                               "${ARCINT_LLAMA_DIR}/ggml/src/ggml-sycl")
+    add_test(NAME ftrace-sycl-fusions-rules COMMAND arcint-sycl-fusions)
+    set_tests_properties(ftrace-sycl-fusions-rules PROPERTIES LABELS unit)
     add_test(NAME fusionator-opmap
              COMMAND "${CMAKE_COMMAND}" -E env "LLAMA_SRC=${ARCINT_LLAMA_DIR}" "PYTHONDONTWRITEBYTECODE=1"
                      "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/python/test_fusionator_opmap.py")

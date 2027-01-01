@@ -1,0 +1,454 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Mon, 28 Dec 2026 00:51:00 +0100
+Subject: [PATCH] sycl: 0709 - Indexed-bias FLASH_ATTN_EXT in ggml-sycl (TQ #490 part A)
+
+Reads the indexed bias (the table at src[6], the bins at src[7]) in
+the SYCL FA kernels and accepts the op in supports_op when the bias
+is indexed, so the dense-bias fallback of llama-graph.cpp (a
+[n_head, n_kv, n_tokens] F32 mask, 24,576 MiB at 262144x1024) is no
+longer what the served config materialises.
+
+The semantics are the CPU reference's (ggml-cpu/ops.cpp, the
+set_bias contract of 0443): the table is [n_bins, n_head, rows] F32
+contiguous, the bins [n_keys, rows] I32, the queries of all streams
+flattened in stream order, and per score
+
+    mv  = mask[key, query];                       (F16 read, F32 value)
+    mv += table[head, bins[key, query], query];   (F32, never F16-rounded)
+    score += slope * mv;
+
+A bin outside [0, n_bins) adds 0.
+
+fattn_kernel_t, lauch_kernel and launch_fattn carry six new kernel
+arguments (bias, bix, n_bins, nb_bias1, nb_bias2, nb_bix1) extracted
+from dst->src[6]/src[7]. The kernels:
+
+ - TILE (fattn-tile.hpp): the sequence is folded into the bias/bix
+   pointers once per kernel (a query's row is sequence * Q->ne[1] +
+   query), the head is head0 + (column % ncols2); the read sits in
+   flash_attn_tile_iter's mask application, before the slope.
+ - VEC (fattn-vec.hpp): the same read at the mask application,
+   guarded to the real query rows (ic0 + j < ne01.z()).
+ - DPAS (fattn-dpas.cpp): the read at the sS write, head = kvh * G +
+   r % G; DPAS declines ALiBi and logit softcap, so its score+mask
+   order already matches the reference.
+ - oneDNN (fattn-onednn.cpp) and MKL (fattn.cpp) decline an op that
+   carries a bias: the SDPA graph and the GEMM pipeline have no node
+   for it, and the dispatcher must not pick a kernel that cannot read
+   it. The sparse decode path already declines every bias.
+ - supports_op (ggml-sycl.cpp) accepts the op when the bias is
+   indexed (ggml_flash_attn_ext_bias_is_indexed) and the kernel
+   selection supports it; a dense bias (src[6] without src[7]) is
+   still declined. The kv_rows gate declines a dense bias only: the
+   indexed bias is read by all three kernels alongside kv_rows.
+   It also declines an op carrying the port arm's sources
+   (src[14-18]: kpos, qpos, cflag, rflag, the per-query sink logits):
+   no SYCL kernel reads them, and declining is what makes the graph
+   builder's fa_port_settle drop the port sources and hand the op
+   today's indexed bias instead (fa_port_gate.h), so the served config
+   reaches the kernels above rather than the dense-mask fallback or a
+   port op the kernels would answer wrong.
+
+The sinks (src[4]) are untouched: TILE and VEC fold them after the
+main loop, DPAS seeds them as the initial (max, sum); neither reads
+the mask, so bias and sinks compose.
+
+Co-Authored-By: pi qwen4-35b-a3b <noreply@example.invalid>
+---
+diff --git a/ggml/src/ggml-sycl/fattn-common.hpp b/ggml/src/ggml-sycl/fattn-common.hpp
+index c2a47c8862980bd1de4a00be08e530de5613deec..1733ddd01f92b85c1f1267aaee5ecdab8952882e 100644
+--- a/ggml/src/ggml-sycl/fattn-common.hpp
++++ b/ggml/src/ggml-sycl/fattn-common.hpp
+@@ -33,6 +33,15 @@
+     const char* sinks,
+     const int* KV_max,
+     const int32_t* KV_rows,
++    // 0709: the indexed bias (src[6] table [n_bins, n_head, rows], src[7] bins [n_keys, rows]);
++    // null bias means the op carries no bias at all. Both are byte pointers: the kernels do
++    // their own stride arithmetic in bytes (nb_bias1/nb_bias2/nb_bix1) and cast at the read.
++    const char* bias,
++    const char* bix,
++    const int n_bins,
++    const int64_t nb_bias1,
++    const int64_t nb_bias2,
++    const int64_t nb_bix1,
+     float* dst,
+     sycl::float2* dst_meta,
+     const float scale,
+@@ -874,6 +883,12 @@
+     const char* __restrict__ sinks,
+     const int* __restrict__ KV_max,
+     const int32_t* __restrict__ KV_rows,
++    const char* __restrict__ bias,
++    const char* __restrict__ bix,
++    const int n_bins,
++    const int64_t nb_bias1,
++    const int64_t nb_bias2,
++    const int64_t nb_bix1,
+     float* __restrict__ dst,
+     sycl::float2* __restrict__ dst_meta,
+     const float scale,
+@@ -913,7 +928,8 @@
+ 
+     const auto kernel = [=](sycl::nd_item<3> item_ct1) {
+         GGML_UNUSED(item_ct1);
+-        fattn_kernel(Q, K, V, mask, sinks, KV_max, KV_rows, dst, dst_meta, scale,
++        fattn_kernel(Q, K, V, mask, sinks, KV_max, KV_rows, bias, bix, n_bins,
++                     nb_bias1, nb_bias2, nb_bix1, dst, dst_meta, scale,
+                      max_bias, m0, m1, n_head_log2, logit_softcap, ne00,
+                      ne01, ne02, ne03, nb01, nb02, nb03, ne10, ne11,
+                      ne12, ne13, nb11, nb12, nb13, nb21, nb22, nb23,
+@@ -944,6 +960,12 @@
+     const ggml_tensor * sinks   = dst->src[4];
+     const ggml_tensor * kv_rows = dst->src[5];
+ 
++    // 0709: the indexed bias — the table at src[6] ([n_bins, n_head, rows], F32 contiguous) and
++    // the bins at src[7] ([n_keys, rows], I32). The kernels add table[head, bins[key, query], query]
++    // to the mask value before the mask's slope, in the CPU reference's order (ggml-cpu/ops.cpp).
++    const ggml_tensor * bias    = dst->src[6];
++    const ggml_tensor * bix     = dst->src[7];
++
+     // with kv_rows the kernel iterates over the mask columns and reads K/V rows through kv_rows
+     const int64_t n_kv = kv_rows ? kv_rows->ne[0] : K->ne[1];
+ 
+@@ -1183,6 +1205,12 @@
+         blocks_num, block_dim, main_stream, (unsigned int) nbytes_shared, (const char *) Q->data, K_data, V_data,
+         mask ? ((const char *) mask->data) : nullptr, sinks ? ((const char *) sinks->data) : nullptr, KV_max.ptr,
+         kv_rows ? (const int32_t *) kv_rows->data : nullptr,
++        bias ? (const char *) bias->data : nullptr,
++        bix ? (const char *) bix->data : nullptr,
++        bias ? (int) bias->ne[0] : 0,
++        bias ? (int64_t) bias->nb[1] : 0,
++        bias ? (int64_t) bias->nb[2] : 0,
++        bix ? (int64_t) bix->nb[1] : 0,
+         !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, (sycl::float2 *)dst_tmp_meta.ptr, scale, max_bias, m0, m1,
+         n_head_log2, logit_softcap, Q->ne[0], ne01, Q->ne[2], Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3], K->ne[0],
+         n_kv, K->ne[2], K->ne[3], nb11, nb12, nb13, nb21, nb22, nb23, mask ? mask->ne[1] : 0,
+diff --git a/ggml/src/ggml-sycl/fattn-dpas.cpp b/ggml/src/ggml-sycl/fattn-dpas.cpp
+index fd589a9af0aee259c4061ced3e95479386e53c1a..8d9f642de15ac3fd65f6fd3cce1ac860f109a457 100644
+--- a/ggml/src/ggml-sycl/fattn-dpas.cpp
++++ b/ggml/src/ggml-sycl/fattn-dpas.cpp
+@@ -192,6 +192,14 @@
+     float          scale;
+     const float *  sinks;    // per query head softmax sink logit, or null
+     const int32_t * kv_rows; // per-slice K/V row list, or null
++    // 0709: the indexed bias — the table at src[6] ([n_bins, n_head, rows], F32 contiguous) and
++    // the bins at src[7] ([n_keys, rows], I32); a null bias means the op carries none
++    const char *   bias;
++    const char *   bix;
++    int            n_bins;
++    int64_t        nb_bias1;  // table: bytes per head
++    int64_t        nb_bias2;  // table: bytes per query row
++    int64_t        nb_bix1;   // bins: bytes per query row
+     int            G;      // query heads per KV head
+     int            nq;     // query tokens per work-group
+     int            nqc;    // token chunks
+@@ -475,7 +483,19 @@
+                                     const int c = c0 + r / G;
+                                     if (r < R) {
+                                         const bool  ok = jv && c < p.ne01;
+-                                        const float mv = (ok && mrow) ? static_cast<float>(mrow[((int64_t) c * p.nb31) / (int64_t) sizeof(sycl::half) + j]) : 0.0f;
++                                        float mv = (ok && mrow) ? static_cast<float>(mrow[((int64_t) c * p.nb31) / (int64_t) sizeof(sycl::half) + j]) : 0.0f;
++                                        // 0709: the indexed bias enters before the softmax, the CPU
++                                        // reference's order (ggml-cpu/ops.cpp): mv += table[head,
++                                        // bins[key, query], query]; the queries of all streams are
++                                        // flattened in stream order; an out-of-range bin adds 0.
++                                        if (ok && p.bias != nullptr) {
++                                            const int qrow = seq * p.ne01 + c;
++                                            const int bin  = ((const int32_t *) (p.bix + (int64_t) qrow * p.nb_bix1))[j];
++                                            if (bin >= 0 && bin < p.n_bins) {
++                                                mv += ((const float *) (p.bias + (int64_t) qrow * p.nb_bias2 +
++                                                                        (int64_t) (kvh * G + r % G) * p.nb_bias1))[bin];
++                                            }
++                                        }
+                                         sS[r * TK + kg * 16 + lane] = ok ? s[tt][m] + mv : -INFINITY;
+                                     }
+                                 }
+@@ -616,6 +636,9 @@
+     const ggml_tensor * V       = dst->src[2];
+     const ggml_tensor * mask    = dst->src[3];
+     const ggml_tensor * kv_rows = dst->src[5];
++    // 0709: the indexed bias — the table at src[6] and the bins at src[7]
++    const ggml_tensor * bias    = dst->src[6];
++    const ggml_tensor * bix     = dst->src[7];
+ 
+     const int ne01 = Q->ne[1];
+     const int ne11 = kv_rows ? kv_rows->ne[0] : K->ne[1];
+@@ -629,6 +652,12 @@
+     p.mask    = mask ? (const char *) mask->data : nullptr;
+     p.sinks   = dst->src[4] ? (const float *) dst->src[4]->data : nullptr;
+     p.kv_rows = kv_rows ? (const int32_t *) kv_rows->data : nullptr;
++    p.bias    = bias ? (const char *) bias->data : nullptr;
++    p.bix     = bix ? (const char *) bix->data : nullptr;
++    p.n_bins  = bias ? (int) bias->ne[0] : 0;
++    p.nb_bias1 = bias ? (int64_t) bias->nb[1] : 0;
++    p.nb_bias2 = bias ? (int64_t) bias->nb[2] : 0;
++    p.nb_bix1  = bix ? (int64_t) bix->nb[1] : 0;
+     p.dst     = (float *) dst->data;
+     memcpy(&p.scale, (const float *) dst->op_params + 0, sizeof(float));
+     p.G    = Q->ne[2] / K->ne[2];
+diff --git a/ggml/src/ggml-sycl/fattn-onednn.cpp b/ggml/src/ggml-sycl/fattn-onednn.cpp
+index ad69f6fef511738fe173f671bebbd4522258df08..0e281939a44b828c6b6d63de48c4590fd1c87eab 100644
+--- a/ggml/src/ggml-sycl/fattn-onednn.cpp
++++ b/ggml/src/ggml-sycl/fattn-onednn.cpp
+@@ -106,6 +106,12 @@
+     if (sinks) {
+         return false;
+     }
++    // 0709: the oneDNN SDPA graph carries no Add node for the indexed bias (src[6] table /
++    // src[7] bins). An op with a bias — indexed or dense — is declined here so the dispatch
++    // picks a kernel that reads it (fattn-tile/vec/dpas); no silent wrong answer.
++    if (ggml_flash_attn_ext_has_bias(dst)) {
++        return false;
++    }
+     float max_bias = 0.0f, logit_softcap = 0.0f;
+     memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
+     memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+diff --git a/ggml/src/ggml-sycl/fattn.cpp b/ggml/src/ggml-sycl/fattn.cpp
+index a8137d12294376bac317435c3342d8639103e776..0f6f7652ee1819e217d81892129689d1d25d17d5 100644
+--- a/ggml/src/ggml-sycl/fattn.cpp
++++ b/ggml/src/ggml-sycl/fattn.cpp
+@@ -143,8 +143,11 @@
+     const ggml_tensor * kv_rows = dst->src[5];
+ 
+     if (kv_rows) {
+-        // no kernel implements kv_rows together with the indexed bias
+-        if (ggml_flash_attn_ext_has_bias(dst) || kv_rows->type != GGML_TYPE_I32 || !ggml_is_contiguous(kv_rows) ||
++        // 0709: the TILE/VEC/DPAS kernels read the indexed bias (src[6] table, src[7] bins)
++        // alongside kv_rows; a dense bias (src[6] without src[7]) is still declined by every
++        // kernel, and the oneDNN/MKL gather paths carry neither
++        if ((ggml_flash_attn_ext_has_bias(dst) && !ggml_flash_attn_ext_bias_is_indexed(dst)) ||
++            kv_rows->type != GGML_TYPE_I32 || !ggml_is_contiguous(kv_rows) ||
+             !mask || mask->ne[0] != kv_rows->ne[0] ||
+             kv_rows->ne[1] != Q->ne[3] || K->ne[3] != 1 || V->ne[3] != 1) {
+             return BEST_FATTN_KERNEL_NONE;
+@@ -198,6 +201,7 @@
+         K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16;
+ 
+     if (g_ggml_sycl_enable_mkl_fa == 1 && mask && !sinks && gqa_ratio >= 2 &&
++        !ggml_flash_attn_ext_has_bias(dst) &&   // 0709: the MKL kernel does not read the indexed bias
+         kv_rows_gather_ok &&
+         (standard_shape || glm_mla_shape) &&
+         Q->ne[1] >= 32 && n_kv >= 1024 &&
+diff --git a/ggml/src/ggml-sycl/fattn-tile.hpp b/ggml/src/ggml-sycl/fattn-tile.hpp
+index c4cd7a72c049ba480cd4fa1fad16e9b464099ce4..2161c96ba51db5cffbc6520aaa52514e20286e11 100644
+--- a/ggml/src/ggml-sycl/fattn-tile.hpp
++++ b/ggml/src/ggml-sycl/fattn-tile.hpp
+@@ -467,7 +467,14 @@
+                                                  const int         k_VKQ_max,
+                                                  const int         col_Q_0,
+                                                  float *           KQ_max_new_shared,
+-                                                 const int32_t * const __restrict__ rows) {
++                                                 const int32_t * const __restrict__ rows,
++                                                 const char * const __restrict__ bias,
++                                                 const char * const __restrict__ bix,
++                                                 const int           head0,
++                                                 const int           n_bins,
++                                                 const int64_t       nb_bias1,
++                                                 const int64_t       nb_bias2,
++                                                 const int64_t       nb_bix1) {
+     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+     constexpr int cpy_nb   = ggml_sycl_get_max_cpy_bytes();
+     constexpr int cpy_ne = cpy_nb / 4;
+@@ -528,10 +535,24 @@
+             }
+ 
+             if (!oob_check || i_KQ < k_VKQ_sup) {
+-                KQ_acc[(i_KQ_0 / (np * warp_size)) * cpw + jc0] +=
+-                    (ncols2 > 1 || mask) ? slope * sycl::vec<sycl::half, 1>(mask[j * stride_mask + k_VKQ_0 + i_KQ])
+-                                                       .convert<float, sycl::rounding_mode::automatic>()[0] :
+-                                           0.0f;
++                float mv = 0.0f;
++                if (ncols2 > 1 || mask) {
++                    mv = sycl::vec<sycl::half, 1>(mask[j * stride_mask + k_VKQ_0 + i_KQ])
++                             .convert<float, sycl::rounding_mode::automatic>()[0];
++                }
++                // 0709: the indexed bias enters before the slope, the CPU reference's order
++                // (ggml-cpu/ops.cpp): mv += table[head, bins[key, query], query]. The sequence is
++                // folded into bias/bix by the caller (the queries of all streams are flattened in
++                // stream order); an out-of-range bin adds 0.
++                if (bias != nullptr) {
++                    const int bin = ((const int32_t *) (bix + (int64_t) j * nb_bix1))[k_VKQ_0 + i_KQ];
++                    if (bin >= 0 && bin < n_bins) {
++                        const int head = head0 + ((jc0 + (item_ct1.get_local_id(1) / np) * cpw) % ncols2);
++                        mv += ((const float *) (bias + (int64_t) j * nb_bias2 +
++                                                (int64_t) head * nb_bias1))[bin];
++                    }
++                }
++                KQ_acc[(i_KQ_0 / (np * warp_size)) * cpw + jc0] += slope * mv;
+ 
+                 KQ_max_new[jc0] =
+                     sycl::fmax((float) KQ_max_new[jc0],
+@@ -709,6 +730,12 @@
+                             const char *  sinks,
+                             const int *  KV_max,
+                             const int32_t * KV_rows,
++                            const char *  bias,
++                            const char *  bix,
++                            const int      n_bins,
++                            const int64_t  nb_bias1,
++                            const int64_t  nb_bias2,
++                            const int64_t  nb_bix1,
+                             float *  dst,
+                             sycl::float2 *  dst_meta,
+                             const float          scale,
+@@ -744,7 +771,8 @@
+     // Skip unused kernel variants for faster compilation:
+     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+     if ((use_logit_softcap && !(DV == 128 || DV == 256))) {
+-        GGML_UNUSED_VARS(Q, K, V, mask, sinks, KV_max, KV_rows, dst, dst_meta, scale,
++        GGML_UNUSED_VARS(Q, K, V, mask, sinks, KV_max, KV_rows, bias, bix, n_bins, nb_bias1, nb_bias2, nb_bix1,
++            dst, dst_meta, scale,
+             max_bias, m0, m1, n_head_log2, logit_softcap,
+             ne00, ne01, ne02, ne03,
+                   nb01, nb02, nb03,
+@@ -906,6 +934,11 @@
+ 
+     // Main loop over KV cache:
+     const int32_t * rows = use_kv_rows ? KV_rows + int64_t(sequence) * ne11 : nullptr;
++    // 0709: fold the sequence into the indexed-bias pointers: a query's row is
++    // sequence * Q->ne[1] + query (the CPU reference's iq3*neq1 + iq1), so the per-query
++    // offset inside iter is just j * nb_bias2 / j * nb_bix1
++    const char * bias_seq   = bias ? bias + int64_t(sequence) * int64_t(ne01.z()) * nb_bias2 : nullptr;
++    const char * bix_seq    = bix ? bix + int64_t(sequence) * int64_t(ne01.z()) * nb_bix1 : nullptr;
+     const int k_VKQ_max = KV_max ? KV_max[sequence * item_ct1.get_group_range(2) + item_ct1.get_group(2)] : ne11;
+     if (ncols2 == 1) {
+         // Branch with out-of-bounds checks.
+@@ -915,7 +948,7 @@
+             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap,
+                                  oob_check, use_kv_rows>(Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp, stride_K2,
+                                             stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0,
+-                                            KQ_max_new_shared, rows);
++                                            KQ_max_new_shared, rows, bias_seq, bix_seq, head0, n_bins, nb_bias1, nb_bias2, nb_bix1);
+             k_VKQ_0 += item_ct1.get_group_range(1) * nbatch_fa;
+         }
+         if (k_VKQ_0 < k_VKQ_max) {
+@@ -923,7 +956,7 @@
+             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap,
+                                  oob_check, use_kv_rows>(Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp, stride_K2,
+                                             stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0,
+-                                            KQ_max_new_shared, rows);
++                                            KQ_max_new_shared, rows, bias_seq, bix_seq, head0, n_bins, nb_bias1, nb_bias2, nb_bix1);
+         }
+     } else {
+         // Branch without out-of-bounds checks for full chunks; the trailing partial
+@@ -935,7 +968,7 @@
+             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap,
+                                  oob_check, use_kv_rows>(Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp, stride_K2,
+                                             stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0,
+-                                            KQ_max_new_shared, rows);
++                                            KQ_max_new_shared, rows, bias_seq, bix_seq, head0, n_bins, nb_bias1, nb_bias2, nb_bix1);
+             k_VKQ_0 += item_ct1.get_group_range(1) * nbatch_fa;
+         }
+         if (k_VKQ_0 < k_VKQ_max) {
+@@ -943,7 +976,7 @@
+             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap,
+                                  oob_check, use_kv_rows>(Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp, stride_K2,
+                                             stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0,
+-                                            KQ_max_new_shared, rows);
++                                            KQ_max_new_shared, rows, bias_seq, bix_seq, head0, n_bins, nb_bias1, nb_bias2, nb_bix1);
+         }
+     }
+ 
+@@ -1111,7 +1144,8 @@
+         }
+     }
+ #else
+-    GGML_UNUSED_VARS(Q, K, V, mask, sinks, KV_max, KV_rows, dst, dst_meta, scale,
++    GGML_UNUSED_VARS(Q, K, V, mask, sinks, KV_max, KV_rows, bias, bix, n_bins, nb_bias1, nb_bias2, nb_bix1,
++        dst, dst_meta, scale,
+         max_bias, m0, m1, n_head_log2, logit_softcap,
+         ne00, ne01, ne02, ne03,
+               nb01, nb02, nb03,
+diff --git a/ggml/src/ggml-sycl/fattn-vec.hpp b/ggml/src/ggml-sycl/fattn-vec.hpp
+index 1ebb2a97c58f7c7143a6d36ef0a6471faa644281..c9d711ed302b207fdd49d07a5ae0bc8797ce2a15 100644
+--- a/ggml/src/ggml-sycl/fattn-vec.hpp
++++ b/ggml/src/ggml-sycl/fattn-vec.hpp
+@@ -45,6 +45,12 @@
+                         const char* __restrict__ sinks,
+                         const int* __restrict__ KV_max,
+                         const int32_t* __restrict__ KV_rows,
++                        const char* __restrict__ bias,
++                        const char* __restrict__ bix,
++                        const int n_bins,
++                        const int64_t nb_bias1,
++                        const int64_t nb_bias2,
++                        const int64_t nb_bix1,
+                         float* __restrict__ dst,
+                         sycl::float2* __restrict__ dst_meta,
+                         const float scale,
+@@ -82,7 +88,8 @@
+ 
+     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+     if (use_logit_softcap && !(D == 128 || D == 256)) {
+-        GGML_UNUSED_VARS(Q, K, V, mask, sinks, KV_max, KV_rows, dst, dst_meta, scale,
++        GGML_UNUSED_VARS(Q, K, V, mask, sinks, KV_max, KV_rows, bias, bix, n_bins, nb_bias1, nb_bias2, nb_bix1,
++            dst, dst_meta, scale,
+             max_bias, m0, m1, n_head_log2, logit_softcap,
+             ne00, ne01, ne02, ne03,
+                   nb01, nb02, nb03,
+@@ -337,9 +344,24 @@
+                 if (use_logit_softcap) {
+                     sum = logit_softcap * sycl::tanh(sum);
+                 }
+-                if (mask) {
+-                    sum += slope * sycl::vec<sycl::half, 1>(maskh[j * ne11 + i_KQ])
+-                                       .convert<float, sycl::rounding_mode::automatic>()[0];
++                {
++                    float mv = 0.0f;
++                    if (mask) {
++                        mv = sycl::vec<sycl::half, 1>(maskh[j * ne11 + i_KQ])
++                                 .convert<float, sycl::rounding_mode::automatic>()[0];
++                    }
++                    // 0709: the indexed bias enters before the slope, the CPU reference's order
++                    // (ggml-cpu/ops.cpp): mv += table[head, bins[key, query], query]; the queries of
++                    // all streams are flattened in stream order; an out-of-range bin adds 0.
++                    if (bias != nullptr && ic0 + j < int(ne01.z())) {
++                        const int qrow = sequence * int(ne01.z()) + ic0 + j;
++                        const int bin  = ((const int32_t *) (bix + (int64_t) qrow * nb_bix1))[k_VKQ_0 + i_KQ];
++                        if (bin >= 0 && bin < n_bins) {
++                            mv += ((const float *) (bias + (int64_t) qrow * nb_bias2 +
++                                                    (int64_t) head * nb_bias1))[bin];
++                        }
++                    }
++                    sum += slope * mv;
+                 }
+ 
+                 KQ_max_new[j] = sycl::fmax((float) KQ_max_new[j], sum);
+@@ -586,7 +608,8 @@
+                  item_ct1.get_group(1)] = make_float2(KQ_max[tid], KQ_sum[tid]);
+     }
+ #else
+-    GGML_UNUSED_VARS(Q, K, V, mask, sinks, KV_max, KV_rows, dst, dst_meta, scale,
++    GGML_UNUSED_VARS(Q, K, V, mask, sinks, KV_max, KV_rows, bias, bix, n_bins, nb_bias1, nb_bias2, nb_bix1,
++        dst, dst_meta, scale,
+         max_bias, m0, m1, n_head_log2, logit_softcap,
+         ne00, ne01, ne02, ne03,
+               nb01, nb02, nb03,
+diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
+index e19208e155867ecaebea1a5a40c6ed9a1eb734ec..a4e7105dea084a4a8a511c0c511a0c9762b6f38a 100644
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -8256,8 +8256,20 @@
+         case GGML_OP_SOLVE_TRI:
+             return op->src[0]->ne[0] <= SYCL_SOLVE_TRI_MAX_N && op->src[1]->ne[0] <= SYCL_SOLVE_TRI_MAX_K;
+         case GGML_OP_FLASH_ATTN_EXT:
+-            // K/V row lists are supported; dense bias is not
+-            return !ggml_flash_attn_ext_has_bias(op) && ggml_sycl_flash_attn_ext_supported(device, op);
++            // 0709: K/V row lists and the indexed bias (src[6] table, src[7] bins) are
++            // supported; a dense bias (src[6] without src[7]) is not. The port arm's
++            // sources (src[14-18]: positions, linearity flags, per-query sinks) are not:
++            // no SYCL kernel reads them, and an op carrying one is declined here so the
++            // graph builder drops the port sources and hands the indexed bias instead
++            // (fa_port_settle). The indexed bias is accepted only because every kernel
++            // get_best_kernel can then pick (TILE/VEC/DPAS) reads it; oneDNN and MKL
++            // decline an op that carries a bias.
++            if (op->src[GGML_FA_SRC_KPOS] || op->src[GGML_FA_SRC_QPOS] || op->src[GGML_FA_SRC_CFLAG] ||
++                op->src[GGML_FA_SRC_RFLAG] || op->src[GGML_FA_SRC_SINK_Q]) {
++                return false;
++            }
++            return (!ggml_flash_attn_ext_has_bias(op) || ggml_flash_attn_ext_bias_is_indexed(op)) &&
++                   ggml_sycl_flash_attn_ext_supported(device, op);
+         default:
+             return false;
+     }

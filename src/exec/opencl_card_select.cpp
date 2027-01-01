@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-#ifdef ARCINT_LLAMA
+#ifdef ARCINT_LLAMA_OPENCL
 #include <CL/cl.h>
 #endif
 
@@ -60,7 +60,7 @@ bool iequals(const std::string& a, const char* b) {
 
 std::vector<ClDeviceDesc> opencl_enumerate() {
     std::vector<ClDeviceDesc> out;
-#ifdef ARCINT_LLAMA
+#ifdef ARCINT_LLAMA_OPENCL
     cl_uint np = 0;
     if (clGetPlatformIDs(0, nullptr, &np) != CL_SUCCESS || np == 0) return out;
     std::vector<cl_platform_id> ps(np);

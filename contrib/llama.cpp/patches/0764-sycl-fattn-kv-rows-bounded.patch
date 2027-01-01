@@ -1,0 +1,249 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Fri, 01 Jan 2027 01:20:00 +0100
+Subject: [PATCH] sycl: 0764 - bound the kv_rows FA gather: MKL reads the row list natively, oneDNN declines past the staging cap (TQ #509)
+
+0708 gave the oneDNN and MKL FA arms kv_rows support by gathering the
+listed rows into one contiguous K/V buffer per call before the kernel
+runs (fattn.cpp): the gather is SYCL-pool scratch sized n_kv * H * D in
+the cache's own type, allocated per FA call, outside the dst reservation
+and outside the spill guard. 0742 capped the *staging copy* of a
+non-bindable cache on the backing-cache extent, but a bindable F16 cache
+binds in place, so 0742 skips it and the F16 gather was uncapped: at
+n_ctx 262144 the served config gathered 512+512 MiB per call.
+
+Three changes, default-ON, no new switches:
+
+- fattn-mkl.cpp: the MKL kernel reads the row list natively. Per
+  (head, chunk) it gathers exactly the listed rows for that chunk out of
+  the cache with ggml_sycl_fattn_gather_rows - F16 straight into the
+  fp16 chunk buffer the chunked online-softmax loop already allocates,
+  any other type into a chunk-bounded raw-row staging buffer followed by
+  the registered to_fp16. The addressing is identical to the full-list
+  gather (same kernel, same nb[1]/nb[2] strides, one-head views), the
+  gathered rows are dense so the contiguous to_fp16 is exactly what
+  mkl_fa_dequant_chunk fed the GEMMs, chunk boundaries and order are
+  unchanged, and padding rows zero-fill as before - so the output is
+  unchanged and the kv_rows-specific scratch is bounded by
+  chunk_size * (row_size(K) + row_size(V)) ~ 2 MiB at chunk 8192,
+  never n_kv.
+- fattn-onednn.cpp: _supported() declines a kv_rows node whose gather
+  could exceed GGML_SYCL_FA_ONEDNN_MAX_STAGING_MB, evaluated on the
+  backing cache exactly like 0742 (the gather lists cache rows, so it
+  never exceeds the whole backing cache materialised in its own type;
+  the backing extent is reservation-invariant, so reservation and launch
+  reach the same verdict at every depth). 0 = no cap (pre-0764).
+- fattn.cpp: the per-slice gather is now oneDNN-only; the MKL arm is
+  dispatched the row list directly.
+
+The served prefill shape (Q >= 32, n_kv >= 1024, gqa >= 2, mask, no
+sinks/bias, GGML_SYCL_ENABLE_MKL_FA=1 default) lands on the native MKL
+arm when oneDNN declines; everything else falls to the kernels that
+already read the row list natively (DPAS 0708, TILE's reserved
+small-list gather). The oneDNN gather path itself stays for caches
+within the cap.
+
+Co-Authored-By: Antigravity <noreply@example.invalid>
+---
+---
+diff --git a/ggml/src/ggml-sycl/fattn-mkl.cpp b/ggml/src/ggml-sycl/fattn-mkl.cpp
+index bac6d47..2116caa 100644
+--- a/ggml/src/ggml-sycl/fattn-mkl.cpp
++++ b/ggml/src/ggml-sycl/fattn-mkl.cpp
+@@ -10,6 +10,7 @@
+ #include "fattn-common.hpp"
+ #include "convert.hpp"
+ #include "fattn.hpp"
++#include "fattn-sparse.hpp"
+ 
+ #include <oneapi/mkl.hpp>
+ #include <cstdio>
+@@ -361,6 +362,8 @@ void ggml_sycl_flash_attn_ext_mkl(ggml_backend_sycl_context & ctx, ggml_tensor *
+     const ggml_tensor * K    = dst->src[1];
+     const ggml_tensor * V    = dst->src[2];
+     const ggml_tensor * mask = dst->src[3];
++    // 0764: the kv_rows row list (dst->src[5]); the kernel reads it natively, no gather
++    const ggml_tensor * kv_rows = dst->src[5];
+     ggml_tensor * KQV = dst;
+ 
+     GGML_ASSERT(Q->type == GGML_TYPE_F32);
+@@ -381,7 +384,10 @@ void ggml_sycl_flash_attn_ext_mkl(ggml_backend_sycl_context & ctx, ggml_tensor *
+     const int n_q_heads  = (int)Q->ne[2];
+     const int n_kv_heads = (int)K->ne[2];
+     const int n_batch    = (int)Q->ne[3];
+-    const int n_kv       = (int)K->ne[1];
++    // 0764: with kv_rows the attended length is the row list's, not the cache's; the
++    // dispatcher gates kv_rows->ne[1] == Q->ne[3] and K->ne[3] == 1, so slice ib's rows
++    // are kv_rows->data + ib*n_kv and K/V are shared by all slices
++    const int n_kv       = kv_rows ? (int) kv_rows->ne[0] : (int) K->ne[1];
+     const int gqa_ratio  = n_q_heads / n_kv_heads;
+     const int n_query_rows = n_queries * gqa_ratio;
+ 
+@@ -517,6 +523,19 @@ void ggml_sycl_flash_attn_ext_mkl(ggml_backend_sycl_context & ctx, ggml_tensor *
+         V_chunk_f16_ptr = V_chunk_f16.ptr;
+     }
+ 
++    // 0764: raw-row staging for the kv_rows dequant - one chunk of listed rows in the
++    // cache's own type, gathered per (head, chunk) inside the loop below. F16 K/V needs
++    // none: the gather fills the fp16 chunk buffer directly. The bound is chunk_size,
++    // never n_kv: the full-list gather the oneDNN arm needs is not taken here.
++    ggml_sycl_pool_alloc<uint8_t> K_raw(pool);
++    ggml_sycl_pool_alloc<uint8_t> V_raw(pool);
++    if (kv_rows && K->type != GGML_TYPE_F16) {
++        K_raw.alloc((size_t) chunk_size * ggml_row_size(K->type, DKQ));
++    }
++    if (kv_rows && !V_is_K_view && V->type != GGML_TYPE_F16) {
++        V_raw.alloc((size_t) chunk_size * ggml_row_size(V->type, DV));
++    }
++
+     sycl::half * Q_head_f16_ptr  = Q_head_f16.ptr;
+     float      * KQ_f32_ptr      = KQ_f32.ptr;
+     sycl::half * S_f16_ptr       = S_f16.ptr;
+@@ -535,6 +554,11 @@ void ggml_sycl_flash_attn_ext_mkl(ggml_backend_sycl_context & ctx, ggml_tensor *
+         float * dst_batch = (float *)KQV->data
+             + ib * (KQV->nb[3] / sizeof(float));
+ 
++        // 0764: this slice's row list (kv_rows is [n_kv, n_slices], contiguous)
++        const int32_t * rows_ib = kv_rows
++            ? (const int32_t *) kv_rows->data + (int64_t) ib * n_kv
++            : nullptr;
++
+         const sycl::half * mask_batch = nullptr;
+         if (mask) {
+             int m_batch = ib % (int)mask->ne[3];
+@@ -545,6 +569,15 @@ void ggml_sycl_flash_attn_ext_mkl(ggml_backend_sycl_context & ctx, ggml_tensor *
+         for (int ikvh = 0; ikvh < n_kv_heads; ikvh++) {
+             int kvh_base_head = ikvh * gqa_ratio;
+ 
++            // 0764: one-head views of the cache for the chunk gather: with ne[2] == 1,
++            // ggml_sycl_fattn_gather_rows copies exactly this head's listed rows
++            ggml_tensor K_head = *K;
++            K_head.data = (char *) K->data + ikvh * K->nb[2];
++            K_head.ne[2] = 1;
++            ggml_tensor V_head = *V;
++            V_head.data = (char *) V->data + ikvh * V->nb[2];
++            V_head.ne[2] = 1;
++
+             // 1. Pack all GQA Q heads into fp16 (full n_query_rows)
+             mkl_fa_pack_q_fp16(stream,
+                 Q_head_f16_ptr, Q_batch,
+@@ -562,7 +595,37 @@ void ggml_sycl_flash_attn_ext_mkl(ggml_backend_sycl_context & ctx, ggml_tensor *
+                 int this_chunk = std::min(chunk_size, n_kv - chunk_start);
+ 
+                 // 3a. Dequant this KV chunk to dense fp16 (once per chunk)
+-                {
++                if (kv_rows) {
++                    // 0764: read the row list natively. Gather this head's listed rows for
++                    // the chunk straight out of the cache - F16 into the fp16 chunk buffer,
++                    // any other type into the raw-row staging, then the registered to_fp16.
++                    // The values, the chunk boundaries and the chunk order are exactly what
++                    // the full-list gather + mkl_fa_dequant_chunk path fed the GEMMs, so the
++                    // output is unchanged; only the scratch is bounded (chunk, not n_kv).
++                    MKL_TAKE_TIME(t0);
++                    const int32_t * rows = rows_ib + chunk_start;
++                    if (K->type == GGML_TYPE_F16) {
++                        ggml_sycl_fattn_gather_rows(stream, &K_head,
++                            (uint8_t *) K_chunk_f16_ptr, rows, nullptr, this_chunk, 1);
++                    } else {
++                        ggml_sycl_fattn_gather_rows(stream, &K_head,
++                            K_raw.ptr, rows, nullptr, this_chunk, 1);
++                        const to_fp16_sycl_t to_fp16_k = ggml_get_to_fp16_sycl(K->type, KQV);
++                        to_fp16_k(K_raw.ptr, K_chunk_f16_ptr, (int64_t) this_chunk * DKQ, stream);
++                    }
++                    if (!V_is_K_view) {
++                        if (V->type == GGML_TYPE_F16) {
++                            ggml_sycl_fattn_gather_rows(stream, &V_head,
++                                (uint8_t *) V_chunk_f16_ptr, rows, nullptr, this_chunk, 1);
++                        } else {
++                            ggml_sycl_fattn_gather_rows(stream, &V_head,
++                                V_raw.ptr, rows, nullptr, this_chunk, 1);
++                            const to_fp16_sycl_t to_fp16_v = ggml_get_to_fp16_sycl(V->type, KQV);
++                            to_fp16_v(V_raw.ptr, V_chunk_f16_ptr, (int64_t) this_chunk * DV, stream);
++                        }
++                    }
++                    MKL_ACCUM(dequant_time_us, t0);
++                } else {
+                     MKL_TAKE_TIME(t0);
+                     mkl_fa_dequant_chunk(stream, K_desc, KQV,
+                         K_chunk_f16_ptr, ikvh, ib, chunk_start, this_chunk);
+diff --git a/ggml/src/ggml-sycl/fattn-onednn.cpp b/ggml/src/ggml-sycl/fattn-onednn.cpp
+index 8300b85..a596d6c 100644
+--- a/ggml/src/ggml-sycl/fattn-onednn.cpp
++++ b/ggml/src/ggml-sycl/fattn-onednn.cpp
+@@ -143,6 +143,36 @@ bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use
+             return false;
+         }
+     }
++    // 0764: a kv_rows graph materialises the listed rows before the SDPA graph runs -
++    // the graph is one fused MatMul-SoftMax-MatMul over the whole sequence and cannot
++    // read row indirection, so fattn.cpp gathers the rows into one contiguous K/V per
++    // slice before the call. That gather is pool scratch the spill guard never reserved,
++    // and for a bindable F16 cache it was the one KV copy this budget did not cover (an
++    // F16 cache binds in place, so 0742 skips it): 512+512 MiB per call at n_ctx 262144,
++    // uncapped and outside the reservation. Bound it by the same budget, evaluated on
++    // the BACKING cache exactly like 0742: the gather lists cache rows (n_kv never
++    // exceeds the cache size), so it never exceeds the whole backing cache materialised
++    // in its own type, and the backing extent is reservation-invariant, so reservation
++    // and launch reach the same verdict at every depth. Past the cap the dispatch
++    // declines oneDNN and the node is served by a kernel that reads the row list
++    // natively - the MKL arm at prefill (0764: chunked, bounded scratch) and
++    // TILE/VEC/DPAS otherwise. 0 = no cap (the pre-0764 behaviour).
++    if (kv_rows && g_ggml_sycl_fa_onednn_max_staging_mb > 0) {
++        auto backing_rows = [](const ggml_tensor * t) -> size_t {
++            const ggml_tensor * p = t;
++            while (p->view_src) {
++                p = p->view_src;
++            }
++            // the root is the whole-pool storage tensor; its rows are the (cell, head)
++            // pairs the gather can list: nelements / head_dim
++            return (size_t) ggml_nelements(p) / (size_t) p->ne[0];
++        };
++        const size_t k_bound = (size_t) ggml_row_size(K->type, K->ne[0]) * backing_rows(K);
++        const size_t v_bound = (size_t) ggml_row_size(V->type, V->ne[0]) * backing_rows(V);
++        if (k_bound + v_bound > ((size_t) g_ggml_sycl_fa_onednn_max_staging_mb << 20)) {
++            return false;
++        }
++    }
+     // buffer sizing only: a later ubatch can hold the queries of all slices in one slice
+     const bool any_slices = kv_rows && !use_shape_limit && Q->ne[1] >= GGML_SYCL_FA_ONEDNN_MIN_Q;
+     // gate for the following cases
+diff --git a/ggml/src/ggml-sycl/fattn.cpp b/ggml/src/ggml-sycl/fattn.cpp
+index c8aa079..1c90534 100644
+--- a/ggml/src/ggml-sycl/fattn.cpp
++++ b/ggml/src/ggml-sycl/fattn.cpp
+@@ -391,9 +391,15 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
+ 
+     const best_fattn_kernel fk = ggml_sycl_get_best_fattn_kernel(ggml_sycl_get_device(), dst);
+     extern thread_local const char * g_sycl_ftrace_kernel;
+-    // oneDNN and MKL cannot read K/V through kv_rows: copy the listed rows to contiguous K/V one
+-    // slice at a time so the pool holds a single copy
+-    if (dst->src[5] != nullptr && (fk == BEST_FATTN_KERNEL_ONEDNN || fk == BEST_FATTN_KERNEL_MKL)) {
++    // oneDNN cannot read K/V through kv_rows (its SDPA graph is one fused
++    // MatMul-SoftMax-MatMul over the whole sequence): copy the listed rows to contiguous
++    // K/V one slice at a time so the pool holds a single copy. 0764 bounds this scratch:
++    // oneDNN _supported() declines a kv_rows node whose gather could exceed
++    // GGML_SYCL_FA_ONEDNN_MAX_STAGING_MB (the gather never exceeds the backing cache
++    // materialised in its own type), so this is never the uncapped 512+512 MiB-per-call
++    // of pre-0764 at n_ctx 262144. The MKL kernel reads the row list natively (0764)
++    // and is dispatched without a gather.
++    if (dst->src[5] != nullptr && fk == BEST_FATTN_KERNEL_ONEDNN) {
+         const ggml_tensor * mask     = dst->src[3];
+         const ggml_tensor * kv_rows  = dst->src[5];
+         const int64_t       n_kv     = kv_rows->ne[0];
+@@ -427,15 +433,10 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
+             mask_s.data = (char *) mask->data + (s % mask->ne[3]) * mask->nb[3];
+             dst_s.data  = (char *) dst->data + s * dst->nb[3];
+ 
+-            if (fk == BEST_FATTN_KERNEL_ONEDNN) {
+-                g_sycl_ftrace_kernel = "sycl_fa_onednn";
++            g_sycl_ftrace_kernel = "sycl_fa_onednn";
+ #if GGML_SYCL_DNNL
+-                ggml_sycl_flash_attn_ext_onednn(ctx, &dst_s);
++            ggml_sycl_flash_attn_ext_onednn(ctx, &dst_s);
+ #endif
+-            } else {
+-                g_sycl_ftrace_kernel = "sycl_fa_mkl";
+-                ggml_sycl_flash_attn_ext_mkl(ctx, &dst_s);
+-            }
+         }
+     } else {
+         switch (fk) {

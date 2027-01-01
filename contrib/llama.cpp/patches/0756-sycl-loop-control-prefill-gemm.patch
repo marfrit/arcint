@@ -1,0 +1,368 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Thu, 31 Dec 2026 11:47:00 +0100
+Subject: [PATCH] sycl: 0756 - the LOOP_CONTROL prefill arm runs the op as four oneDNN GEMMs
+
+The 0221 LOOP_CONTROL kernel is one work-group a row: every row streams all
+of the weights again (down [rank, 2*ne0], gain and forget [ne0, rank], 2.36 MB
+together at ne0 = 2304: down 1.18 + gain 0.59 + forget 0.59), so a 1,024-row
+prefill ubatch re-streams about 2.42 GB through the caches per call (~933 GB/s
+effective), and each row pays rank serial 16-wide sub-group reductions for the
+down product. On the B60 the drain table
+records 2.59 ms per 1,024-row call - 15.9 % of the pp32k prefill graph -
+about 40x the 64 us memory roof of the op's 28 MB of activations: the
+weights, not the activations, are the traffic, and the per-row reductions
+are the latency.
+
+The op is two small GEMMs per row in disguise: gst[t, r] = sc[t] *
+(down_a[r] . cur[t]) + sm[t] * (down_b[r] . msg[t]); ag = gain . gst,
+af = forget . gst; out = (cur - tanh(af)*cur) + tanh(ag)*msg. At
+nt >= 64 rows the arm now runs them as four oneDNN BLAS GEMMs - which tile
+the rows and read each weight about once per call - around three kernels:
+the two RMS scales (the 0221 kernel's phase-1 arithmetic verbatim, so sc/sm
+stay bit-identical to the old arm), the combine gst = sc*Y1 + sm*Y2 in place
+on Y1 (phase 2's final expression, same order), and the epilogue (phase 3's
+tail formula, same order). The GEMMs reorder the products' sums; the op
+suite's bound for a reorder is the same 1e-6 NMSE the 0221 kernel itself
+spends, and the twin cases compare against the unfused chain on the same
+backend. The BLAS mapping is the column-major identity: A = the weight
+tensor's own row stride (lda from its nb[1]), B = the row tensor's own step
+(ldb from its nb[1]), so the mix column's views enter unchanged - no copies,
+no reshape.
+
+The gate: GGML_SYCL_LOOP_CONTROL_GEMM (default 1) at nt >= 64 rows; below
+the threshold, and with the switch off, the 0221 kernel runs - a decode
+step's nt = 1 never pays the arm's four BLAS dispatches.
+GGML_SYCL_LOOP_CONTROL_LOG counts the arm's fires (first, then every 100th,
+at INFO). GGML_SYCL_LOOP_CONTROL_GEMM_BREAK = 1 is the red instrument: the
+combine drops the sm*Y2 term, so every arm case must FAIL while the
+0221-kernel cases (nt <= 57) still pass.
+
+Measured, served Inkling-2 config on the B60, 3 interleaved off/on rounds,
+median: pp693 724.1 -> 844.6 t/s (+16.6 %), pp4k 859.8 -> 1046.4 (+21.7 %),
+pp32k 680.6 -> 791.2 (+16.3 %); tg d0 22.2 -> 22.3 (+0.5 %), tg32k 23.6 ->
+23.2 (-1.7 %, a 128-token sample at 32k: residency identical at 23990/23991
+MiB, zero evictions, and the decode path is unchanged - the 0221 kernel,
+fires = 0 on the decode rungs). The arm fires 4,032 times per served leg
+(41 log lines, the first and every hundredth; (5 + 36 + 1) ubatches x 96
+calls). Ops: 41/41 green with the arm on; the red instrument fails exactly
+the arm cases (nt = 1024/1027/300, mode 0/1, view 0/1, nmse 0.75-0.77, with
+gemm_break = 1 logged) while the nt <= 57 cases pass; 41/41 with the arm
+off. The graph-level saving, (53.774 - 46.145) s over 36 pp32k graphs =
+212 ms/graph against the old kernel's 248 ms/graph calibrated cost, is 85 %
+of the op: the arm runs at about 0.37 ms per 1,024-row call, within about
+1.6x of its own ~230 us roof (weights read once; 1.21 GFLOP of GEMM + ~50 MB
+of elementwise traffic).
+
+Co-Authored-By: pi qwen4-35b-a3b <noreply@example.invalid>
+diff --git a/ggml/src/ggml-sycl/common.hpp b/ggml/src/ggml-sycl/common.hpp
+index 782fbe4..e40daec 100644
+--- a/ggml/src/ggml-sycl/common.hpp
++++ b/ggml/src/ggml-sycl/common.hpp
+@@ -88,6 +88,10 @@ extern int g_ggml_sycl_mmid_iq4nl_i8_dpas;
+ extern int g_ggml_sycl_dense_q8_0_i8_dpas;
+ extern int g_ggml_sycl_dense_q8_0_i8_max_cols;
+ extern int64_t g_ggml_sycl_dense_q8_0_i8_min_weights;
++// 0756: the LOOP_CONTROL prefill GEMM arm, its fire log, and its red instrument
++extern int g_ggml_sycl_loop_control_gemm;
++extern int g_ggml_sycl_loop_control_gemm_break;
++extern int g_ggml_sycl_loop_control_log;
+ 
+ // ARC-LAB 0705: record a backend downgrade (logged once per distinct key, counted for /props).
+ void ggml_sycl_downgrade(const char * fmt, ...) GGML_ATTRIBUTE_FORMAT(1, 2);
+diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
+index ec30220..236d8ab 100644
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -186,6 +186,10 @@ int g_ggml_sycl_mmid_iq4nl_i8_dpas = 1;
+ int g_ggml_sycl_dense_q8_0_i8_dpas = 1;
+ int g_ggml_sycl_dense_q8_0_i8_max_cols = 1024;
+ int64_t g_ggml_sycl_dense_q8_0_i8_min_weights = 4 * 1024 * 1024;
++// 0756: the LOOP_CONTROL prefill GEMM arm (nt >= 64 rows), its fire log, and its red instrument
++int g_ggml_sycl_loop_control_gemm = 1;
++int g_ggml_sycl_loop_control_gemm_break = 0;
++int g_ggml_sycl_loop_control_log = 0;
+ int g_ggml_sycl_mmvq_wide = 1;
+ int g_ggml_sycl_enable_xmx_esimd = 1;
+ int g_ggml_sycl_xmx_max_cols = GGML_SYCL_XMX_MAX_COLS_DEFAULT;
+@@ -549,6 +553,9 @@ static void ggml_check_sycl() try {
+         g_ggml_sycl_dense_q8_0_i8_dpas = ggml_sycl_get_env("GGML_SYCL_DENSE_Q8_0_I8_DPAS", 1);
+         g_ggml_sycl_dense_q8_0_i8_max_cols = ggml_sycl_get_env("GGML_SYCL_DENSE_Q8_0_I8_MAX_COLS", 1024);
+         g_ggml_sycl_dense_q8_0_i8_min_weights = ggml_sycl_get_env("GGML_SYCL_DENSE_Q8_0_I8_MIN_WEIGHTS", 4 * 1024 * 1024);
++        g_ggml_sycl_loop_control_gemm = ggml_sycl_get_env("GGML_SYCL_LOOP_CONTROL_GEMM", 1);
++        g_ggml_sycl_loop_control_gemm_break = ggml_sycl_get_env("GGML_SYCL_LOOP_CONTROL_GEMM_BREAK", 0);
++        g_ggml_sycl_loop_control_log = ggml_sycl_get_env("GGML_SYCL_LOOP_CONTROL_LOG", 0);
+         g_ggml_sycl_mmvq_wide = ggml_sycl_get_env("GGML_SYCL_MMVQ_WIDE", 1);
+         g_ggml_sycl_enable_xmx_esimd = ggml_sycl_get_env("GGML_SYCL_ENABLE_XMX_ESIMD", 1);
+         g_ggml_sycl_xmx_max_cols = std::max(0, ggml_sycl_get_env("GGML_SYCL_XMX_MAX_COLS", GGML_SYCL_XMX_MAX_COLS_DEFAULT));
+@@ -722,6 +729,9 @@ static void ggml_check_sycl() try {
+         GGML_LOG_INFO("  GGML_SYCL_DENSE_Q8_0_I8_DPAS: %d (max_cols=%d, min_weights=%lld)\n",
+                       g_ggml_sycl_dense_q8_0_i8_dpas, g_ggml_sycl_dense_q8_0_i8_max_cols,
+                       (long long) g_ggml_sycl_dense_q8_0_i8_min_weights);
++        GGML_LOG_INFO("  GGML_SYCL_LOOP_CONTROL_GEMM: %d (break=%d, log=%d)\n",
++                      g_ggml_sycl_loop_control_gemm, g_ggml_sycl_loop_control_gemm_break,
++                      g_ggml_sycl_loop_control_log);
+         GGML_LOG_INFO("  GGML_SYCL_XMX_GATHER_SHAPES: %d\n", g_ggml_sycl_xmx_gather_shapes);
+         GGML_LOG_INFO("  GGML_SYCL_XMX_EMULATED_HW: %d\n", g_ggml_sycl_xmx_emulated_hw);
+         GGML_LOG_INFO("  GGML_SYCL_DYNAMIC_PRECISION: %s\n",
+diff --git a/ggml/src/ggml-sycl/inkling2-ops.cpp b/ggml/src/ggml-sycl/inkling2-ops.cpp
+index 351efbb..ed6f9ba 100644
+--- a/ggml/src/ggml-sycl/inkling2-ops.cpp
++++ b/ggml/src/ggml-sycl/inkling2-ops.cpp
+@@ -20,6 +20,7 @@
+ 
+ #include "inkling2-ops.hpp"
+ 
++#include <atomic>
+ #include <climits>
+ #include <cstdint>
+ 
+@@ -421,6 +422,150 @@ static void loop_control_kernel(
+     }
+ }
+ 
++// ------------------------------------------------------------------------------------------------
++// LOOP_CONTROL prefill arm (patch 0756)
++// ------------------------------------------------------------------------------------------------
++// The 0221 kernel above is one work-group a row: every row streams all of the weights again
++// (down [rank, 2*ne0], gain and forget [ne0, rank], together ~2.36 MB at ne0 = 2304), so a
++// 1,024-row prefill ubatch re-streams ~2.42 GB through the caches per call, and each row pays
++// rank serial 16-wide sub-group reductions for the down product (the phase-2 loop). Measured on
++// the B60 (drain table, §33): 2.59 ms per 1,024-row call, 15.9 % of the pp32k prefill graph,
++// ~40x the 64 us memory roof of the op's 28 MB of activations — the weights, not the
++// activations, are the traffic, and the per-row reductions are the latency.
++//
++// The op is two small GEMMs per row in disguise:
++//   gst[t, r] = sc[t] * (down_a[r] . cur[t]) + sm[t] * (down_b[r] . msg[t])
++//   ag[t, d]  = gain[d] . gst[t],   af[t, d] = forget[d] . gst[t]
++//   out[t, d] = (cur[t, d] - tanh(af[t, d]) * cur[t, d]) + tanh(ag[t, d]) * msg[t, d]
++// so at nt >= GGML_SYCL_LOOP_CONTROL_GEMM_MIN_NT rows the arm runs them as four oneDNN BLAS
++// GEMMs — which tile the rows and read each weight about once per call — around three kernels:
++// the two RMS scales (the 0221 kernel's phase-1 arithmetic verbatim, so sc/sm stay bit-identical
++// to the old arm), the combine gst = sc*Y1 + sm*Y2 in place on Y1 (the old phase-2's final
++// expression, same order), and the epilogue (the old phase-3's tail formula, same order).
++// The GEMMs reorder the products' sums; the op suite's bound for a reorder is the same 1e-6
++// NMSE the 0221 kernel itself spends (0221's own note), and the twin cases compare against the
++// unfused chain on the same backend.
++//
++// The BLAS mapping is the column-major identity gemm(trans, nontrans, m, n, k): with A = the
++// weight tensor's own row stride (lda from its nb[1]) and B = the row tensor's own step (ldb
++// from its nb[1]), the mix column's views (0221's view = 1/2 cases, any row step at or past a
++// row) enter unchanged — no copies, no reshape.
++//
++// Gates: GGML_SYCL_LOOP_CONTROL_GEMM (default 1) at nt >= GGML_SYCL_LOOP_CONTROL_GEMM_MIN_NT;
++// below the threshold, and with the switch off, the 0221 kernel runs — a decode step's nt = 1
++// never pays the arm's four BLAS dispatches. GGML_SYCL_LOOP_CONTROL_LOG counts the arm's fires
++// (first, then every 100th, at INFO). GGML_SYCL_LOOP_CONTROL_GEMM_BREAK = 1 is the red
++// instrument: the combine drops the sm*Y2 term, so every arm case must FAIL while the
++// 0221-kernel cases still pass — a run that shows the arm firing and nothing failing proves
++// nothing about the arm.
++
++#define GGML_SYCL_LOOP_CONTROL_GEMM_MIN_NT 64
++
++static std::atomic<int64_t> s_loop_control_gemm_fires{0};
++
++// Phase 1's arithmetic verbatim, one work-group a row: the two RMS scales, written to
++// sc_sm[t*2] and sc_sm[t*2 + 1]. The partial-sum order (per sub-group, then p = 0..nsg-1) is
++// the 0221 kernel's, so sc/sm are bit-identical to the old arm's.
++static void loop_control_norm_kernel(
++        const char * cur, const int64_t nbc1,
++        const char * msg, const int64_t nbm1,
++        float * sc_sm,
++        const int ne0, const int nt, const float eps,
++        float * red, const sycl::nd_item<1> & item) {
++    const int t    = (int) item.get_group(0);
++    const int lane = (int) item.get_local_id(0);
++    const int sg   = lane / WARP_SIZE;
++    const int sl   = lane % WARP_SIZE;
++    const int nsg  = 256 / WARP_SIZE;
++    const int el   = ne0 / 256;
++
++    if (t >= nt) {
++        return;
++    }
++
++    const float * c = (const float *) (cur + (int64_t) t * nbc1);
++    const float * m = (const float *) (msg + (int64_t) t * nbm1);
++
++    float qc = 0.0f, qm = 0.0f;
++#pragma unroll
++    for (int i = 0; i < SYCL_LOOP_CONTROL_EL; ++i) {
++        if (i < el) {
++            const float cv = c[lane + i * 256];
++            const float mv = m[lane + i * 256];
++            qc += cv * cv;
++            qm += mv * mv;
++        }
++    }
++    qc = sycl::reduce_over_group(item.get_sub_group(), qc, sycl::plus<float>());
++    qm = sycl::reduce_over_group(item.get_sub_group(), qm, sycl::plus<float>());
++    if (sl == 0) {
++        red[sg]       = qc;
++        red[nsg + sg] = qm;
++    }
++    item.barrier(sycl::access::fence_space::local_space);
++    if (lane == 0) {
++        float qct = 0.0f, qmt = 0.0f;
++        for (int p = 0; p < nsg; ++p) {
++            qct += red[p];
++            qmt += red[nsg + p];
++        }
++        sc_sm[t*2]     = sycl::rsqrt(qct / (float) ne0 + eps);
++        sc_sm[t*2 + 1] = sycl::rsqrt(qmt / (float) ne0 + eps);
++    }
++}
++
++// The old phase-2's final expression, one thread per (t, r): gst = sc*Y1 + sm*Y2 in place on
++// Y1. The BREAK instrument drops the sm*Y2 term — every arm case then fails while the
++// 0221-kernel cases pass.
++static void loop_control_combine_kernel(
++        float * y1, const float * y2, const float * sc_sm,
++        const int64_t n, const int rank, const bool drop_sm,
++        const sycl::nd_item<1> & item) {
++    const int64_t i = item.get_global_id(0);
++    if (i >= n) {
++        return;
++    }
++    const int64_t t = i / rank;
++    const float sc  = sc_sm[t*2];
++    y1[i] = drop_sm ? sc * y1[i] : sc * y1[i] + sc_sm[t*2 + 1] * y2[i];
++}
++
++// Phase 3's tail formula verbatim, one work-group a row: out = (cur - tanh(af)*cur) + tanh(ag)*msg,
++// with ag/af read from the GEMM outputs (row-major [nt, ne0]).
++static void loop_control_epilogue_kernel(
++        const char * cur, const int64_t nbc1,
++        const char * msg, const int64_t nbm1,
++        const float * ag, const float * af,
++        char * dst, const int64_t nbd1,
++        const int ne0, const int nt,
++        const sycl::nd_item<1> & item) {
++    const int t    = (int) item.get_group(0);
++    const int lane = (int) item.get_local_id(0);
++    const int el   = ne0 / 256;
++
++    if (t >= nt) {
++        return;
++    }
++
++    const float * c   = (const float *) (cur + (int64_t) t * nbc1);
++    const float * m   = (const float *) (msg + (int64_t) t * nbm1);
++    const float * agg = ag + (int64_t) t * ne0;
++    const float * aff = af + (int64_t) t * ne0;
++    float * o         = (float *)       (dst + (int64_t) t * nbd1);
++
++#pragma unroll
++    for (int i = 0; i < SYCL_LOOP_CONTROL_EL; ++i) {
++        if (i < el) {
++            const int d = lane + i * 256;
++            const float tg = sycl::tanh(agg[d]);
++            const float tf = sycl::tanh(aff[d]);
++            const float cv = c[d];
++            const float mv = m[d];
++            o[d] = (cv - tf * cv) + tg * mv;
++        }
++    }
++}
++
+ // ------------------------------------------------------------------------------------------------
+ // DYN_CONV (patches 0294, 0296)
+ // ------------------------------------------------------------------------------------------------
+@@ -728,6 +873,98 @@ void ggml_sycl_loop_control(ggml_backend_sycl_context & ctx, ggml_tensor * dst)
+     const int64_t nbc1 = cur->nb[1], nbm1 = msg->nb[1], nbw1 = down->nb[1];
+     const int64_t nbg1 = gain->nb[1], nbf1 = forget->nb[1], nbd1 = dst->nb[1];
+ 
++    // 0756: the prefill arm — at nt >= GGML_SYCL_LOOP_CONTROL_GEMM_MIN_NT the op runs as four
++    // oneDNN BLAS GEMMs around the norm/combine/epilogue kernels (see the section comment).
++    if (g_ggml_sycl_loop_control_gemm != 0 && nt >= GGML_SYCL_LOOP_CONTROL_GEMM_MIN_NT) {
++        ggml_sycl_pool_alloc<float> sc_sm(ctx.pool(), (size_t) 2 * nt);
++        ggml_sycl_pool_alloc<float> y   (ctx.pool(), (size_t) 2 * rank * nt);
++        ggml_sycl_pool_alloc<float> agb (ctx.pool(), (size_t) ne0 * nt);
++        ggml_sycl_pool_alloc<float> afb (ctx.pool(), (size_t) ne0 * nt);
++        float * const sc_sm_p = sc_sm.get();
++        float * const y1      = y.get();
++        float * const y2      = y.get() + (size_t) rank * nt;
++        float * const ag_p    = agb.get();
++        float * const af_p    = afb.get();
++
++        const float alpha = 1.0f;
++        const float beta  = 0.0f;
++
++        // Y1[t, r] = down_a[r] . cur[t] and Y2[t, r] = down_b[r] . msg[t], each column-major
++        // [rank, nt] (ldc = rank): gemm(trans, nontrans, rank, nt, ne0) with A = down's own row
++        // stride and B = the row tensor's own step, so the mix column's views enter unchanged.
++        SYCL_CHECK(CHECK_TRY_ERROR(dpct::gemm(
++                *stream, oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans,
++                rank, nt, ne0, &alpha,
++                down_d, dpct::library_data_t::real_float, nbw1 / (int64_t) sizeof(float),
++                cur_d, dpct::library_data_t::real_float, nbc1 / (int64_t) sizeof(float),
++                &beta, y1, dpct::library_data_t::real_float, rank,
++                dpct::library_data_t::real_float)));
++        SYCL_CHECK(CHECK_TRY_ERROR(dpct::gemm(
++                *stream, oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans,
++                rank, nt, ne0, &alpha,
++                down_d + (int64_t) ne0 * sizeof(float), dpct::library_data_t::real_float,
++                nbw1 / (int64_t) sizeof(float),
++                msg_d, dpct::library_data_t::real_float, nbm1 / (int64_t) sizeof(float),
++                &beta, y2, dpct::library_data_t::real_float, rank,
++                dpct::library_data_t::real_float)));
++
++        // the two RMS scales — phase 1's arithmetic verbatim (bit-identical sc/sm)
++        stream->submit([&](sycl::handler & cgh) {
++            sycl::local_accessor<float, 1> red_acc(sycl::range<1>(2 * nsg), cgh);
++            cgh.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) nt) * 256, sycl::range<1>(256)),
++                             [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
++                                 loop_control_norm_kernel(cur_d, nbc1, msg_d, nbm1, sc_sm_p,
++                                                          ne0, nt, eps, get_pointer(red_acc), item);
++                             });
++        });
++
++        // gst = sc*Y1 + sm*Y2 in place on Y1; BREAK drops the sm term (red instrument)
++        const size_t n_combine = (size_t) nt * rank;
++        const bool   brk       = g_ggml_sycl_loop_control_gemm_break != 0;
++        stream->submit([&](sycl::handler & cgh) {
++            cgh.parallel_for(sycl::nd_range<1>((n_combine + 255) / 256 * 256, sycl::range<1>(256)),
++                             [=](sycl::nd_item<1> item) {
++                                 loop_control_combine_kernel(y1, y2, sc_sm_p,
++                                                             (int64_t) n_combine, rank, brk, item);
++                             });
++        });
++
++        // ag = gain . gst^T and af = forget . gst^T: gemm(trans, nontrans, ne0, nt, rank) with
++        // A = gain/forget's own row stride (rank floats contiguous), B = gst (ldc = rank),
++        // C row-major [nt, ne0] (ldc = ne0).
++        SYCL_CHECK(CHECK_TRY_ERROR(dpct::gemm(
++                *stream, oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans,
++                ne0, nt, rank, &alpha,
++                gain_d, dpct::library_data_t::real_float, nbg1 / (int64_t) sizeof(float),
++                y1, dpct::library_data_t::real_float, rank,
++                &beta, ag_p, dpct::library_data_t::real_float, ne0,
++                dpct::library_data_t::real_float)));
++        SYCL_CHECK(CHECK_TRY_ERROR(dpct::gemm(
++                *stream, oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans,
++                ne0, nt, rank, &alpha,
++                forget_d, dpct::library_data_t::real_float, nbf1 / (int64_t) sizeof(float),
++                y1, dpct::library_data_t::real_float, rank,
++                &beta, af_p, dpct::library_data_t::real_float, ne0,
++                dpct::library_data_t::real_float)));
++
++        // the epilogue — phase 3's tail formula verbatim
++        stream->submit([&](sycl::handler & cgh) {
++            cgh.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) nt) * 256, sycl::range<1>(256)),
++                             [=](sycl::nd_item<1> item) {
++                                 loop_control_epilogue_kernel(cur_d, nbc1, msg_d, nbm1,
++                                                              ag_p, af_p, dst_d, nbd1,
++                                                              ne0, nt, item);
++                             });
++        });
++
++        const int64_t fire = s_loop_control_gemm_fires.fetch_add(1) + 1;
++        if (g_ggml_sycl_loop_control_log != 0 && (fire == 1 || fire % 100 == 0)) {
++            GGML_LOG_INFO("loop-control-gemm: fire=%lld nt=%d ne0=%d rank=%d gemm_break=%d\n",
++                          (long long) fire, nt, ne0, rank, (int) g_ggml_sycl_loop_control_gemm_break);
++        }
++        return;
++    }
++
+     stream->submit([&](sycl::handler & cgh) {
+         sycl::local_accessor<float, 1> red_acc(sycl::range<1>(local_floats), cgh);
+         cgh.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) nt) * 256, sycl::range<1>(256)),
