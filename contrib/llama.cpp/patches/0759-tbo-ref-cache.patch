@@ -1,0 +1,515 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Thu, 31 Dec 2026 22:36:00 +0100
+Subject: [PATCH] tests: 0759 - opt-in CPU reference output cache in test-backend-ops (GGML_TBO_REF_CACHE)
+
+Adds an opt-in on-disk cache for backend2 (CPU reference) outputs in
+tests/test-backend-ops.cpp when GGML_TBO_REF_CACHE=<dir> is set (zero
+behavior change and zero overhead when unset):
+
+- Per-case deterministic RNG seeding derived from (GGML_TEST_SEED or default
+  seed, op_desc, vars) when GGML_TBO_REF_CACHE is set, so filtered subsets
+  (-p ...) draw the exact same inputs as full suites.
+- 128-bit FNV-1a cache key over graph topology (op, type, ne, nb, op_params,
+  flags) and exact initialized input leaf tensor bytes, preventing stale
+  cache hits if any test input or shape changes.
+- On cache miss: runs normal ggml_backend_compare_graph_backend, captures
+  backend2 (CPU) reference outputs, and writes atomically (<hash>.tmp.<pid>.<tid>
+  + rename) to <dir>/<hash>.ref.
+- On cache hit: skips backend2 copy/compute entirely, runs backend1 exactly as
+  the uncached path does (one node at a time for a per-node comparison, the
+  whole graph for run_whole_graph), wraps each cached CPU reference buffer in
+  a 64B-aligned ggml_backend_cpu_buffer_from_ptr (with view_src cleared so a
+  view test node reads the host copy, not the device buffer), and feeds it to
+  the existing comparison callback verbatim. A mismatched entry fails the case
+  rather than truncating the comparison. Prints hit/miss summary on stderr at
+  exit.
+
+Verified on Arc Pro B70 (SYCL0): MUL_MAT_ID q4_K|q5_K cold (4 hits, 156
+misses, 24 MB) -> warm (160 hits, 0 misses) with bit-identical 12-digit NMSE
+across all 160 cases; subset -p type_a=q5_K 13/13 hits; GATED_DELTA_NET
+117/117 hits.
+
+Co-Authored-By: Antigravity <noreply@example.invalid>
+---
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 437e8f3..16c17ad 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -35,7 +35,10 @@
+ #include <cstring>
+ #include <ctime>
+ #include <future>
++#include <unistd.h>
++#include <filesystem>
+ #include <fstream>
++#include <functional>
+ #include <memory>
+ #include <mutex>
+ #include <random>
+@@ -78,6 +81,44 @@ static int test_parallel_workers(int default_workers) {
+     return default_workers;
+ }
+ 
++// GGML_TBO_REF_CACHE=<dir>: optional on-disk cache of CPU reference outputs keyed by
++// 128-bit FNV-1a hash of graph topology + exact initialized input leaf bytes.
++static const char * tbo_ref_cache_dir() {
++    static const char * dir = []() -> const char * {
++        const char * e = getenv("GGML_TBO_REF_CACHE");
++        return (e != nullptr && e[0] != '\0') ? e : nullptr;
++    }();
++    return dir;
++}
++
++static thread_local uint32_t g_tbo_case_seed   = 0;
++static thread_local uint32_t g_tbo_tensor_seq  = 0;
++static std::atomic<uint64_t> g_tbo_cache_hits  { 0 };
++static std::atomic<uint64_t> g_tbo_cache_misses{ 0 };
++
++static uint32_t tbo_fnv1a_32(uint32_t h, const void * data, size_t n) {
++    const uint8_t * b = (const uint8_t *) data;
++    for (size_t i = 0; i < n; ++i) {
++        h ^= b[i];
++        h *= 16777619u;
++    }
++    return h;
++}
++
++static void tbo_fnv1a_128_update(uint64_t & h1, uint64_t & h2, const void * data, size_t n) {
++    const uint8_t * b = (const uint8_t *) data;
++    for (size_t i = 0; i < n; ++i) {
++        h1 ^= b[i];
++        h1 *= 1099511628211ull;
++        h2 ^= (uint64_t) (b[i] ^ 0xa5u);
++        h2 *= 1099511628211ull;
++    }
++}
++
++static uint32_t tbo_next_case_seed() {
++    return g_tbo_case_seed ^ ((++g_tbo_tensor_seq) * 2654435761u);
++}
++
+ static void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float max = 1.0f) {
+     if (ggml_is_empty(tensor)) {
+         return;
+@@ -89,12 +130,20 @@ static void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float m
+         // parallel initialization
+         static const size_t n_threads = std::max<size_t>(1, std::min<size_t>(nels/1024, std::min<size_t>(4, N_THREADS/2)));
+ 
++        const uint32_t tensor_case_seed = g_tbo_case_seed != 0 ? tbo_next_case_seed() : 0u;
+         auto init_thread = [&](size_t start, size_t end) {
+             // GGML_TEST_SEED=<n> (n > 0): every thread draws the same sequence in every run, so two runs of a case
+             // (a switch on and off) see the same inputs and GGML_TEST_PRINT_NMSE compares them
++            std::uniform_real_distribution<float> distribution(min, max);
++            if (tensor_case_seed != 0) {
++                std::default_random_engine gen(tensor_case_seed ^ (uint32_t) (start * 2654435761u));
++                for (size_t i = start; i < end; i++) {
++                    data[i] = distribution(gen);
++                }
++                return;
++            }
+             static const long test_seed = [] { const char * e = getenv("GGML_TEST_SEED"); return e != nullptr ? atol(e) : 0L; }();
+             thread_local std::default_random_engine gen(test_seed > 0 ? (unsigned) test_seed : std::random_device{}());
+-            std::uniform_real_distribution<float> distribution(min, max);
+             for (size_t i = start; i < end; i++) {
+                 data[i] = distribution(gen);
+             }
+@@ -179,6 +228,9 @@ static void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float m
+ 
+ // GGML_TEST_SEED=<n> (n > 0): the engines below start from n, so that two runs of a case draw the same masks and ids
+ static unsigned test_engine_seed() {
++    if (g_tbo_case_seed != 0) {
++        return tbo_next_case_seed();
++    }
+     const char * e = getenv("GGML_TEST_SEED");
+     return e != nullptr && atol(e) > 0 ? (unsigned) atol(e) : std::random_device{}();
+ }
+@@ -267,8 +319,7 @@ static void init_tensor_tril(ggml_tensor * tensor, float min = -1.0f, float max
+ 
+     std::vector<float> data_f32(ne0*ne1*ne2*ne3);
+ 
+-    std::random_device rd;
+-    std::mt19937 gen(rd());
++    std::mt19937 gen(test_engine_seed());
+     std::uniform_real_distribution<float> dis(min, max);
+ 
+     for (int64_t i3 = 0; i3 < ne3; i3++) {
+@@ -1594,11 +1645,21 @@ struct test_case {
+             return test_status_t::FAIL;
+         }
+ 
+-        // randomize tensors
++        // randomize tensors (per-case deterministic when GGML_TBO_REF_CACHE is enabled)
++        if (tbo_ref_cache_dir() != nullptr) {
++            const char * se = getenv("GGML_TEST_SEED");
++            uint32_t base_seed = (se != nullptr && atol(se) > 0) ? (uint32_t) atol(se) : 0x54424f31u;
++            uint32_t h = tbo_fnv1a_32(2166136261u ^ base_seed, current_op_name.data(), current_op_name.size());
++            const std::string vstr = vars();
++            h = tbo_fnv1a_32(h, vstr.data(), vstr.size());
++            g_tbo_case_seed  = h | 1u;
++            g_tbo_tensor_seq = 0;
++        }
+         initialize_tensors(ctx.get());
+         if (ctx_weights) {
+             initialize_tensors(ctx_weights.get());
+         }
++        g_tbo_case_seed = 0;
+ 
+         // TODO: [TAG_MUL_MAT_ID_SKIP] @ngxson : remove this once CUDA implements mul_mat_id with -1 = skipped
+         if (backend_lacks_skipped_ids(backend1, gf)) {
+@@ -1743,9 +1804,230 @@ struct test_case {
+         }
+ 
+         note_before_eval(backend1);
+-        const bool cmp_ok = ggml_backend_compare_graph_backend(backend1, backend2, gf, callback, &ud,
+-                                                               run_whole_graph() ? fused_nodes_to_verify.data() : nullptr,
+-                                                               fused_nodes_to_verify.size());
++        bool cmp_ok = false;
++        const char * cache_dir = tbo_ref_cache_dir();
++        // Safe to run whole-graph on backend1 when no non-view compute node aliases an existing tensor
++        const int n_nodes = ggml_graph_n_nodes(gf);
++        bool can_cache = cache_dir != nullptr;
++        if (can_cache && !run_whole_graph()) {
++            int n_aliased_compute = 0;
++            for (int i = 0; i < n_nodes; ++i) {
++                const ggml_tensor * t = ggml_graph_node(gf, i);
++                if (!ggml_is_view_op(t->op) && t->op != GGML_OP_NONE && t->view_src != nullptr) {
++                    n_aliased_compute++;
++                }
++            }
++            if (n_aliased_compute > 0) {
++                can_cache = false;
++            }
++        }
++        if (!can_cache) {
++            cmp_ok = ggml_backend_compare_graph_backend(backend1, backend2, gf, callback, &ud,
++                                                        run_whole_graph() ? fused_nodes_to_verify.data() : nullptr,
++                                                        fused_nodes_to_verify.size());
++        } else {
++            // Compute 128-bit FNV-1a key over graph topology + exact initialized input leaf tensor bytes
++            uint64_t h1 = 14695981039346656037ull;
++            uint64_t h2 = 0x9e3779b97f4a7c15ull;
++            const char ver[] = "TBO_REF_V1";
++            tbo_fnv1a_128_update(h1, h2, ver, sizeof(ver) - 1);
++            tbo_fnv1a_128_update(h1, h2, current_op_name.data(), current_op_name.size());
++            const std::string vstr = vars();
++            tbo_fnv1a_128_update(h1, h2, vstr.data(), vstr.size());
++            const uint8_t rwg = run_whole_graph() ? 1 : 0;
++            tbo_fnv1a_128_update(h1, h2, &rwg, 1);
++            tbo_fnv1a_128_update(h1, h2, &n_nodes, sizeof(n_nodes));
++            const size_t n_verify = run_whole_graph() ? fused_nodes_to_verify.size() : 0;
++            tbo_fnv1a_128_update(h1, h2, &n_verify, sizeof(n_verify));
++            for (int i = 0; i < n_nodes; ++i) {
++                const ggml_tensor * t = ggml_graph_node(gf, i);
++                tbo_fnv1a_128_update(h1, h2, &t->op, sizeof(t->op));
++                tbo_fnv1a_128_update(h1, h2, &t->type, sizeof(t->type));
++                tbo_fnv1a_128_update(h1, h2, t->ne, sizeof(t->ne));
++                tbo_fnv1a_128_update(h1, h2, t->nb, sizeof(t->nb));
++                tbo_fnv1a_128_update(h1, h2, t->op_params, sizeof(t->op_params));
++                tbo_fnv1a_128_update(h1, h2, &t->flags, sizeof(t->flags));
++            }
++            std::vector<uint8_t> scratch;
++            auto hash_ctx_inputs = [&](ggml_context * c) {
++                if (c == nullptr) { return; }
++                for (ggml_tensor * t = ggml_get_first_tensor(c); t != nullptr; t = ggml_get_next_tensor(c, t)) {
++                    if (t->op != GGML_OP_NONE || t->view_src != nullptr) { continue; }
++                    tbo_fnv1a_128_update(h1, h2, &t->type, sizeof(t->type));
++                    tbo_fnv1a_128_update(h1, h2, t->ne, sizeof(t->ne));
++                    tbo_fnv1a_128_update(h1, h2, t->nb, sizeof(t->nb));
++                    const size_t nb = ggml_nbytes(t);
++                    tbo_fnv1a_128_update(h1, h2, &nb, sizeof(nb));
++                    if (nb > 0 && t->buffer != nullptr) {
++                        scratch.resize(nb);
++                        ggml_backend_tensor_get(t, scratch.data(), 0, nb);
++                        tbo_fnv1a_128_update(h1, h2, scratch.data(), nb);
++                    }
++                }
++            };
++            hash_ctx_inputs(ctx.get());
++            hash_ctx_inputs(ctx_weights.get());
++
++            char hex[33];
++            snprintf(hex, sizeof(hex), "%016llx%016llx", (unsigned long long) h1, (unsigned long long) h2);
++            const std::string cpath = std::string(cache_dir) + "/" + hex + ".ref";
++
++            struct cached_entry {
++                int32_t              node_idx;
++                int32_t              type;
++                int64_t              ne[GGML_MAX_DIMS];
++                size_t               nb[GGML_MAX_DIMS];
++                std::vector<uint8_t> bytes;
++            };
++            constexpr uint64_t REF_MAGIC = 0x314645524f425421ull;
++
++            std::vector<cached_entry> entries;
++            bool cache_loaded = false;
++            if (FILE * fi = fopen(cpath.c_str(), "rb")) {
++                uint64_t magic = 0;
++                uint32_t n_ent = 0;
++                if (fread(&magic, sizeof(magic), 1, fi) == 1 && magic == REF_MAGIC &&
++                    fread(&n_ent, sizeof(n_ent), 1, fi) == 1 && n_ent <= 1u << 20) {
++                    entries.resize(n_ent);
++                    cache_loaded = true;
++                    for (uint32_t e = 0; e < n_ent; ++e) {
++                        uint64_t nbytes = 0;
++                        if (fread(&entries[e].node_idx, sizeof(int32_t), 1, fi) != 1 ||
++                            fread(&entries[e].type, sizeof(int32_t), 1, fi) != 1 ||
++                            fread(entries[e].ne, sizeof(int64_t), GGML_MAX_DIMS, fi) != GGML_MAX_DIMS ||
++                            fread(entries[e].nb, sizeof(size_t), GGML_MAX_DIMS, fi) != GGML_MAX_DIMS ||
++                            fread(&nbytes, sizeof(uint64_t), 1, fi) != 1) {
++                            cache_loaded = false;
++                            break;
++                        }
++                        entries[e].bytes.resize((size_t) nbytes);
++                        if (nbytes > 0 && fread(entries[e].bytes.data(), 1, (size_t) nbytes, fi) != (size_t) nbytes) {
++                            cache_loaded = false;
++                            break;
++                        }
++                    }
++                }
++                fclose(fi);
++            }
++
++            if (cache_loaded) {
++                g_tbo_cache_hits.fetch_add(1, std::memory_order_relaxed);
++                auto invoke_cached = [&](int idx, ggml_tensor * t1, cached_entry & ce) -> bool {
++                    if (ce.node_idx != idx || ce.type != (int32_t) t1->type ||
++                        memcmp(ce.ne, t1->ne, sizeof(ce.ne)) != 0 ||
++                        memcmp(ce.nb, t1->nb, sizeof(ce.nb)) != 0 ||
++                        ce.bytes.size() != ggml_nbytes(t1)) {
++                        return false;
++                    }
++                    ggml_tensor t2_ref = *t1;
++                    t2_ref.view_src  = nullptr;
++                    t2_ref.view_offs = 0;
++                    std::vector<uint8_t> aligned_buf(ce.bytes.size() + 64);
++                    void * aptr = (void *) (((uintptr_t) aligned_buf.data() + 63u) & ~(uintptr_t) 63u);
++                    if (!ce.bytes.empty()) {
++                        memcpy(aptr, ce.bytes.data(), ce.bytes.size());
++                    }
++                    ggml_backend_buffer_t cbuf = ggml_backend_cpu_buffer_from_ptr(aptr, ce.bytes.size());
++                    t2_ref.buffer = cbuf;
++                    t2_ref.data   = ce.bytes.empty() ? nullptr : aptr;
++                    const bool cont = callback(idx, t1, &t2_ref, &ud);
++                    ggml_backend_buffer_free(cbuf);
++                    return cont;
++                };
++
++                cmp_ok = true;
++                if (run_whole_graph() && !fused_nodes_to_verify.empty()) {
++                    cmp_ok = ggml_backend_graph_compute(backend1, gf) == GGML_STATUS_SUCCESS;
++                    if (cmp_ok) {
++                        size_t ei = 0;
++                        for (int i = 0; i < n_nodes && cmp_ok; ++i) {
++                            ggml_tensor * t1 = ggml_graph_node(gf, i);
++                            for (size_t j = 0; j < fused_nodes_to_verify.size(); ++j) {
++                                if (t1 == fused_nodes_to_verify[j]) {
++                                    if (ei >= entries.size()) { cmp_ok = false; break; }
++                                    if (!invoke_cached(i, t1, entries[ei++])) {
++                                        cmp_ok = false;
++                                        break;
++                                    }
++                                }
++                            }
++                        }
++                    }
++                } else {
++                    // mirror ggml_backend_compare_graph_backend: compute backend1 one node at a time, so a
++                    // graph-level fusion or parallel schedule in backend1 cannot differ from the miss path
++                    size_t ei = 0;
++                    for (int i = 0; i < n_nodes && cmp_ok; ++i) {
++                        struct ggml_cgraph g1v = ggml_graph_view(gf, i, i + 1);
++                        if (ggml_backend_graph_compute(backend1, &g1v) != GGML_STATUS_SUCCESS) {
++                            cmp_ok = false;
++                            break;
++                        }
++                        ggml_tensor * t1 = ggml_graph_node(gf, i);
++                        if (ggml_is_view_op(t1->op)) {
++                            continue;
++                        }
++                        if (ei >= entries.size()) { cmp_ok = false; break; }
++                        if (!invoke_cached(i, t1, entries[ei++])) {
++                            cmp_ok = false;
++                            break;
++                        }
++                    }
++                }
++            } else {
++                g_tbo_cache_misses.fetch_add(1, std::memory_order_relaxed);
++                struct rec_userdata {
++                    callback_userdata *       inner;
++                    decltype(callback) *      cb;
++                    std::vector<cached_entry> recorded;
++                };
++                rec_userdata rud { &ud, &callback, {} };
++                auto rec_cb = [](int index, ggml_tensor * t1, ggml_tensor * t2, void * user_data) -> bool {
++                    rec_userdata * r = (rec_userdata *) user_data;
++                    cached_entry ce;
++                    ce.node_idx = index;
++                    ce.type     = (int32_t) t2->type;
++                    memcpy(ce.ne, t2->ne, sizeof(ce.ne));
++                    memcpy(ce.nb, t2->nb, sizeof(ce.nb));
++                    const size_t nb = ggml_nbytes(t2);
++                    ce.bytes.resize(nb);
++                    if (nb > 0) {
++                        ggml_backend_tensor_get(t2, ce.bytes.data(), 0, nb);
++                    }
++                    r->recorded.push_back(std::move(ce));
++                    return (*r->cb)(index, t1, t2, r->inner);
++                };
++                cmp_ok = ggml_backend_compare_graph_backend(backend1, backend2, gf, rec_cb, &rud,
++                                                            run_whole_graph() ? fused_nodes_to_verify.data() : nullptr,
++                                                            fused_nodes_to_verify.size());
++                if (cmp_ok && !rud.recorded.empty()) {
++                    std::error_code ec;
++                    std::filesystem::create_directories(cache_dir, ec);
++                    const std::string tpath = cpath + ".tmp." + std::to_string((long) ::getpid()) + "." + std::to_string((unsigned long long) std::hash<std::thread::id>{}(std::this_thread::get_id()));
++                    if (FILE * fo = fopen(tpath.c_str(), "wb")) {
++                        bool wok = fwrite(&REF_MAGIC, sizeof(REF_MAGIC), 1, fo) == 1;
++                        const uint32_t n_ent = (uint32_t) rud.recorded.size();
++                        wok = wok && fwrite(&n_ent, sizeof(n_ent), 1, fo) == 1;
++                        for (const auto & ce : rud.recorded) {
++                            const uint64_t nbytes = (uint64_t) ce.bytes.size();
++                            wok = wok &&
++                                  fwrite(&ce.node_idx, sizeof(int32_t), 1, fo) == 1 &&
++                                  fwrite(&ce.type, sizeof(int32_t), 1, fo) == 1 &&
++                                  fwrite(ce.ne, sizeof(int64_t), GGML_MAX_DIMS, fo) == GGML_MAX_DIMS &&
++                                  fwrite(ce.nb, sizeof(size_t), GGML_MAX_DIMS, fo) == GGML_MAX_DIMS &&
++                                  fwrite(&nbytes, sizeof(uint64_t), 1, fo) == 1 &&
++                                  (nbytes == 0 || fwrite(ce.bytes.data(), 1, (size_t) nbytes, fo) == (size_t) nbytes);
++                        }
++                        if (fclose(fo) != 0) wok = false;
++                        if (wok) {
++                            std::filesystem::rename(tpath, cpath, ec);
++                        } else {
++                            std::filesystem::remove(tpath, ec);
++                        }
++                    }
++                }
++            }
++        }
+         if (!check_after_eval(backend1)) {
+             ud.ok = false;
+         }
+@@ -2920,8 +3202,7 @@ struct test_get_rows_back : public test_case {
+ };
+ 
+ static void init_set_rows_row_ids(ggml_tensor * t, int num_rows) {
+-    std::random_device rd;
+-    std::default_random_engine rng(rd());
++    std::default_random_engine rng(test_engine_seed());
+     for (int i2 = 0; i2 < t->ne[2]; i2++) {
+         for (int i1 = 0; i1 < t->ne[1]; i1++) {
+             // generate a shuffled subset of row indices
+@@ -3590,8 +3871,7 @@ struct test_argmax : public test_case {
+     }
+ 
+     void initialize_tensors(ggml_context * ctx) override {
+-        std::random_device rd;
+-        std::default_random_engine rng(rd());
++        std::default_random_engine rng(test_engine_seed());
+         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+             if (t->type == GGML_TYPE_F32) {
+                 // initialize with unique values to avoid ties
+@@ -3727,8 +4007,7 @@ struct test_count_equal : public test_case {
+     }
+ 
+     void initialize_tensors(ggml_context * ctx) override {
+-        std::random_device rd;
+-        std::default_random_engine rng(rd());
++        std::default_random_engine rng(test_engine_seed());
+         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+             if (t->type == GGML_TYPE_F32) {
+                 // initialize with unique values to avoid ties
+@@ -4374,8 +4653,7 @@ struct test_add_id : public test_case {
+         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+             if (t->type == GGML_TYPE_I32) {
+                 if (ggml_is_view_op(t->op)) { continue; }
+-                std::random_device rd;
+-                std::default_random_engine rng(rd());
++                std::default_random_engine rng(test_engine_seed());
+                 // ids
+                 for (int64_t r = 0; r < ggml_nrows(t); r++) {
+                     std::vector<int32_t> data(t->ne[0]);
+@@ -7851,8 +8129,7 @@ struct test_ssm_scan : public test_case {
+ 
+ 
+     void initialize_tensors(ggml_context * ctx) override {
+-        std::random_device rd;
+-        std::default_random_engine rng(rd());
++        std::default_random_engine rng(test_engine_seed());
+         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+             if (ggml_is_view_op(t->op)) {
+                 continue;
+@@ -7963,8 +8240,7 @@ struct test_ssm_scan_rollback : public test_case {
+     }
+ 
+     void initialize_tensors(ggml_context * ctx) override {
+-        std::random_device rd;
+-        std::default_random_engine rng(rd());
++        std::default_random_engine rng(test_engine_seed());
+         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+             if (t->type == GGML_TYPE_I32) {
+                 if (ggml_is_view_op(t->op)) { continue; }
+@@ -12232,8 +12508,7 @@ struct test_argsort : public test_case {
+     }
+ 
+     void initialize_tensors(ggml_context * ctx) override {
+-        std::random_device rd;
+-        std::default_random_engine rng(rd());
++        std::default_random_engine rng(test_engine_seed());
+         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+             if (t->type == GGML_TYPE_I32) {
+                 // indices
+@@ -12388,8 +12663,7 @@ struct test_top_k : public test_case {
+     }
+ 
+     void initialize_tensors(ggml_context * ctx) override {
+-        std::random_device rd;
+-        std::default_random_engine rng(rd());
++        std::default_random_engine rng(test_engine_seed());
+         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+             int tie_denom = std::max(1, std::min(10, k / 2));
+             for (int64_t r = 0; r < ggml_nrows(t); r++) {
+@@ -12481,8 +12755,7 @@ struct test_top_k_inf : public test_top_k {
+     bool run_whole_graph() override { return true; }
+ 
+     void initialize_tensors(ggml_context * ctx) override {
+-        std::random_device rd;
+-        std::default_random_engine rng(rd());
++        std::default_random_engine rng(test_engine_seed());
+         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+             for (int64_t r = 0; r < ggml_nrows(t); r++) {
+                 std::vector<float> data(t->ne[0]);
+@@ -12774,7 +13047,7 @@ struct test_topk_moe : public test_case {
+         const double step = softmax ? 1.0 / ((double) n_expert * n_expert) : 0.5 / n_expert;
+         const double bmax = softmax ? 0.125 / n_expert : 0.2;
+ 
+-        std::default_random_engine             rng(std::random_device{}());
++        std::default_random_engine             rng(test_engine_seed());
+         std::uniform_real_distribution<double> dist(-bmax, bmax);
+ 
+         std::vector<float> bias(n_expert, 0.0f);
+@@ -16626,8 +16899,7 @@ struct test_generic_op : public test_case {
+     void initialize_tensors(ggml_context * ctx) override {
+         ggml_tensor * out = ggml_get_tensor(ctx, "out");
+ 
+-        std::random_device rd;
+-        std::default_random_engine rng(rd());
++        std::default_random_engine rng(test_engine_seed());
+ 
+         for (size_t i = 0; i < sources.size() && i < GGML_MAX_SRC; i++) {
+             ggml_tensor * t = out->src[i];
+@@ -25866,6 +26138,13 @@ int main(int argc, char ** argv) {
+         return 77;
+     }
+ 
++    if (tbo_ref_cache_dir() != nullptr) {
++        fprintf(stderr, "TBO ref cache: %" PRIu64 " hits, %" PRIu64 " misses (%s)\n",
++                (uint64_t) g_tbo_cache_hits.load(std::memory_order_relaxed),
++                (uint64_t) g_tbo_cache_misses.load(std::memory_order_relaxed),
++                tbo_ref_cache_dir());
++    }
++
+     output_printer->print_overall_summary(
+         overall_summary_info(n_ok, ggml_backend_dev_count(), n_ok == ggml_backend_dev_count()));
+ 
