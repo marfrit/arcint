@@ -7018,3 +7018,62 @@ round walks the lattice on either card.
 | `llama_context::dflash_walk_dev` resolved an OpenCL-only proc name, so the device walk was structurally dead on SYCL | `code` (`llama-context.cpp:2659`) |
 | The SYCL twin walks the lattice on the card: 6/6 checks exact on B60, and its red case fails 3 | `measured-here` |
 | 0 spills on both AOT targets; zero new switches | `measured-here` + `code` |
+
+## 45. Fusionator Wave 1 on the consolidated tree: `0776`–`0778`, and the catalogue's `mm_f32_k16_sub_bias` gap (`0778` fix)
+
+**Date 2027-01-01. Evidence class on every row. Card B60 `8086:e211` (Xe2 `bmg-g21`), oneAPI 2026.1.1,
+JIT `spir64` inner loop; AOT `bmg-g21` and `bmg-g31` for the spill check.** Series: **492 patches**
+(`0776`–`0778` added; `EXPECTED_PATCHES` 489 → 492), then the catalogue fix on top (same 492 patches).
+Zero new switches. The B70 (`:8092`) was not touched.
+
+### 45.1 What landed (`code`, `measured-here`)
+
+| sha | patch | what |
+|---|---|---|
+| `ae520dd0` | `0776` (TQ #543) | unlocks the 100% fire rates of `0766` `unary_scale` (`0 -> 320/320` Qwen4 decode, `80x/tok`, + `234/234` prefill, `tg_d0` `66.3 -> 68.5 t/s`) and `0768` `mm_f32_k16_sub_bias` (`12/48 -> 48/48` Inkling layers via `ctx.pool()` alias staging capped at 16 MiB, `pp4k` `1309 -> 1365 t/s`, `pp32k` `1033 -> 1071.5`, 5/5 sweep over OpenCL 1.9.8) |
+| `ae520dd0` | `0777` (TQ #544) | generalizes `im2col.cpp`'s `KW=4` fast path to `s0>=1, d0>=1, p1==0, IH>=1` (Qwen4 `ple_conv1d` `d0=3`: `46.13 -> 1.62 ms`, 28.5x; warm `pp4k` `2417.9 t/s`; IM2COL 113/113 B60 TBO) |
+| `38d1832b` | `0778` (TQ #545) | Qwen4 decode `dmmv_q8_0` `WG==1` barrier/SLM-free + `WG=16` narrow-row wide-K, `SiluY` template, `esimd_dmmv_row_pair_scale_policy`; three decode fusions `silu_dmmv_q8_0` (`324x`, 1.73x), `dmmv_q8_0_scale` (`324x`, 1.61x), `dot_sigmoid_mul_add` (`160x`, 4 launches -> 1, 3.55x); Qwen4 decode `-12.1%` GPU time, `-362` launches/tok, `69.0 t/s` B60 |
+| `6e7bc8c6` | `0778` fix | the fusion catalogue's missing `mm_f32_k16_sub_bias` row (`24 -> 25` entries) |
+
+### 45.2 The catalogue gap — `0768`'s name was emitted but never declared (`code`, `measured-here`)
+
+The node loop has emitted `*fused_name_out = "mm_f32_k16_sub_bias"` since `0768` landed in
+`6147d774`, but no row in `ggml-sycl-fusions.h` declared it: the trace's `fusion_catalogue` declared
+19 of the loop's 20 fused names (`24` entries: 19 loop names + `ssm_conv_window` + the four GEMM
+arms). That is the same under-declaration the `0766` review called blocking, and it slipped through
+the `0768` review and the `0776`/`0778` reviews because no test compared the loop's `fused_name_out`
+values with the table.
+
+The fix folds the row into `0778` (the patch that last touches the catalogue and sets the count), in
+`compute_one`'s order — after `ssm_conv_silu`, before `mul_mat_glu`:
+
+- `ggml-sycl-fusions.h`: `GGML_SYCL_FUSION_COUNT` `24 -> 25`; the `mm_f32_k16_sub_bias` row with
+  both matcher chains (pattern A `MUL_MAT, MUL_MAT, RESHAPE, SUB`; pattern B `MUL_MAT, SUB`) and the
+  master switch; the state switch renumbered `16..24` (the new case joins the master-switch arm —
+  the matcher reads `g_ggml_sycl_enable_fusion` only).
+- `tests/test-sycl-fusions.cpp`: `k_expect` extended in table order, `S1` extended, count pin
+  `24 -> 25`, and the two stale "21 entries" comment lines `0778` left.
+- `tests/python/test_ftrace_sycl_sites.py`: pin `24 -> 25`, plus the new cell
+  `test_every_loop_fusion_is_declared` that reads every `fused_name_out` assignment in
+  `ggml-sycl.cpp` and demands a table row for each. Red on the unfixed tree: "the loop emits
+  fused_name_out mm_f32_k16_sub_bias, the table declares no row"; green after.
+- `docs/switches.md`: catalogue `(24 entries)` -> `(25 entries)`.
+
+### 45.3 Verification (`measured-here`)
+
+- `492/492` apply-series zero-fuzz on a fresh `74e7f44` extract, 0 `.rej`/`.orig`.
+- Attribution 20/20, series-order 4/4 (1 skip), downgrade 7/7, drafts-index 5/5, patches_parse 2/2,
+  new-switch-defaults OK; `test_ftrace_sycl_sites` 8/8, `test_ftrace_fusions_sites` 6/6,
+  `fusionator-opmap` 4/4 on the applied tree.
+- `arcint-sycl-fusions` compiled on the build host: **237 checks, 0 failed** (was 231 with 24
+  entries).
+
+### 45.4 Dispositions (evidence class on every row)
+
+| Finding | Evidence class |
+|---|---|
+| `0776` unlocks `unary_scale` `0 -> 320/320` and `mm_f32_k16_sub_bias` `12/48 -> 48/48` | `measured-here` (B60 legs) |
+| `0777`'s `KW=4` dilated fast path: `46.13 -> 1.62 ms` on Qwen4 `ple_conv1d` | `measured-here` |
+| `0778`'s three decode fusions fire 100% (`324x`, `324x`, `160x`) and cut `-362` launches/tok | `measured-here` |
+| The catalogue declared 19 of the loop's 20 fused names; `mm_f32_k16_sub_bias` had no row | `code` (`ggml-sycl-fusions.h` vs `ggml-sycl.cpp`) |
+| The gap is now guarded by `test_every_loop_fusion_is_declared` (red on the unfixed tree) | `measured-here` (red/green run) |

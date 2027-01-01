@@ -17,7 +17,8 @@ to what ggml-sycl can observe:
   * the device row is a probe of the card, and the probe's method texts name it
     (test_probe_and_device_row);
   * the fusion catalogue is declared from the pure header's table, once, through the writer's
-    entry point (test_catalogue_declaration, test_include_and_header);
+    entry point (test_catalogue_declaration, test_include_and_header), and every name the node
+    loop emits as fused_name_out has a table row (test_every_loop_fusion_is_declared);
   * a captured SYCL command graph would run the node loop once at recording and never again, so
     the capture is bypassed while the knob is on (test_graph_capture_gated).
 
@@ -80,13 +81,32 @@ class SyclSites(unittest.TestCase):
             return
         lines = strip_comments(self.fusions_h.read_text(encoding="utf-8", errors="replace"))
         got = [m.group(1) for m in (ENTRY.match(l) for l in lines) if m]
-        if len(got) != 24:
-            problems.append("the table declares %d entries, expected 24" % len(got))
+        if len(got) != 25:
+            problems.append("the table declares %d entries, expected 25" % len(got))
         text = "\n".join(lines)
-        if "#define GGML_SYCL_FUSION_COUNT 24" not in text:
-            problems.append("the header does not define GGML_SYCL_FUSION_COUNT 24")
+        if "#define GGML_SYCL_FUSION_COUNT 25" not in text:
+            problems.append("the header does not define GGML_SYCL_FUSION_COUNT 25")
         if text.count("ggml_sycl_fusion_table(") < 1 or text.count("ggml_sycl_fusion_state(") < 1:
             problems.append("the header does not carry the table accessor and the state rule")
+        self.assertEqual(problems, [])
+
+    # ---------------------------------------------------------------- 1b
+
+    def test_every_loop_fusion_is_declared(self):
+        """The node loop's fused names are the table's names: a fusion the loop emits with
+        `fused_name_out = "..."` that the table does not declare is a trace group the
+        fusionator cannot resolve (0768's mm_f32_k16_sub_bias slipped in that way)."""
+        problems = []
+        if not self.fusions_h.exists():
+            self.assertEqual([SYCL_FUSIONS_H + " does not exist"], [])
+            return
+        lines = strip_comments(self.fusions_h.read_text(encoding="utf-8", errors="replace"))
+        table = {m.group(1) for m in (ENTRY.match(l) for l in lines) if m}
+        emitted = set(re.findall(r'\*fused_name_out\s*=\s*"([^"]+)"', self.body_src))
+        missing = sorted(emitted - table)
+        if missing:
+            problems.append("the loop emits fused_name_out %s, the table declares no row"
+                            % ", ".join(missing))
         self.assertEqual(problems, [])
 
     # ---------------------------------------------------------------- 2

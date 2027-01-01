@@ -30,6 +30,14 @@ Measured on Arc Pro B60 (8086:e211, bmg-g21 AOT, 0 spills in all #545 kernels):
 - Inkling-2-Mini + DSpark: pp693 1251.7 t/s (+11.5% vs OCL 1.9.8),
   pp4k 1375.4 t/s (+9.5% vs OCL 1.9.8).
 
+Fix folded in during integration: the fusion catalogue missed 0768's
+mm_f32_k16_sub_bias (the node loop emitted the name since 6147d774, but no
+table row declared it), so the table declared 19 of the loop's 20 fused
+names (24 entries: 19 loop names + ssm_conv_window + the four GEMM arms).
+Added the row in compute_one's order (after ssm_conv_silu, before
+mul_mat_glu), count 24 -> 25, the state switch renumbered, k_expect/S1
+extended, and the sites test pin and docs/switches.md count moved to 25.
+
 Co-Authored-By: Antigravity <noreply@example.invalid>
 ---
 --- a/ggml/src/ggml-sycl/dmmv.hpp
@@ -513,7 +521,7 @@ Co-Authored-By: Antigravity <noreply@example.invalid>
  #include "ggml-ftrace.h"
  
 -#define GGML_SYCL_FUSION_COUNT 21
-+#define GGML_SYCL_FUSION_COUNT 24
++#define GGML_SYCL_FUSION_COUNT 25
  
  struct ggml_sycl_fusion_desc {
      const char * name;
@@ -525,7 +533,13 @@ Co-Authored-By: Antigravity <noreply@example.invalid>
      { "scale_mul", "[[\"SCALE\",\"MUL\"]]", "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)" },
      // 0763: the fused MoE expert-output reduction chain (MUL + K_exp VIEWs + K_exp-1 ADDs)
      { "moe_combine", "[[\"MUL\",{\"op\":\"ADD\",\"repeat\":true}]]", "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)" },
-@@ -82,6 +83,8 @@
+@@ -79,9 +80,14 @@
+     { "l2_norm_batch", "[[{\"op\":\"L2_NORM\",\"repeat\":true}]]", NULL },
+     { "ssm_conv_add_silu", "[[\"SSM_CONV\",\"ADD\",\"SILU\"]]", "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)" },
+     { "ssm_conv_silu", "[[\"SSM_CONV\",\"SILU\"]]", "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)" },
++    // 0768: the Laminar MUL_MAT_f32(K=16) + SUB bias fusion: pattern A (MUL_MAT, MUL_MAT, RESHAPE, SUB)
++    // and pattern B (MUL_MAT, SUB); the matcher is gated by the master switch only.
++    { "mm_f32_k16_sub_bias", "[[\"MUL_MAT\",\"MUL_MAT\",\"RESHAPE\",\"SUB\"],[\"MUL_MAT\",\"SUB\"]]", "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)" },
      // mul_mat_glu: the fused epilogue implements SwiGLU and GEGLU; the ESIMD DMMV and XMX arms
      // are enhancements - the base reorder and plain-layout paths are always compiled.
      { "mul_mat_glu", "[[\"MUL_MAT\",\"MUL_MAT\",\"SWIGLU\"],[\"MUL_MAT\",\"MUL_MAT\",\"GEGLU\"]]", "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)" },
@@ -534,7 +548,7 @@ Co-Authored-By: Antigravity <noreply@example.invalid>
      // ssm_conv_window: the conv kernel over the state window; GGML_SYCL_FUSE_CONV_WINDOW and the
      // master switch both gate the match (ggml_sycl_match_conv_window reads the two).
      { "ssm_conv_window", "[[\"CONCAT\",{\"op\":\"CPY\",\"repeat\":true},\"SSM_CONV\"]]", "GGML_SYCL_FUSE_CONV_WINDOW (default on; 0 turns it off) and GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)" },
-@@ -114,47 +117,50 @@
+@@ -114,47 +120,51 @@
              break;
          case 1:   // gdn_cache_fused
          case 2:   // unary_scale
@@ -562,9 +576,10 @@ Co-Authored-By: Antigravity <noreply@example.invalid>
 +        case 12:  // add_unary_mul
 +        case 14:  // ssm_conv_add_silu
 +        case 15:  // ssm_conv_silu
-+        case 16:  // mul_mat_glu: the base paths are always compiled; the ESIMD and XMX arms only widen it
-+        case 17:  // dmmv_q8_0_scale
-+        case 18:  // dot_sigmoid_mul_add
++        case 16:  // mm_f32_k16_sub_bias: the master switch only
++        case 17:  // mul_mat_glu: the base paths are always compiled; the ESIMD and XMX arms only widen it
++        case 18:  // dmmv_q8_0_scale
++        case 19:  // dot_sigmoid_mul_add
              off = fusion_off ? "switched off by GGML_SYCL_ENABLE_FUSION" : nullptr;
              break;
 -        case 12:  // l2_norm_batch: no switch; a multi-device run leaves it to the single-device paths
@@ -572,7 +587,7 @@ Co-Authored-By: Antigravity <noreply@example.invalid>
              down = f->device_count != 1 ? "path=fallback reason=device what=l2_norm_batch" : nullptr;
              break;
 -        case 16:  // ssm_conv_window: the window's own switch, then the master
-+        case 19:  // ssm_conv_window: the window's own switch, then the master
++        case 20:  // ssm_conv_window: the window's own switch, then the master
              if (!f->fuse_conv_window) {
                  off = "switched off by GGML_SYCL_FUSE_CONV_WINDOW";
              } else if (fusion_off) {
@@ -580,37 +595,53 @@ Co-Authored-By: Antigravity <noreply@example.invalid>
              }
              break;
 -        case 17:  // dense_i8_dpas: the arm's switch, the ESIMD master, the grouped-ESIMD mode, the build
-+        case 20:  // dense_i8_dpas: the arm's switch, the ESIMD master, the grouped-ESIMD mode, the build
++        case 21:  // dense_i8_dpas: the arm's switch, the ESIMD master, the grouped-ESIMD mode, the build
              off  = !f->dense_i8_dpas ? "switched off by GGML_SYCL_DENSE_I8_DPAS" :
                     !f->enable_esimd  ? "switched off by GGML_SYCL_ENABLE_ESIMD" :
                     f->mmid_esimd == 0 ? "switched off by GGML_SYCL_MMID_ESIMD=0" : nullptr;
              down = f->i8_build ? nullptr : "path=fallback reason=not-built what=dense_i8_dpas";
              break;
 -        case 18:  // dense_esimd: the max-cols switch (0 off), the ESIMD master, the mode, the build
-+        case 21:  // dense_esimd: the max-cols switch (0 off), the ESIMD master, the mode, the build
++        case 22:  // dense_esimd: the max-cols switch (0 off), the ESIMD master, the mode, the build
              off  = f->dense_esimd_max_cols_off ? "switched off by GGML_SYCL_DENSE_ESIMD_MAX_COLS=0" :
                     !f->enable_esimd            ? "switched off by GGML_SYCL_ENABLE_ESIMD" :
                     f->mmid_esimd == 0          ? "switched off by GGML_SYCL_MMID_ESIMD=0" : nullptr;
              down = f->xmx_build ? nullptr : "path=fallback reason=not-built what=dense_esimd";
              break;
 -        case 19:  // gemm_dnnl: the DNN switch, then the build
-+        case 22:  // gemm_dnnl: the DNN switch, then the build
++        case 23:  // gemm_dnnl: the DNN switch, then the build
              off  = f->enable_dnn ? nullptr : "switched off by GGML_SYCL_ENABLE_DNN";
              down = f->dnnl_build ? nullptr : "path=fallback reason=not-built what=gemm_dnnl";
              break;
 -        case 20:  // gemm_mkl: the fallback arm, on in every build
-+        case 23:  // gemm_mkl: the fallback arm, on in every build
++        case 24:  // gemm_mkl: the fallback arm, on in every build
              break;
          default:
              break;
 --- a/tests/test-sycl-fusions.cpp
 +++ b/tests/test-sycl-fusions.cpp
+@@ -2,13 +2,13 @@
+ // a run. A rule test of the pure header, device-free: it includes ggml-sycl-fusions.h and the standard
+ // library only, reads no environment and names no device.
+ //
+-// The table group is the catalogue the writer must be handed: 21 entries - the node loop's fusions in
++// The table group is the catalogue the writer must be handed: 25 entries - the node loop's fusions in
+ // compute_one's order, then the four GEMM dispatch arms - one a line, each with the chains its groups
+ // carry and the switch that owns it. The sycl_fuse entry's chains are the matchers' op sequences; the
+ // test checks their signatures rather than duplicating the whole text.
+ //
+ // The f0 group is the state of every entry in the production Intel build with no switch set: one
+-// device, every switch at its default, the XMX, the Xe2 i8 DPAS file and oneDNN all built - all 21 on.
++// device, every switch at its default, the XMX, the Xe2 i8 DPAS file and oneDNN all built - all 25 on.
+ // The state group is the rule, one row a fact changed: a fusion's own switch is read before its build,
+ // so a switched-off fusion says off and not downgraded; a missing build or a multi-device run says
+ // downgraded, with the reason in the DOWNGRADE key grammar. GGML_SYCL_ENABLE_FUSION is the master
 @@ -41,7 +41,7 @@
  }
  
  // ---------------------------------------------------------------------------------------------
 -// the expected catalogue: 21 entries, one a line
-+// the expected catalogue: 24 entries, one a line
++// the expected catalogue: 25 entries, one a line
  
  struct expect {
      const char * name;
@@ -622,25 +653,27 @@ Co-Authored-By: Antigravity <noreply@example.invalid>
      { "scale_mul",         "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)", "[[\"SCALE\",\"MUL\"]]" },
      { "moe_combine",       "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)", "[[\"MUL\",{\"op\":\"ADD\",\"repeat\":true}]]" },
      { "add_rms_norm_mul",  "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)", "[[\"ADD\",\"RMS_NORM\",\"MUL\"]]" },
-@@ -67,6 +68,8 @@
+@@ -66,7 +67,10 @@
+     { "l2_norm_batch",     NULL, "[[{\"op\":\"L2_NORM\",\"repeat\":true}]]" },
      { "ssm_conv_add_silu", "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)", "[[\"SSM_CONV\",\"ADD\",\"SILU\"]]" },
      { "ssm_conv_silu",     "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)", "[[\"SSM_CONV\",\"SILU\"]]" },
++    { "mm_f32_k16_sub_bias", "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)", "[[\"MUL_MAT\",\"MUL_MAT\",\"RESHAPE\",\"SUB\"],[\"MUL_MAT\",\"SUB\"]]" },
      { "mul_mat_glu",       "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)", "[[\"MUL_MAT\",\"MUL_MAT\",\"SWIGLU\"],[\"MUL_MAT\",\"MUL_MAT\",\"GEGLU\"]]" },
 +    { "dmmv_q8_0_scale",   "GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)", "[[\"MUL_MAT\",\"SCALE\"]]" },
 +    { "dot_sigmoid_mul_add","GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)", "[[\"MUL_MAT\",\"SIGMOID\",\"MUL\",\"ADD\"]]" },
      { "ssm_conv_window",   "GGML_SYCL_FUSE_CONV_WINDOW (default on; 0 turns it off) and GGML_SYCL_ENABLE_FUSION (default on; 0 turns it off)",
        "[[\"CONCAT\",{\"op\":\"CPY\",\"repeat\":true},\"SSM_CONV\"]]" },
      { "dense_i8_dpas",     "GGML_SYCL_DENSE_I8_DPAS (default on; 0 turns it off) with GGML_SYCL_ENABLE_ESIMD and GGML_SYCL_MMID_ESIMD", "[[\"MUL_MAT\"]]" },
-@@ -90,7 +93,7 @@
+@@ -90,7 +94,7 @@
  static void test_table(void) {
      const ggml_sycl_fusion_desc * t = ggml_sycl_fusion_table();
  
 -    CHECK(GGML_SYCL_FUSION_COUNT == 21, "count is %d, expected 21", (int) GGML_SYCL_FUSION_COUNT);
-+    CHECK(GGML_SYCL_FUSION_COUNT == 24, "count is %d, expected 24", (int) GGML_SYCL_FUSION_COUNT);
++    CHECK(GGML_SYCL_FUSION_COUNT == 25, "count is %d, expected 25", (int) GGML_SYCL_FUSION_COUNT);
  
      for (int id = 0; id < GGML_SYCL_FUSION_COUNT; id++) {
          CHECK(same(t[id].name, k_expect[id].name), "table %d name", id);
-@@ -195,10 +198,11 @@
+@@ -195,10 +199,11 @@
          f.enable_fusion = false;
  
          static const named e[] = {
@@ -648,7 +681,8 @@ Co-Authored-By: Antigravity <noreply@example.invalid>
 +            OFF("sycl_fuse"), OFF("gdn_cache_fused"), OFF("unary_scale"), OFF("silu_dmmv_q8_0"), OFF("scale_mul"), OFF("moe_combine"),
              OFF("add_rms_norm_mul"), OFF("rms_norm_mul_add"),
              OFF("rms_norm_mul"), OFF("rms_norm_scale"), OFF("add_add"), OFF("unary_mul"), OFF("add_unary_mul"),
-             ON("l2_norm_batch"), OFF("ssm_conv_add_silu"), OFF("ssm_conv_silu"), OFF("mul_mat_glu"),
+-            ON("l2_norm_batch"), OFF("ssm_conv_add_silu"), OFF("ssm_conv_silu"), OFF("mul_mat_glu"),
++            ON("l2_norm_batch"), OFF("ssm_conv_add_silu"), OFF("ssm_conv_silu"), OFF("mm_f32_k16_sub_bias"), OFF("mul_mat_glu"),
 +            OFF("dmmv_q8_0_scale"), OFF("dot_sigmoid_mul_add"),
              OFF("ssm_conv_window"), ON("dense_i8_dpas"), ON("dense_esimd"), ON("gemm_dnnl"), ON("gemm_mkl"),
          };
