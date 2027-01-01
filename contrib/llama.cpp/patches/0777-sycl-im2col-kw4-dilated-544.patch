@@ -1,0 +1,67 @@
+sycl: 0777 - generalize im2col KW=4 fast path to arbitrary stride/dilation (TQ #544)
+
+Fusionator prefill trace on Qwen4-35B-A3B (68a46046, B60) flagged IM2COL taking
+46.13 ms (3.1% of entire Qwen4 prefill) across just 3 launches (25.24 ms for
+[4, 2044, 8192] = 10.6 GB/s, 42x below B60 memory bandwidth).
+
+Root cause: Qwen4's ple_conv1d uses a dilated 1D conv (IC=1, KH=1, OH=1, KW=4,
+s0=1, d0=3). im2col.cpp's vectorized float4 fast path hardcoded s0==1 && d0==1,
+so d0=3 fell into the generic im2col_kernel (16.7M work-groups with only 4/256
+active threads per work-group).
+
+Fix: generalize the IC==1 && KH==1 && OH==1 && KW==4 fast path to arbitrary
+s0 >= 1 and d0 >= 1 (with p1 == 0 && IH >= 1 to preserve 2D padding semantics),
+computing base = iow * s0 - p0 and offsets {0, d0, 2*d0, 3*d0}. Zero new
+switches.
+
+Measured on Arc Pro B60 (8086:e211, bmg-g21 AOT, 0 spills):
+- test-backend-ops IM2COL (B60 SYCL0): 113/113 PASSED.
+- Qwen4-35B-A3B prefill IM2COL: 46.13 ms -> 1.62 ms (28.5x faster);
+  warm pp693 1644.7 t/s, warm pp4k 2417.9 t/s (+9.5% vs 487-patch 2207.3);
+  3/3 greedy reasoning+content byte-identical.
+
+Co-Authored-By: Antigravity <noreply@example.invalid>
+---
+--- a/ggml/src/ggml-sycl/im2col.cpp
++++ b/ggml/src/ggml-sycl/im2col.cpp
+@@ -75,7 +75,7 @@
+                         int             d0,
+                         int             d1,
+                         dpct::queue_ptr stream) {
+-    if (IC == 1 && KH == 1 && OH == 1 && KW == 4 && s0 == 1 && d0 == 1 && OW > 0 && N > 0) {
++    if (IC == 1 && KH == 1 && OH == 1 && p1 == 0 && IH >= 1 && KW == 4 && s0 >= 1 && d0 >= 1 && OW > 0 && N > 0) {
+         constexpr int64_t WG = 256;
+         const int64_t g_ow = ((OW + WG - 1) / WG) * WG;
+         const bool dst_f32_aligned = std::is_same_v<T, float> && (((uintptr_t) dst % 16) == 0);
+@@ -88,18 +88,21 @@
+                     return;
+                 }
+                 const float * x_row = x + in * IH_IW;
+-                const int64_t base  = iow - p0;
++                const int64_t base  = iow * s0 - p0;
++                const int64_t off1  = d0;
++                const int64_t off2  = d0 * 2;
++                const int64_t off3  = d0 * 3;
+                 float v0, v1, v2, v3;
+-                if (base >= 0 && base + 3 < IW) {
+-                    v0 = x_row[base + 0];
+-                    v1 = x_row[base + 1];
+-                    v2 = x_row[base + 2];
+-                    v3 = x_row[base + 3];
++                if (base >= 0 && base + off3 < IW) {
++                    v0 = x_row[base];
++                    v1 = x_row[base + off1];
++                    v2 = x_row[base + off2];
++                    v3 = x_row[base + off3];
+                 } else {
+-                    v0 = (base + 0 >= 0 && base + 0 < IW) ? x_row[base + 0] : 0.0f;
+-                    v1 = (base + 1 >= 0 && base + 1 < IW) ? x_row[base + 1] : 0.0f;
+-                    v2 = (base + 2 >= 0 && base + 2 < IW) ? x_row[base + 2] : 0.0f;
+-                    v3 = (base + 3 >= 0 && base + 3 < IW) ? x_row[base + 3] : 0.0f;
++                    v0 = (base        >= 0 && base        < IW) ? x_row[base]        : 0.0f;
++                    v1 = (base + off1 >= 0 && base + off1 < IW) ? x_row[base + off1] : 0.0f;
++                    v2 = (base + off2 >= 0 && base + off2 < IW) ? x_row[base + off2] : 0.0f;
++                    v3 = (base + off3 >= 0 && base + off3 < IW) ? x_row[base + off3] : 0.0f;
+                 }
+                 T * d_ptr = dst + (in * OW + iow) * 4;
+                 if constexpr (std::is_same_v<T, float>) {
