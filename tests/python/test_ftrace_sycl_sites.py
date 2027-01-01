@@ -81,11 +81,11 @@ class SyclSites(unittest.TestCase):
             return
         lines = strip_comments(self.fusions_h.read_text(encoding="utf-8", errors="replace"))
         got = [m.group(1) for m in (ENTRY.match(l) for l in lines) if m]
-        if len(got) != 25:
-            problems.append("the table declares %d entries, expected 25" % len(got))
+        if len(got) != 27:
+            problems.append("the table declares %d entries, expected 27" % len(got))
         text = "\n".join(lines)
-        if "#define GGML_SYCL_FUSION_COUNT 25" not in text:
-            problems.append("the header does not define GGML_SYCL_FUSION_COUNT 25")
+        if "#define GGML_SYCL_FUSION_COUNT 27" not in text:
+            problems.append("the header does not define GGML_SYCL_FUSION_COUNT 27")
         if text.count("ggml_sycl_fusion_table(") < 1 or text.count("ggml_sycl_fusion_state(") < 1:
             problems.append("the header does not carry the table accessor and the state rule")
         self.assertEqual(problems, [])
