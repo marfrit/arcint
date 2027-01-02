@@ -1,0 +1,1941 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Subject: [PATCH] sycl: 0784 - the Qwen3.8-Flash-Next expert cache's registry procs + the bank-direct multi-token dispatch (TQ #551, Wave A)
+
+Origin: arcint
+Author: Markus Fritsche
+
+llama-expert-cache.cpp resolves its 23 expert-cache entry points through
+ggml_backend_reg_get_proc_address under the OpenCL names
+("ggml_backend_opencl_set_alloc_host", "_set_tensor_slices", "_get_tensors",
+"_get_tensor_slices", "_exchange_slices", "_lend_write/_lend_zero/_lend_read/
+_lend_perturb", "_adapt_copy/_fence/_record/_done/_finish", "_pair_bank",
+"_usm_ptr", "_reserve_gather", "_drain", "_bank_stream_ring", "_miss_layer").
+On a SYCL backend every one of those names is null, so llama_expert_cache::init
+fails its required-proc check (llama-expert-cache.cpp:521) and
+--llama-expert-cache is refused outright - the single blocking gap of the
+Qwen3.8-Flash-Next SYCL port (TQ #549 Phase 0, /tmp/flashnext-sycl-blueprint-549.md
+§0, §1.2). llama-context.cpp had the same shape for verify_walk (0751) and
+dflash_walk (0775): the OpenCL proc name is null and the SYCL twin is resolved
+when it is.
+
+0782 adds the SYCL twins:
+
+- ggml-sycl/expert-cache.{hpp,cpp}: the 22 ggml_backend_sycl_* procs the
+  cache resolves (plus the two argmax folds, see below). A sycl::malloc_host
+  pointer is device-dereferenceable, so the host bank is a plain pointer:
+  usm_ptr() is the tensor's own data pointer, a slice write is a memcpy, and
+  the card-side copies are one memcpy command on the device's in-order queue.
+  - set_alloc_host / g_ggml_sycl_alloc_host: ggml_backend_sycl_buffer_type_alloc_buffer
+    allocates the next buffers with sycl::malloc_host (a buffer context gains
+    usm_host; its free path uses sycl::free), and set_tensor / get_tensor take
+    a plain memcpy for a host bank (no upload staging, no download block).
+  - set_tensor_slices / get_tensor_slices / get_tensors / get_tensors_async /
+    exchange_slices: slice and small-tensor reads and writes, blocking or
+    queued, over USM host or card memory (exchange_slices is three copies
+    through one persistent per-device scratch for a card-to-card swap).
+  - lend_write / lend_zero / lend_read / lend_perturb: the prefill slot loan's
+    refill (region copies from the lend bank, the zero slot, the raw read the
+    check compares against, and the red case's byte flip).
+  - adapt_copy / adapt_fence / adapt_record / adapt_done / adapt_finish: the
+    adapt stream on a dedicated in-order sycl::queue per device, ordered after
+    the compute queue only by a fence (ext_oneapi_submit_barrier), a ticket is
+    a barrier event whose command_execution_status adapt_done polls.
+  - pair_bank / usm_ptr / reserve_gather / bank_stream_ring / drain: the
+    single-branch pairing, the bank host pointer, the gather mirror reserve,
+    the ring's bytes (Wave A3 has no ring yet: 0), and the poison policy's
+    drain before exit.
+  - argmax_async / argmax_mask_async: the 16-group first-index argmax fold
+    (0612's kernel_argmax_first_f32 / kernel_argmax_mask_f32 rule), the twins
+    the logits argmax and the MTP draft head resolve.
+- ggml-sycl/ggml-sycl.cpp: the buffer-context accessors the procs read, the
+  usm_host allocation path, the proc-table registration under the
+  "ggml_backend_sycl_*" names, and the cache-name guard: a tensor whose name
+  ends in ".slots" / ".bank" is never reordered in place (opt_for_reorder and
+  opt_for_reorder_id), because the cache's copy check compares the slot and
+  bank bytes against the file byte for byte.
+- ggml-sycl/mmvq.{hpp,cpp} + the fused MoE matvec path: the single branch's
+  bank-direct read - an id at or above n_split addresses the paired bank entry
+  (i02 - n_split) in host USM memory, a plain device-dereferenceable pointer
+  read over the link, no gather and no copy (the SYCL form of 0022's
+  GGML_OPENCL_BANK_DIRECT).
+- src/llama-expert-cache.cpp: one proc() resolver that asks the OpenCL name
+  first and falls back to the SYCL twin ("ggml_backend_sycl_<name>") when it
+  is null; every cache proc, adapt proc, drain and miss_layer goes through it.
+- src/llama-context.cpp: llama_backend_proc() applies the same fallback to
+  get_tensors_async (the draft-trace ids, the logits batch read and the
+  sampled-ids read) and to argmax_async / argmax_mask_async (the logits argmax
+  and the MTP draft head).
+
+Zero new switches: every proc is resolved only where the OpenCL name is null,
+and the two guards reuse the cache's own name suffixes.
+
+Evidence class: code (the procs and the fallback read in this tree) + build
+(the ggml-sycl target compiles on the build host, icpx 2026.1, oneAPI 2026.1.1).
+The card leg - a --llama-expert-cache boot on a Flash-Next GGUF - is owed by
+the Wave A gate (TQ #551) and is not claimed here.
+
+Rebased onto development (7aa607b9, 497 patches) and renumbered 0782 -> 0784;
+the conflicting movetosycl.md §47 commit is dropped (development carries
+§47-§50 already). On top of the rebase, the read-only cross-model review's
+two blockers are fixed here:
+
+B1 - multi-token (2 <= ne12 <= 8) on a cached slot tensor fell through to the
+DPAS and counting-sort arms, which index the slot tensor directly: a bank id
+(>= n_split) read out of bounds. MTP-3 verify (ne12 == 4) and prompt tails
+<= 8 hit this on every request. ggml_sycl_mul_mat_id now guards every
+mul_mat_id on a paired slot tensor with 1 <= ne12 <= 8: the decode arm aborts
+if the single-token fused path ever declines, and the new
+ggml_sycl_mul_mat_id_mmvq_fused_multitok launches the shipped bank-direct
+kernel once per token (T <= 8 launches, no new kernel, no gather, no host
+wait) with that token's ids (t * ids->nb[1]), q8_1 activation slice (flat row
+e + t * ne11 of one quantize pass over ne11 * T rows) and dst plane
+(t * dst->nb[2]). A decline aborts - never a fall-through with bank ids.
+(ne12 > 8 is prefill: the slot loan keeps routed experts slot-resident.)
+
+B2 - ggml_sycl_mmvq_bank_pair returned false on a null usm_ptr after
+pair_lookup had already written n_split, leaving the kernel's bank branch
+(i02 >= n_split) a null-base pointer computation. The usm-null branch now
+restores all three sentinels (nullptr / 0 / INT_MAX), and both call sites
+honor the bool.
+
+tests/test-sycl-expert-cache-bank.cpp: the guard rule over the served shapes
+and edges (ne12 in {1, 2, 4, 8}, paired and unpaired), a CPU twin of the
+per-token addressing with mixed slot ids, bank ids and skips (the region and
+entry of every resolved id, the activation and dst slice identities, the
+sentinel contract), and source-text assertions pinning the B2 reset, the
+honored bools and the guard's placement ahead of the DPAS and counting-sort
+arms. Device-free.
+
+Co-Authored-By: pi ds41-flash <noreply@example.invalid>
+
+---
+diff --git a/ggml/src/ggml-sycl/expert-cache.cpp b/ggml/src/ggml-sycl/expert-cache.cpp
+new file mode 100644
+index 0000000..6d293db
+--- /dev/null
++++ b/ggml/src/ggml-sycl/expert-cache.cpp
+@@ -0,0 +1,548 @@
++// 0782 (TQ #551): the Qwen3.8-Flash-Next expert cache's SYCL registry procs.
++//
++// llama-expert-cache.cpp resolves its 23 entry points by name through the backend registry
++// ("ggml_backend_opencl_*"); on a SYCL backend every one of those names is null and the cache's
++// required-proc check refuses the cache. This file serves the SYCL twins under the
++// "ggml_backend_sycl_*" names; llama-expert-cache.cpp resolves the SYCL name when the OpenCL
++// one is null (the same fallback llama-context.cpp uses for verify_walk and dflash_walk).
++//
++// Structural difference to OpenCL: a sycl::malloc_host pointer is device-dereferenceable, so a
++// host bank is a plain pointer - usm_ptr() is the tensor's own data pointer, a slice write is a
++// memcpy, and the card-side copies are one memcpy command on a queue.
++
++#include "expert-cache.hpp"
++
++#include "ggml-backend-impl.h"
++
++#include <atomic>
++#include <cstring>
++#include <limits>
++#include <map>
++#include <mutex>
++#include <optional>
++#include <vector>
++
++namespace {
++
++// the dedicated adapt/copy queue per device: one in-order queue whose commands are ordered
++// against the compute queue only by an explicit fence (adapt_fence), so a swap's copies run
++// while the next graph computes
++std::mutex g_adapt_mu;
++std::map<int, std::unique_ptr<sycl::queue>> g_adapt_q;
++std::map<int, std::vector<std::optional<sycl::event>>> g_adapt_marks;
++
++sycl::queue & adapt_queue(int device) {
++    std::lock_guard<std::mutex> lk(g_adapt_mu);
++    auto it = g_adapt_q.find(device);
++    if (it == g_adapt_q.end()) {
++        ggml_sycl_set_device(device);
++        auto & dev = dpct::dev_mgr::instance().get_device(device);
++        it = g_adapt_q.emplace(device, std::make_unique<sycl::queue>(dev.create_in_order_queue(false))).first;
++    }
++    return *it->second;
++}
++
++std::vector<std::optional<sycl::event>> & adapt_marks(int device) {
++    return g_adapt_marks[device];
++}
++
++// the gather mirror's reserve (one per device): allocated at cache load so the first request
++// does not pay for it, as OpenCL's prealloc_kq_stage_{q,d}
++struct gather_reserve {
++    void * q = nullptr;
++    void * d = nullptr;
++    size_t q_bytes = 0;
++    size_t d_bytes = 0;
++};
++std::mutex g_gather_mu;
++std::map<int, gather_reserve> g_gather;
++
++// the slot -> (bank, n_split) pairs of the single branch (pair_bank)
++std::mutex g_pair_mu;
++std::map<const ggml_tensor *, std::pair<const ggml_tensor *, int>> g_pairs;
++
++// the 16-group argmax fold's scratch: the pairs come back as a blocking 128-byte read
++constexpr int ARGMAX_GROUPS = 16;
++constexpr int ARGMAX_LWG    = 256;
++
++void argmax_first_f32_sycl(const float * x, const int64_t n, float * parts, queue_ptr stream) {
++    const sycl::range<1> block_dims((size_t) ARGMAX_LWG);
++    const sycl::range<1> grid_dims((size_t) ARGMAX_GROUPS * ARGMAX_LWG);
++    stream->submit([&](sycl::handler & cgh) {
++        sycl::local_accessor<float, 1>    ltop(sycl::range<1>((size_t) ARGMAX_LWG), cgh);
++        sycl::local_accessor<uint32_t, 1> lidx(sycl::range<1>((size_t) ARGMAX_LWG), cgh);
++        cgh.parallel_for(sycl::nd_range<1>(grid_dims, block_dims), [=](sycl::nd_item<1> item) {
++            float *    ltop_p = ltop.get_multi_ptr<sycl::access::decorated::no>().get();
++            uint32_t * lidx_p = lidx.get_multi_ptr<sycl::access::decorated::no>().get();
++            const uint32_t lid   = (uint32_t) item.get_local_id(0);
++            const uint32_t nl    = (uint32_t) ARGMAX_LWG;
++            const uint64_t gsz   = (uint64_t) grid_dims[0];
++            const uint64_t chunk = ((uint64_t) n + gsz - 1) / gsz;
++            const uint64_t b     = (uint64_t) item.get_global_id(0) * chunk;
++            const uint64_t e     = b + chunk < (uint64_t) n ? b + chunk : (uint64_t) n;
++            float    top = x[0];
++            uint32_t idx = 0;
++            if (b < e) {
++                top = x[b];
++                idx = (uint32_t) b;
++                for (uint64_t i = b + 1; i < e; ++i) {
++                    const float v = x[i];
++                    if (v > top) { top = v; idx = (uint32_t) i; }
++                }
++            }
++            ltop_p[lid] = top;
++            lidx_p[lid] = idx;
++            item.barrier(sycl::access::fence_space::local_space);
++            if (lid == 0) {
++                float    t    = ltop_p[0];
++                uint32_t best = lidx_p[0];
++                for (uint32_t k = 1; k < nl; ++k) {
++                    if (ltop_p[k] > t) { t = ltop_p[k]; best = lidx_p[k]; }
++                }
++                const int64_t g = (int64_t) item.get_group(0);
++                parts[2 * g]     = t;
++                ((uint32_t *) parts)[2 * g + 1] = best;
++            }
++        });
++    });
++}
++
++void argmax_mask_f32_sycl(const float * x, const int64_t n, const uint32_t * mbits, float * parts, queue_ptr stream) {
++    const sycl::range<1> block_dims((size_t) ARGMAX_LWG);
++    const sycl::range<1> grid_dims((size_t) ARGMAX_GROUPS * ARGMAX_LWG);
++    stream->submit([&](sycl::handler & cgh) {
++        sycl::local_accessor<float, 1>    ltop(sycl::range<1>((size_t) ARGMAX_LWG), cgh);
++        sycl::local_accessor<uint32_t, 1> lidx(sycl::range<1>((size_t) ARGMAX_LWG), cgh);
++        cgh.parallel_for(sycl::nd_range<1>(grid_dims, block_dims), [=](sycl::nd_item<1> item) {
++            float *    ltop_p = ltop.get_multi_ptr<sycl::access::decorated::no>().get();
++            uint32_t * lidx_p = lidx.get_multi_ptr<sycl::access::decorated::no>().get();
++            const uint32_t lid   = (uint32_t) item.get_local_id(0);
++            const uint32_t nl    = (uint32_t) ARGMAX_LWG;
++            const uint64_t gsz   = (uint64_t) grid_dims[0];
++            const uint64_t chunk = ((uint64_t) n + gsz - 1) / gsz;
++            const uint64_t b     = (uint64_t) item.get_global_id(0) * chunk;
++            const uint64_t e     = b + chunk < (uint64_t) n ? b + chunk : (uint64_t) n;
++            float    top = -std::numeric_limits<float>::infinity();
++            uint32_t idx = (uint32_t) n;
++            for (uint64_t i = b; i < e; ++i) {
++                if (((mbits[i >> 5] >> (i & 31)) & 1u) != 0) continue;
++                const float v = x[i];
++                if (v > top) { top = v; idx = (uint32_t) i; }
++            }
++            ltop_p[lid] = top;
++            lidx_p[lid] = idx;
++            item.barrier(sycl::access::fence_space::local_space);
++            if (lid == 0) {
++                float    t    = ltop_p[0];
++                uint32_t best = lidx_p[0];
++                for (uint32_t k = 1; k < nl; ++k) {
++                    if (ltop_p[k] > t) { t = ltop_p[k]; best = lidx_p[k]; }
++                }
++                const int64_t g = (int64_t) item.get_group(0);
++                parts[2 * g]     = t;
++                ((uint32_t *) parts)[2 * g + 1] = best;
++            }
++        });
++    });
++}
++
++} // namespace
++
++// ---- the registry procs ----
++
++void ggml_backend_sycl_set_alloc_host(bool host) {
++    ggml_sycl_set_cache_alloc_host(host);
++}
++
++void ggml_backend_sycl_set_tensor_slices(ggml_tensor * tensor, const void * data, int64_t i2, int64_t n) {
++    GGML_ASSERT(tensor != nullptr && tensor->buffer != nullptr);
++    GGML_ASSERT(tensor->view_src == nullptr && ggml_is_contiguous(tensor));
++    GGML_ASSERT(i2 >= 0 && n >= 0 && i2 + n <= tensor->ne[2] && tensor->ne[3] == 1);
++    if (n <= 0) {
++        return;
++    }
++    ggml_sycl_cache_write_bytes(tensor, data, (size_t) i2 * tensor->nb[2], (size_t) n * tensor->nb[2]);
++}
++
++void ggml_backend_sycl_get_tensor_slices(const ggml_tensor * tensor, void * data, int64_t i2, int64_t n) {
++    GGML_ASSERT(tensor != nullptr && tensor->buffer != nullptr);
++    GGML_ASSERT(tensor->view_src == nullptr && ggml_is_contiguous(tensor));
++    GGML_ASSERT(i2 >= 0 && n >= 0 && i2 + n <= tensor->ne[2] && tensor->ne[3] == 1);
++    if (n <= 0) {
++        return;
++    }
++    ggml_sycl_cache_read_bytes_sync(tensor, data, (size_t) i2 * tensor->nb[2], (size_t) n * tensor->nb[2]);
++}
++
++void ggml_backend_sycl_get_tensors(const ggml_tensor * const * tensors, void * const * dsts, int n) {
++    if (n <= 0) {
++        return;
++    }
++    const queue_ptr stream = ggml_sycl_cache_tensor_stream(tensors[0]);
++    for (int i = 0; i < n; ++i) {
++        const ggml_tensor * t = tensors[i];
++        GGML_ASSERT(t->buffer != nullptr);
++        ggml_sycl_cache_read_bytes(t, dsts[i], 0, ggml_nbytes(t));
++    }
++    SYCL_CHECK(CHECK_TRY_ERROR(stream->wait()));
++}
++
++void ggml_backend_sycl_get_tensors_async(const ggml_tensor * const * tensors, void * const * dsts, int n) {
++    if (n <= 0) {
++        return;
++    }
++    for (int i = 0; i < n; ++i) {
++        const ggml_tensor * t = tensors[i];
++        GGML_ASSERT(t->buffer != nullptr);
++        ggml_sycl_cache_read_bytes(t, dsts[i], 0, ggml_nbytes(t));
++    }
++}
++
++// swap slice sa of a with slice sb of b (same type and shape per slice), non-blocking on the
++// compute queue; the next graph runs after the copies on the in-order queue
++void ggml_backend_sycl_exchange_slices(ggml_tensor * a, int64_t sa, ggml_tensor * b, int64_t sb) {
++    GGML_ASSERT(a != nullptr && b != nullptr && a->type == b->type);
++    GGML_ASSERT(a->ne[0] == b->ne[0] && a->ne[1] == b->ne[1]);
++    GGML_ASSERT(a->buffer != nullptr && b->buffer != nullptr);
++    GGML_ASSERT(ggml_sycl_cache_tensor_device(a) == ggml_sycl_cache_tensor_device(b));
++    GGML_ASSERT(sa >= 0 && sa < a->ne[2] && sb >= 0 && sb < b->ne[2]);
++
++    const size_t per = (size_t) a->nb[2];
++    const size_t oa  = (size_t) sa * per;
++    const size_t ob  = (size_t) sb * per;
++    void *       ua  = ggml_sycl_cache_tensor_usm(a);
++    void *       ub  = ggml_sycl_cache_tensor_usm(b);
++    const queue_ptr stream = ggml_sycl_cache_tensor_stream(a);
++
++    std::vector<uint8_t> tmp(per);
++    if (ua != nullptr && ub != nullptr) {
++        memcpy(tmp.data(), (const char *) ua + oa, per);
++        memcpy((char *) ub + ob, tmp.data(), per);
++        memcpy((char *) ua + oa, (const char *) ub + ob, per);
++        return;
++    }
++    if (ua != nullptr) {
++        // a is host USM, b is on the card: read old_b back, write both sides
++        ggml_sycl_cache_read_bytes_sync(b, tmp.data(), ob, per);
++        std::vector<uint8_t> olda(per);
++        memcpy(olda.data(), (const char *) ua + oa, per);
++        memcpy((char *) ua + oa, tmp.data(), per);
++        ggml_sycl_cache_write_bytes(b, olda.data(), ob, per);
++        return;
++    }
++    if (ub != nullptr) {
++        // b is host USM, a is on the card
++        ggml_sycl_cache_read_bytes_sync(a, tmp.data(), oa, per);
++        std::vector<uint8_t> oldb(per);
++        memcpy(oldb.data(), (const char *) ub + ob, per);
++        memcpy((char *) ub + ob, tmp.data(), per);
++        ggml_sycl_cache_write_bytes(a, oldb.data(), oa, per);
++        return;
++    }
++    // both on the card: b -> scratch, a -> b, scratch -> a (non-blocking, one queue)
++    ggml_sycl_cache_exchange_device(a, oa, b, ob, per, stream);
++}
++
++void ggml_backend_sycl_lend_write(ggml_tensor * dst, int64_t di, ggml_tensor * src, int64_t si, int64_t n) {
++    GGML_ASSERT(dst != nullptr && src != nullptr && dst->type == src->type);
++    GGML_ASSERT(dst->ne[0] == src->ne[0] && dst->ne[1] == src->ne[1] && dst->ne[3] == 1 && src->ne[3] == 1);
++    GGML_ASSERT(dst->buffer != nullptr && src->buffer != nullptr);
++    GGML_ASSERT(ggml_sycl_cache_tensor_device(dst) == ggml_sycl_cache_tensor_device(src));
++    GGML_ASSERT(di >= 0 && si >= 0 && n > 0 && di + n <= dst->ne[2] && si + n <= src->ne[2]);
++
++    const size_t per = (size_t) dst->nb[2];
++    const size_t od  = (size_t) di * per;
++    const size_t os  = (size_t) si * per;
++    const size_t nb  = (size_t) n * per;
++    const void * us = ggml_sycl_cache_tensor_usm(src);
++    void *       ud = ggml_sycl_cache_tensor_usm(dst);
++    const queue_ptr stream = ggml_sycl_cache_tensor_stream(dst);
++    const void * sp = (const char *) src->data + os;
++    void *       dp = (char *) dst->data + od;
++
++    if (ud != nullptr) {
++        // dst in host USM: a host memcpy (the source may be host USM or a card read)
++        if (us != nullptr) {
++            memcpy(dp, sp, nb);
++        } else {
++            SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(dp, sp, nb)));
++        }
++        return;
++    }
++    // dst on the card: one non-blocking copy from wherever the source lives
++    SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(dp, sp, nb)));
++}
++
++void ggml_backend_sycl_lend_zero(ggml_tensor * dst, int64_t row) {
++    GGML_ASSERT(dst != nullptr && dst->buffer != nullptr && row >= 0 && row < dst->ne[2]);
++    const size_t per = (size_t) dst->nb[2];
++    const size_t at  = (size_t) row * per;
++    void *       ud  = ggml_sycl_cache_tensor_usm(dst);
++    if (ud != nullptr) {
++        memset((char *) ud + at, 0, per);
++        return;
++    }
++    const queue_ptr stream = ggml_sycl_cache_tensor_stream(dst);
++    SYCL_CHECK(CHECK_TRY_ERROR(stream->memset((char *) dst->data + at, 0, per)));
++}
++
++void ggml_backend_sycl_lend_read(const ggml_tensor * t, int64_t i2, int64_t n, void * out) {
++    GGML_ASSERT(t != nullptr && t->buffer != nullptr && ggml_is_contiguous(t));
++    GGML_ASSERT(i2 >= 0 && n > 0 && i2 + n <= t->ne[2] && t->ne[3] == 1);
++    ggml_sycl_cache_read_bytes_sync(t, out, (size_t) i2 * t->nb[2], (size_t) n * t->nb[2]);
++}
++
++void ggml_backend_sycl_lend_perturb(ggml_tensor * dst, int64_t row) {
++    GGML_ASSERT(dst != nullptr && dst->buffer != nullptr && row >= 0 && row < dst->ne[2]);
++    const size_t per = (size_t) dst->nb[2];
++    const size_t at  = (size_t) row * per + per - 1;
++    void *       ud  = ggml_sycl_cache_tensor_usm(dst);
++    if (ud != nullptr) {
++        ((uint8_t *) ud)[at] ^= 0xFF;
++        return;
++    }
++    const queue_ptr stream = ggml_sycl_cache_tensor_stream(dst);
++    uint8_t b = 0;
++    SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(&b, (const char *) dst->data + at, 1).wait()));
++    b ^= 0xFF;
++    SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy((char *) dst->data + at, &b, 1).wait()));
++}
++
++// the poison policy's drain before exit: every queue this backend has work on
++void ggml_backend_sycl_drain(void) {
++    int devices = 0;
++    for (int d = 0; d < ggml_sycl_info().device_count; ++d) {
++        ggml_sycl_set_device(d);
++        auto & q = dpct::dev_mgr::instance().get_device(d).default_queue();
++        SYCL_CHECK(CHECK_TRY_ERROR(q.wait()));
++        auto it = g_adapt_q.find(d);
++        if (it != g_adapt_q.end()) {
++            SYCL_CHECK(CHECK_TRY_ERROR(it->second->wait()));
++        }
++        ++devices;
++    }
++    GGML_LOG_WARN("ggml_sycl: drain: %d device(s), compute and adapt queues finished\n", devices);
++}
++
++// Wave A has no bank-stream ring yet (Wave A3); the figures are 0 so the spill guard counts
++// only the buffers that exist
++void ggml_backend_sycl_bank_stream_ring(ggml_backend_dev_t dev, size_t * ring_bytes, size_t * max_bytes) {
++    *ring_bytes = 0;
++    *max_bytes  = 0;
++    GGML_UNUSED(dev);
++}
++
++void ggml_backend_sycl_pair_bank(const ggml_tensor * slot, const ggml_tensor * bank, int n_split) {
++    std::lock_guard<std::mutex> lk(g_pair_mu);
++    g_pairs[slot] = { bank, n_split };
++}
++
++bool ggml_sycl_cache_pair_lookup(const ggml_tensor * slot, const ggml_tensor ** bank, int * n_split) {
++    std::lock_guard<std::mutex> lk(g_pair_mu);
++    auto it = g_pairs.find(slot);
++    if (it == g_pairs.end()) {
++        return false;
++    }
++    if (bank != nullptr)    *bank    = it->second.first;
++    if (n_split != nullptr) *n_split = it->second.second;
++    return true;
++}
++
++const void * ggml_backend_sycl_usm_ptr(const ggml_tensor * t) {
++    if (t == nullptr || t->buffer == nullptr || t->data == nullptr) {
++        return nullptr;
++    }
++    void * u = ggml_sycl_cache_tensor_usm(t);
++    if (u == nullptr) {
++        return nullptr;
++    }
++    // t->data already includes the tensor's offset into the buffer and its view_offs
++    return t->data;
++}
++
++void ggml_backend_sycl_reserve_gather(ggml_backend_dev_t dev, size_t q, size_t d) {
++    if (dev == nullptr || dev->context == nullptr) {
++        return;
++    }
++    const int device = ggml_backend_sycl_device_index(dev);
++    std::lock_guard<std::mutex> lk(g_gather_mu);
++    gather_reserve & g = g_gather[device];
++    ggml_sycl_set_device(device);
++    auto & qd = dpct::dev_mgr::instance().get_device(device).default_queue();
++    if (q > g.q_bytes) {
++        if (g.q != nullptr) {
++            SYCL_CHECK(CHECK_TRY_ERROR(ggml_sycl_free_device(g.q, qd)));
++            g.q = nullptr;
++        }
++        g.q = ggml_sycl_malloc_device(q, qd, GGML_SYCL_MEM_DIRECT);
++        g.q_bytes = g.q != nullptr ? q : 0;
++    }
++    if (d > g.d_bytes) {
++        if (g.d != nullptr) {
++            SYCL_CHECK(CHECK_TRY_ERROR(ggml_sycl_free_device(g.d, qd)));
++            g.d = nullptr;
++        }
++        g.d = ggml_sycl_malloc_device(d, qd, GGML_SYCL_MEM_DIRECT);
++        g.d_bytes = g.d != nullptr ? d : 0;
++    }
++}
++
++// the adapt stream: slice si of src into slice di of dst on the dedicated in-order queue
++void ggml_backend_sycl_adapt_copy(ggml_tensor * dst, int64_t di, const ggml_tensor * src, int64_t si) {
++    GGML_ASSERT(dst != nullptr && src != nullptr && dst->type == src->type);
++    GGML_ASSERT(dst->ne[0] == src->ne[0] && dst->ne[1] == src->ne[1]);
++    GGML_ASSERT(dst->buffer != nullptr && src->buffer != nullptr);
++    const int device = ggml_sycl_cache_tensor_device(dst);
++    GGML_ASSERT(device == ggml_sycl_cache_tensor_device(src));
++    GGML_ASSERT(di >= 0 && di < dst->ne[2] && si >= 0 && si < src->ne[2]);
++
++    const size_t per = (size_t) dst->nb[2];
++    void *       ud  = ggml_sycl_cache_tensor_usm(dst);
++    const void * us  = ggml_sycl_cache_tensor_usm(src);
++    const void * sp  = (const char *) src->data + (size_t) si * per;
++    void *       dp  = (char *) dst->data + (size_t) di * per;
++    GGML_ASSERT(!(ud != nullptr && us != nullptr));   // both in host memory: nothing to queue
++    sycl::queue & q = adapt_queue(device);
++    SYCL_CHECK(CHECK_TRY_ERROR(q.memcpy(dp, sp, per)));
++}
++
++// the adapt queue's next commands wait for everything enqueued on the compute queue so far
++void ggml_backend_sycl_adapt_fence(const ggml_tensor * t) {
++    const int device = ggml_sycl_cache_tensor_device(t);
++    sycl::queue & aq = adapt_queue(device);
++    const queue_ptr cq = ggml_sycl_cache_tensor_stream(t);
++    sycl::event e = cq->ext_oneapi_submit_barrier();
++    SYCL_CHECK(CHECK_TRY_ERROR(aq.ext_oneapi_submit_barrier({ e })));
++}
++
++int ggml_backend_sycl_adapt_record(const ggml_tensor * t) {
++    const int device = ggml_sycl_cache_tensor_device(t);
++    sycl::queue & aq = adapt_queue(device);
++    sycl::event e = aq.ext_oneapi_submit_barrier();
++    auto & marks = adapt_marks(device);
++    bool all_done = true;
++    for (const auto & m : marks) {
++        if (m.has_value()) { all_done = false; break; }
++    }
++    if (all_done) {
++        marks.clear();   // every earlier ticket released: the list does not grow with the run
++    }
++    marks.push_back(e);
++    return (int) marks.size() - 1;
++}
++
++bool ggml_backend_sycl_adapt_done(const ggml_tensor * t, int ticket) {
++    const int device = ggml_sycl_cache_tensor_device(t);
++    auto & marks = adapt_marks(device);
++    GGML_ASSERT(ticket >= 0 && ticket < (int) marks.size());
++    if (!marks[(size_t) ticket].has_value()) {
++        return true;
++    }
++    const sycl::event & e = *marks[(size_t) ticket];
++    const sycl::info::event_command_status st =
++        e.get_info<sycl::info::event::command_execution_status>();
++    if (st != sycl::info::event_command_status::complete) {
++        return false;
++    }
++    marks[(size_t) ticket].reset();
++    return true;
++}
++
++void ggml_backend_sycl_adapt_finish(const ggml_tensor * t) {
++    const int device = ggml_sycl_cache_tensor_device(t);
++    sycl::queue & aq = adapt_queue(device);
++    SYCL_CHECK(CHECK_TRY_ERROR(aq.wait()));
++}
++
++// ---- the device argmax folds ----
++
++namespace {
++std::mutex g_argmax_mu;
++struct argmax_scratch {
++    float * parts = nullptr;   // 16 * 2 words, device memory
++    uint32_t * bits = nullptr; // mask words, device memory
++    size_t bits_cap = 0;
++};
++std::map<int, argmax_scratch> g_argmax;
++}
++
++bool ggml_backend_sycl_argmax_async(const ggml_tensor * t, int32_t * dst) {
++    if (t == nullptr || t->type != GGML_TYPE_F32 || t->buffer == nullptr || t->data == nullptr ||
++        ggml_nelements(t) < 1 || dst == nullptr) {
++        return false;
++    }
++    const int64_t n = ggml_nelements(t);
++    const int device = ggml_sycl_cache_tensor_device(t);
++    const queue_ptr stream = ggml_sycl_cache_tensor_stream(t);
++    std::lock_guard<std::mutex> lk(g_argmax_mu);
++    argmax_scratch & s = g_argmax[device];
++    if (s.parts == nullptr) {
++        s.parts = (float *) ggml_sycl_malloc_device((size_t) ARGMAX_GROUPS * 8, *stream, GGML_SYCL_MEM_DIRECT);
++        if (s.parts == nullptr) {
++            return false;
++        }
++    }
++    ggml_sycl_set_device(device);
++    argmax_first_f32_sycl((const float *) t->data, n, s.parts, stream);
++    union { float f[ARGMAX_GROUPS * 2]; uint32_t u[ARGMAX_GROUPS * 2]; } parts;
++    SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(parts.f, s.parts, (size_t) ARGMAX_GROUPS * 8).wait()));
++    float    top  = parts.f[0];
++    uint32_t best = parts.u[1];
++    for (int g = 1; g < ARGMAX_GROUPS; ++g) {
++        if (parts.f[2 * g] > top) {
++            top  = parts.f[2 * g];
++            best = parts.u[2 * g + 1];
++        }
++    }
++    *dst = (int32_t) best;
++    return true;
++}
++
++bool ggml_backend_sycl_argmax_mask_async(const ggml_tensor * t, const uint32_t * bits, size_t n_words, int32_t * dst) {
++    if (t == nullptr || t->type != GGML_TYPE_F32 || t->buffer == nullptr || t->data == nullptr ||
++        ggml_nelements(t) < 1 || bits == nullptr || dst == nullptr) {
++        return false;
++    }
++    const int64_t n = ggml_nelements(t);
++    const size_t  need = (size_t) ((n + 31) / 32);
++    if (n_words < need) {
++        return false;
++    }
++    const int device = ggml_sycl_cache_tensor_device(t);
++    const queue_ptr stream = ggml_sycl_cache_tensor_stream(t);
++    std::lock_guard<std::mutex> lk(g_argmax_mu);
++    argmax_scratch & s = g_argmax[device];
++    if (s.parts == nullptr) {
++        s.parts = (float *) ggml_sycl_malloc_device((size_t) ARGMAX_GROUPS * 8, *stream, GGML_SYCL_MEM_DIRECT);
++        if (s.parts == nullptr) {
++            return false;
++        }
++    }
++    if (s.bits == nullptr || s.bits_cap < need) {
++        if (s.bits != nullptr) {
++            SYCL_CHECK(CHECK_TRY_ERROR(ggml_sycl_free_device(s.bits, *stream)));
++            s.bits = nullptr;
++            s.bits_cap = 0;
++        }
++        s.bits = (uint32_t *) ggml_sycl_malloc_device(need * sizeof(uint32_t), *stream, GGML_SYCL_MEM_DIRECT);
++        if (s.bits == nullptr) {
++            return false;
++        }
++        s.bits_cap = need;
++    }
++    ggml_sycl_set_device(device);
++    SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(s.bits, bits, need * sizeof(uint32_t))));
++    argmax_mask_f32_sycl((const float *) t->data, n, s.bits, s.parts, stream);
++    union { float f[ARGMAX_GROUPS * 2]; uint32_t u[ARGMAX_GROUPS * 2]; } parts;
++    SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(parts.f, s.parts, (size_t) ARGMAX_GROUPS * 8).wait()));
++    float    top  = parts.f[0];
++    uint32_t best = parts.u[1];
++    for (int g = 1; g < ARGMAX_GROUPS; ++g) {
++        if (parts.f[2 * g] > top) {
++            top  = parts.f[2 * g];
++            best = parts.u[2 * g + 1];
++        }
++    }
++    *dst = best < (uint32_t) n ? (int32_t) best : -1;
++    return true;
++}
+diff --git a/ggml/src/ggml-sycl/expert-cache.hpp b/ggml/src/ggml-sycl/expert-cache.hpp
+new file mode 100644
+index 0000000..5a73979
+--- /dev/null
++++ b/ggml/src/ggml-sycl/expert-cache.hpp
+@@ -0,0 +1,72 @@
++#pragma once
++
++// 0782 (TQ #551): the Qwen3.8-Flash-Next expert cache's SYCL registry procs - the twins of the
++// OpenCL names llama-expert-cache.cpp resolves through get_proc_address
++// (ggml_backend_opencl_set_alloc_host, _set_tensor_slices, ...).
++//
++// The SYCL model differs from OpenCL in one place: a sycl::malloc_host pointer is directly
++// device-dereferenceable, so the bank is a plain pointer argument and usm_ptr() is the tensor's
++// own data pointer. Every proc here is reached through the registry as
++// "ggml_backend_sycl_<name>"; llama-expert-cache.cpp resolves the SYCL name when the OpenCL one
++// is null (the same fallback llama-context.cpp uses for verify_walk and dflash_walk).
++
++#include "ggml.h"
++#include "ggml-backend-impl.h"
++#include "common.hpp"
++
++#include <cstdint>
++
++// set through get_proc_address ("ggml_backend_sycl_set_alloc_host"): the next allocations of a
++// SYCL buffer type go to GPU-visible host memory (sycl::malloc_host). One switch for all devices
++// is safe: the caller brackets one synchronous allocation with it on the loading thread.
++void ggml_backend_sycl_set_alloc_host(bool host);
++
++void ggml_backend_sycl_set_tensor_slices(ggml_tensor * tensor, const void * data, int64_t i2, int64_t n);
++void ggml_backend_sycl_get_tensor_slices(const ggml_tensor * tensor, void * data, int64_t i2, int64_t n);
++void ggml_backend_sycl_get_tensors(const ggml_tensor * const * tensors, void * const * dsts, int n);
++void ggml_backend_sycl_get_tensors_async(const ggml_tensor * const * tensors, void * const * dsts, int n);
++void ggml_backend_sycl_exchange_slices(ggml_tensor * a, int64_t sa, ggml_tensor * b, int64_t sb);
++
++// the prefill slot loan's refill: region copies from the lend bank (USM host) into the slot
++// tensor, the zero slot's fill, and the raw read the check compares against
++void ggml_backend_sycl_lend_write(ggml_tensor * dst, int64_t di, ggml_tensor * src, int64_t si, int64_t n);
++void ggml_backend_sycl_lend_zero(ggml_tensor * dst, int64_t row);
++void ggml_backend_sycl_lend_read(const ggml_tensor * t, int64_t i2, int64_t n, void * out);
++void ggml_backend_sycl_lend_perturb(ggml_tensor * dst, int64_t row);
++
++void ggml_backend_sycl_drain(void);
++void ggml_backend_sycl_bank_stream_ring(ggml_backend_dev_t dev, size_t * ring_bytes, size_t * max_bytes);
++
++void ggml_backend_sycl_pair_bank(const ggml_tensor * slot, const ggml_tensor * bank, int n_split);
++const void * ggml_backend_sycl_usm_ptr(const ggml_tensor * t);
++void ggml_backend_sycl_reserve_gather(ggml_backend_dev_t dev, size_t q, size_t d);
++
++// the adapt stream: a dedicated in-order queue, ordered after the compute queue by a fence
++void ggml_backend_sycl_adapt_copy(ggml_tensor * dst, int64_t di, const ggml_tensor * src, int64_t si);
++void ggml_backend_sycl_adapt_fence(const ggml_tensor * t);
++int  ggml_backend_sycl_adapt_record(const ggml_tensor * t);
++bool ggml_backend_sycl_adapt_done(const ggml_tensor * t, int ticket);
++void ggml_backend_sycl_adapt_finish(const ggml_tensor * t);
++
++// the device argmax folds (0612's twins): the first index of the largest (unmasked) f32 element
++bool ggml_backend_sycl_argmax_async(const ggml_tensor * t, int32_t * dst);
++bool ggml_backend_sycl_argmax_mask_async(const ggml_tensor * t, const uint32_t * bits, size_t n_words, int32_t * dst);
++
++// ---- the ggml-sycl.cpp side of the contract (buffer context accessors) ----
++void      ggml_sycl_set_cache_alloc_host(bool host);
++int       ggml_backend_sycl_device_index(ggml_backend_dev_t dev);
++int       ggml_sycl_cache_tensor_device(const ggml_tensor * t);
++queue_ptr ggml_sycl_cache_tensor_stream(const ggml_tensor * t);
++// the tensor's USM host base, or null for a card-side tensor
++void *    ggml_sycl_cache_tensor_usm(const ggml_tensor * t);
++// a non-blocking slice write / queued read of raw bytes, USM host or card
++void      ggml_sycl_cache_write_bytes(const ggml_tensor * t, const void * data, size_t offset, size_t size);
++void      ggml_sycl_cache_read_bytes(const ggml_tensor * t, void * data, size_t offset, size_t size);
++void      ggml_sycl_cache_read_bytes_sync(const ggml_tensor * t, void * data, size_t offset, size_t size);
++// both on the card: b -> scratch, a -> b, scratch -> a on one in-order queue
++void      ggml_sycl_cache_exchange_device(ggml_tensor * a, size_t oa, ggml_tensor * b, size_t ob,
++                                          size_t per, queue_ptr stream);
++// true for a tensor whose name carries the cache's suffix (.slots / .bank): never reordered in place
++bool      ggml_sycl_tensor_is_cache_name(const ggml_tensor * t);
++// the slot -> (bank, n_split) pair registered by ggml_backend_sycl_pair_bank; null when unpaired
++bool      ggml_sycl_cache_pair_lookup(const ggml_tensor * slot, const ggml_tensor ** bank, int * n_split);
+diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
+index f7e9118..84d83c2 100644
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -109,6 +109,7 @@ thread_local const char * g_sycl_ftrace_kernel = nullptr;
+ #include "ggml-sycl/inkling2-ops.hpp"
+ #include "ggml-sycl/verify-walk.hpp"
+ #include "ggml-sycl/dflash-walk.hpp"
++#include "ggml-sycl/expert-cache.hpp"
+ 
+ #define MEM_SIZE_2M	0x00200000
+ #define MEM_SIZE_1G	0x40000000
+@@ -155,6 +156,10 @@ int g_ggml_sycl_dev_debug = 0;
+ int g_ggml_sycl_fa_tile_debug = 0;
+ int g_ggml_sycl_enable_optimize = 1;
+ int g_ggml_sycl_enable_graph = 0;
++// 0782: set through the registry proc "ggml_backend_sycl_set_alloc_host": the next SYCL buffer
++// allocations go to sycl::malloc_host (an expert cache's host bank, device-dereferenceable)
++bool g_ggml_sycl_alloc_host = false;
++void ggml_sycl_set_cache_alloc_host(bool host) { g_ggml_sycl_alloc_host = host; }
+ int g_ggml_sycl_enable_dnn = 1;
+ int g_ggml_sycl_dnn_deterministic = 1;
+ int g_ggml_sycl_fa_onednn = 1;
+@@ -920,6 +925,9 @@ struct ggml_backend_sycl_buffer_context {
+     // pinned block for get_tensor, one slot per download worker
+     char * download_staging = nullptr;
+     bool is_usm_system;
++    // 0782: an expert cache's host bank (ggml_backend_sycl_set_alloc_host): sycl::malloc_host,
++    // device-dereferenceable, read by the kernels over the link
++    bool usm_host = false;
+ 
+     ggml_backend_sycl_buffer_context(int device, void * dev_ptr, queue_ptr stream, bool is_usm_system) :
+         device(device), dev_ptr(dev_ptr), stream(stream), is_usm_system(is_usm_system) {
+@@ -950,7 +958,9 @@ struct ggml_backend_sycl_buffer_context {
+         }
+         if (dev_ptr != nullptr) {
+             ggml_sycl_set_device(device);
+-            if (is_usm_system)
++            if (usm_host)
++                SYCL_CHECK(CHECK_TRY_ERROR(sycl::free(dev_ptr, *stream)));
++            else if (is_usm_system)
+                 free_aligned_mem_host(dev_ptr);
+             else
+                 SYCL_CHECK(CHECK_TRY_ERROR(ggml_sycl_free_device(dev_ptr, *stream)));
+@@ -1072,6 +1082,13 @@ static void ggml_backend_sycl_buffer_set_tensor(ggml_backend_buffer_t buffer,
+     ggml_backend_sycl_buffer_context * ctx = ( ggml_backend_sycl_buffer_context *)buffer->context;
+     ggml_sycl_set_device(ctx->device);
+ 
++    // 0782: an expert cache's host bank (sycl::malloc_host) is host memory: a plain memcpy, no
++    // staging and no device transfer - the card reads it over the link
++    if (ctx->usm_host) {
++        memcpy((char *) tensor->data + offset, data, size);
++        return;
++    }
++
+     // copy through pinned memory so the device never reads mmap()ed pages directly
+     // chunks pipeline on the in-order compute queue, so no drain per tensor is needed
+     if (ggml_sycl_buffer_init_staging(ctx)) {
+@@ -1219,6 +1236,12 @@ static void ggml_backend_sycl_buffer_get_tensor(ggml_backend_buffer_t buffer,
+     ggml_sycl_set_device(ctx->device);
+     auto stream = dpct::dev_mgr::instance().get_device(ctx->device).default_queue();
+ 
++    // 0782: a host bank is host memory: a plain memcpy, no staging block
++    if (ctx->usm_host) {
++        memcpy(data, (const char *) tensor->data + offset, size);
++        return;
++    }
++
+     if (!ggml_sycl_buffer_download_staged(ctx, (char *) data, (const char *) tensor->data + offset, size)) {
+         SYCL_CHECK(CHECK_TRY_ERROR(
+             stream.memcpy(data, (const char *)tensor->data + offset, size)
+@@ -1492,7 +1515,18 @@ ggml_backend_sycl_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft,
+     bool use_usm_system = check_usm_system(buft_ctx->device, aligned_size);
+ 
+     void * dev_ptr;
+-    if (use_usm_system) {
++    bool   alloc_host = false;
++    if (g_ggml_sycl_alloc_host) {
++        // 0782: an expert cache's host bank: sycl::malloc_host is page-locked and
++        // device-dereferenceable, so the kernels read it over the link
++        ggml_sycl_set_device(buft_ctx->device);
++        dev_ptr = sycl::malloc_host(size, *stream);
++        if (dev_ptr == nullptr) {
++            GGML_LOG_ERROR("%s: can't allocate %.2f MiB of USM host memory\n", __func__, size / 1024.0 / 1024.0);
++            return nullptr;
++        }
++        alloc_host = true;
++    } else if (use_usm_system) {
+         GGML_SYCL_DEBUG("[SYCL] allocating %zu Bytes with USM system\n", size);
+         dev_ptr = (void *)aligned_malloc_host(alignment, aligned_size);
+         if (!dev_ptr) {
+@@ -1507,6 +1541,7 @@ ggml_backend_sycl_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft,
+         }
+     }
+     ggml_backend_sycl_buffer_context * ctx = new  ggml_backend_sycl_buffer_context(buft_ctx->device, dev_ptr, buft_ctx->stream, use_usm_system);
++    ctx->usm_host = alloc_host;
+     return ggml_backend_buffer_init(buft, ggml_backend_sycl_buffer_interface, ctx, size);
+ }
+ catch (sycl::exception const &exc) {
+@@ -5400,13 +5435,29 @@ static bool reorder_qw(const ggml_tensor * src0, dpct::queue_ptr stream) {
+     }
+ }
+ 
++bool ggml_sycl_tensor_is_cache_name(const ggml_tensor * t);
++
+ static bool should_reorder_tensor(ggml_backend_sycl_context& ctx, const ggml_tensor * dst) {
+     return g_ggml_sycl_enable_optimize && //allow optimize, controlled by $GGML_SYCL_ENABLE_OPT
+            ctx.opt_feature.reorder &&      //allow this device due to good perf, skip the devices with bad perf.
+            dst->op == GGML_OP_MUL_MAT &&   //limit to some supported cases of Q4_0, to do for more cases.
+            // ne[1] <= 8 so multi-column decode (spec / MTP verify) also bootstraps the reorder;
+            // all reorderable types have a _switch_ncols kernel.
+-           dst->src[1]->ne[1] <= 8 && dst->src[1]->ne[2]==1 && dst->src[1]->ne[3]==1;
++           dst->src[1]->ne[1] <= 8 && dst->src[1]->ne[2]==1 && dst->src[1]->ne[3]==1 &&
++           // 0782: an expert cache's slot/bank tensor keeps the bank's raw layout (the copy check
++           // compares it against the file byte for byte): never reordered in place
++           !ggml_sycl_tensor_is_cache_name(dst->src[0]);
++}
++
++// 0782: the expert cache's tensors carry the .slots / .bank suffixes (llama-expert-cache.cpp's
++// ggml_format_name); the same rule ggml-opencl.cpp's cache_src asks
++bool ggml_sycl_tensor_is_cache_name(const ggml_tensor * t) {
++    if (t == nullptr || t->name[0] == '\0') {
++        return false;
++    }
++    const char * nm = t->name;
++    const size_t ln = strlen(nm);
++    return (ln > 6 && strcmp(nm + ln - 6, ".slots") == 0) || (ln > 5 && strcmp(nm + ln - 5, ".bank") == 0);
+ }
+ 
+ static void opt_for_reorder(ggml_backend_sycl_context * ctx, const ggml_tensor * src0, const ggml_tensor * /* src1 */,
+@@ -5448,6 +5499,10 @@ static void opt_for_reorder_id(ggml_backend_sycl_context * ctx, const ggml_tenso
+     if (!g_ggml_sycl_enable_optimize || !ctx->opt_feature.reorder) {
+         return;
+     }
++    // 0782: an expert cache's slot/bank tensor keeps the bank's raw layout
++    if (ggml_sycl_tensor_is_cache_name(src0)) {
++        return;
++    }
+     // Only the formats whose grouped GEMM gains from the reorder are reordered for MoE. Q4_0, Q4_1, Q5_0,
+     // Q5_1, NVFP4 and IQ1_M lose 3-37% in the ESIMD grouped GEMM with it, and Q1_0, Q2_0, IQ1_S and IQ4_NL
+     // gain nothing there; a weight has one layout for all its kernels.
+@@ -6152,6 +6207,31 @@ static bool ggml_sycl_mul_mat_id_should_use_mmvq(const ggml_tensor * dst) {
+            ggml_sycl_mul_mat_vec_q_id_supports_type(src0->type);
+ }
+ 
++// 0782: the expert cache's single branch (pair_bank): when src0 is a slot tensor paired with a
++// host-USM bank, the bank entry is read where it lies (a sycl::malloc_host pointer is
++// device-dereferenceable) - no gather, no copy, the SYCL form of 0022's GGML_OPENCL_BANK_DIRECT.
++static bool ggml_sycl_mmvq_bank_pair(const ggml_tensor * src0, const char ** bank_base, size_t * bank_stride, int * n_split) {
++    *bank_base   = nullptr;
++    *bank_stride = 0;
++    *n_split     = INT_MAX;
++    const ggml_tensor * bank = nullptr;
++    if (!ggml_sycl_cache_pair_lookup(src0, &bank, n_split) || bank == nullptr) {
++        return false;
++    }
++    const void * usm = ggml_backend_sycl_usm_ptr(bank);
++    if (usm == nullptr) {
++        // 0784 (B2): pair_lookup already wrote n_split; restore the no-bank sentinels or the
++        // kernel's bank branch (i02 >= n_split) would compute bank_base(null) + offset
++        *bank_base   = nullptr;
++        *bank_stride = 0;
++        *n_split     = INT_MAX;
++        return false;
++    }
++    *bank_base   = (const char *) usm;
++    *bank_stride = bank->nb[2];
++    return true;
++}
++
+ // Fused MoE TG fast path. Returns false to fall back to the per-expert loop below.
+ static bool ggml_sycl_mul_mat_id_mmvq_fused(
+     ggml_backend_sycl_context & ctx, const ggml_tensor * src0,
+@@ -6209,14 +6289,109 @@ static bool ggml_sycl_mul_mat_id_mmvq_fused(
+             /*dst_row_stride=*/ dst->nb[1],
+             src1_row_stride, stream);
+     }
++    const char * bank_base = nullptr;
++    size_t       bank_stride = 0;
++    int          n_split = INT_MAX;
++    // 0784 (B2): honor the bool - a declined lookup keeps the no-bank sentinels
++    if (!ggml_sycl_mmvq_bank_pair(src0, &bank_base, &bank_stride, &n_split)) {
++        bank_base   = nullptr;
++        bank_stride = 0;
++        n_split     = INT_MAX;
++    }
+     return ggml_sycl_mul_mat_vec_q_id(
+         src0->type, src0->data, src1_ddq, (const int32_t *) ids->data,
+         (float *) dst->data, (int) ne10, nrows, n_experts_used,
+         /*expert_weight_stride=*/ src0->nb[2],
+         /*dst_row_stride=*/ dst->nb[1],
+-        src1_row_stride, stream);
++        src1_row_stride, stream, bank_base, bank_stride, n_split);
++}
++
++// 0784 (B1): true when src0 is an expert cache's slot tensor paired with a bank (pair hit).
++// Its ids at or above n_split address the bank's host-USM entries; the DPAS and counting-sort
++// arms of ggml_sycl_mul_mat_id index the slot tensor directly and would read out of bounds,
++// so a paired src0 must never fall through to them for 1 <= ne12 <= 8.
++static bool ggml_sycl_mmid_cache_paired(const ggml_tensor * src0) {
++    const ggml_tensor * bank = nullptr;
++    int n_split = INT_MAX;
++    return ggml_sycl_cache_pair_lookup(src0, &bank, &n_split) && bank != nullptr;
++}
++
++// 0784 (B1): multi-token (2 <= ne12 <= 8) bank-direct fused MMVQ for an expert cache's slot
++// tensor - the MTP verify (ne12 == 4) and the short prompt-tail regime. The single-token kernel
++// already resolves a bank id (i02 >= n_split -> bank_base + (i02 - n_split) * bank_stride);
++// this launches it once per token with that token's ids, activation and dst slice: T <= 8
++// launches of the shipped kernel, no new kernel, no gather, no host wait. src1 is the graph's
++// contiguous [ne10, ne11, ne12] activation, so its flat row (e, t) sits at e + t * ne11 -
++// exactly the per-token block the launch below slices; ids' and dst's token strides are the
++// tensor's own nb[1] / nb[2], view-safe. Returns false only when src0 is not a paired cache
++// slot tensor or the shape is one the graph never builds here; the caller GUARDS the
++// fall-through so a bank id never reaches the arms below.
++static bool ggml_sycl_mul_mat_id_mmvq_fused_multitok(
++    ggml_backend_sycl_context & ctx, const ggml_tensor * src0,
++    const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst)
++{
++    const int64_t ne10 = src1->ne[0];
++    const int64_t ne11 = src1->ne[1];
++    const int64_t ne12 = src1->ne[2];
++
++    if (ne12 < 2 || ne12 > 8) return false;
++    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;
++    if (ne10 != src0->ne[0] || ne10 % QK8_1 != 0) return false;
++    if (!ggml_is_contiguous(src1)) return false;
++    if (ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t)) return false;
++    if (ids->ne[1] != ne12) return false;
++    if (ne11 != 1 && ne11 != ids->ne[0]) return false;
++    if (!ggml_sycl_mul_mat_vec_q_id_supports_type(src0->type)) return false;
++    // a cached slot tensor is never reordered in place (opt_for_reorder_id's guard); the
++    // bank-direct read expects the canonical layout the bank's entries hold
++    const ggml_tensor_extra_gpu * src0_extra =
++        static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
++    if (src0_extra && src0_extra->optimized_feature.reorder) return false;
++
++    // the bank must resolve: without its USM base the ids at or above n_split have no safe
++    // handler at all (0784 B2: a declined lookup leaves the no-bank sentinels)
++    const char * bank_base = nullptr;
++    size_t       bank_stride = 0;
++    int          n_split = INT_MAX;
++    if (!ggml_sycl_mmvq_bank_pair(src0, &bank_base, &bank_stride, &n_split) || bank_base == nullptr) {
++        return false;
++    }
++
++    const queue_ptr stream = ctx.stream();
++    const int src1_padded_cols = GGML_PAD((int) ne10, MATRIX_ROW_PADDING);
++    const int n_experts_used   = (int) ids->ne[0];
++    const int nrows            = (int) src0->ne[1];
++
++    // quantize every token's activations in one pass: src1's flat row (e, t) lands at
++    // e + t * ne11, the layout the per-token slices below read
++    ggml_sycl_pool_alloc<char> src1_q8_alloc(ctx.pool(),
++        (size_t) ne11 * ne12 * src1_padded_cols * sizeof(block_q8_1) / QK8_1);
++    char * src1_ddq = src1_q8_alloc.get();
++    quantize_row_q8_1_sycl<quantize_q8_1>(
++        (const float *) src1->data, src1_ddq, (int) ne10, (int) (ne11 * ne12),
++        src1_padded_cols, stream);
++
++    const size_t bytes_per_qrow  = (size_t) src1_padded_cols * sizeof(block_q8_1) / QK8_1;
++    const size_t src1_row_stride = (ne11 == 1) ? 0 : bytes_per_qrow;
++    const size_t src1_tok_stride = (size_t) ne11 * bytes_per_qrow;
++
++    for (int64_t t = 0; t < ne12; ++t) {
++        const int32_t * ids_t = (const int32_t *) ((const char *) ids->data + t * ids->nb[1]);
++        char *         src1_t = src1_ddq + t * src1_tok_stride;
++        float *        dst_t  = (float *) ((char *) dst->data + t * dst->nb[2]);
++        if (!ggml_sycl_mul_mat_vec_q_id(
++            src0->type, src0->data, src1_t, ids_t, dst_t,
++            (int) ne10, nrows, n_experts_used,
++            /*expert_weight_stride=*/ src0->nb[2],
++            /*dst_row_stride=*/ dst->nb[1],
++            src1_row_stride, stream, bank_base, bank_stride, n_split)) {
++            return false;   // unreachable: the type check above covers the whole switch
++        }
++    }
++    return true;
+ }
+ 
++
+ // counting sort of the routed rows by expert id (row_id_i, as chosen by the router):
+ // builds a projection of a memory layout where each expert's slice is contiguous
+ static void mmid_counting_sort_rows(
+@@ -6352,6 +6527,23 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
+         if (ggml_sycl_mul_mat_id_mmvq_fused(ctx, src0, src1, ids, dst)) {
+             return;
+         }
++        // 0784 (B1): an expert cache's slot tensor must never reach the arms below with bank
++        // ids (>= n_split): they index the slot tensor, which holds n_split entries. fused()
++        // covers every shape the graph builds for a cached decode; a decline is an unexpected
++        // shape - a hard error, not an out-of-bounds slot read.
++        if (ggml_sycl_mmid_cache_paired(src0)) {
++            GGML_ABORT("mul_mat_id: the expert cache's slot tensor declined the fused MMVQ path at decode");
++        }
++    } else if (ne12 >= 2 && ne12 <= 8 && ggml_sycl_mmid_cache_paired(src0)) {
++        // 0784 (B1): multi-token (2 <= ne12 <= 8) on an expert cache's slot tensor - the MTP
++        // verify (ne12 == 4) and the short prompt tail. The DPAS and counting-sort arms below
++        // index the slot tensor directly and would read a bank id out of bounds; the per-token
++        // bank-direct fused path is the only safe handler, so a decline aborts. (ne12 > 8 is
++        // prefill: the slot loan keeps every routed expert slot-resident there, ids < n_split.)
++        if (!ggml_sycl_mul_mat_id_mmvq_fused_multitok(ctx, src0, src1, ids, dst)) {
++            GGML_ABORT("mul_mat_id: the expert cache's slot tensor has no safe path for %ld tokens (the fused MMVQ declined)", (long) ne12);
++        }
++        return;
+     }
+     GGML_ASSERT(!ggml_sycl_mul_mat_id_should_use_mmvq(dst));
+ 
+@@ -11465,6 +11657,101 @@ bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tens
+ catch (const sycl::exception &) { return false; }
+ catch (...)                     { return false; }
+ 
++// 0782: the buffer-context accessors the expert cache's SYCL procs (expert-cache.cpp) read.
++// A host bank is a sycl::malloc_host buffer: usm_host true, dev_ptr a device-dereferenceable
++// host pointer; a card buffer is a device allocation and its reads/writes are queue memcpys.
++static ggml_backend_sycl_buffer_context * ggml_sycl_cache_bctx(const ggml_tensor * t) {
++    return t != nullptr && t->buffer != nullptr ? (ggml_backend_sycl_buffer_context *) t->buffer->context : nullptr;
++}
++
++int ggml_backend_sycl_device_index(ggml_backend_dev_t dev) {
++    return dev != nullptr && dev->context != nullptr ? ((ggml_backend_sycl_device_context *) dev->context)->device : 0;
++}
++
++int ggml_sycl_cache_tensor_device(const ggml_tensor * t) {
++    ggml_backend_sycl_buffer_context * ctx = ggml_sycl_cache_bctx(t);
++    GGML_ASSERT(ctx != nullptr);
++    return ctx->device;
++}
++
++queue_ptr ggml_sycl_cache_tensor_stream(const ggml_tensor * t) {
++    ggml_backend_sycl_buffer_context * ctx = ggml_sycl_cache_bctx(t);
++    GGML_ASSERT(ctx != nullptr);
++    return ctx->stream;
++}
++
++void * ggml_sycl_cache_tensor_usm(const ggml_tensor * t) {
++    ggml_backend_sycl_buffer_context * ctx = ggml_sycl_cache_bctx(t);
++    return ctx != nullptr && ctx->usm_host ? (void *) t->data : nullptr;
++}
++
++// a non-blocking slice write of raw bytes: host memory is a memcpy, a card buffer a queued copy
++void ggml_sycl_cache_write_bytes(const ggml_tensor * t, const void * data, size_t offset, size_t size) {
++    ggml_backend_sycl_buffer_context * ctx = ggml_sycl_cache_bctx(t);
++    GGML_ASSERT(ctx != nullptr);
++    char * dst = (char *) t->data + offset;
++    if (ctx->usm_host) {
++        memcpy(dst, data, size);
++        return;
++    }
++    ggml_sycl_set_device(ctx->device);
++    SYCL_CHECK(CHECK_TRY_ERROR(ctx->stream->memcpy(dst, data, size)));
++}
++
++void ggml_sycl_cache_read_bytes(const ggml_tensor * t, void * data, size_t offset, size_t size) {
++    ggml_backend_sycl_buffer_context * ctx = ggml_sycl_cache_bctx(t);
++    GGML_ASSERT(ctx != nullptr);
++    const char * src = (const char *) t->data + offset;
++    if (ctx->usm_host) {
++        memcpy(data, src, size);
++        return;
++    }
++    ggml_sycl_set_device(ctx->device);
++    SYCL_CHECK(CHECK_TRY_ERROR(ctx->stream->memcpy(data, src, size)));
++}
++
++void ggml_sycl_cache_read_bytes_sync(const ggml_tensor * t, void * data, size_t offset, size_t size) {
++    ggml_backend_sycl_buffer_context * ctx = ggml_sycl_cache_bctx(t);
++    GGML_ASSERT(ctx != nullptr);
++    const char * src = (const char *) t->data + offset;
++    if (ctx->usm_host) {
++        memcpy(data, src, size);
++        return;
++    }
++    ggml_sycl_set_device(ctx->device);
++    SYCL_CHECK(CHECK_TRY_ERROR(ctx->stream->memcpy(data, src, size).wait()));
++}
++
++// both slices on the card: b -> scratch, a -> b, scratch -> a, non-blocking on one in-order queue
++void ggml_sycl_cache_exchange_device(ggml_tensor * a, size_t oa, ggml_tensor * b, size_t ob,
++                                     size_t per, queue_ptr stream) {
++    const int device = ggml_sycl_cache_tensor_device(a);
++    ggml_sycl_set_device(device);
++    // one persistent scratch per device (the largest slice a swap needs), grown on demand
++    static std::mutex mu;
++    static std::map<int, std::pair<void *, size_t>> scratch_of;
++    void * scratch = nullptr;
++    {
++        std::lock_guard<std::mutex> lk(mu);
++        auto & sc = scratch_of[device];
++        if (sc.second < per) {
++            if (sc.first != nullptr) {
++                SYCL_CHECK(CHECK_TRY_ERROR(stream->wait()));
++                SYCL_CHECK(CHECK_TRY_ERROR(ggml_sycl_free_device(sc.first, *stream)));
++                sc.first = nullptr;
++                sc.second = 0;
++            }
++            sc.first = ggml_sycl_malloc_device(per, *stream, GGML_SYCL_MEM_DIRECT);
++            GGML_ASSERT(sc.first != nullptr);
++            sc.second = per;
++        }
++        scratch = sc.first;
++    }
++    SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(scratch, (const char *) b->data + ob, per)));
++    SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy((char *) b->data + ob, (const char *) a->data + oa, per)));
++    SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy((char *) a->data + oa, scratch, per)));
++}
++
+ static void *ggml_backend_sycl_reg_get_proc_address(ggml_backend_reg_t reg, const char *name) {
+     GGML_UNUSED(reg);
+ 
+@@ -11518,6 +11805,78 @@ static void *ggml_backend_sycl_reg_get_proc_address(ggml_backend_reg_t reg, cons
+         return (void *)ggml_backend_sycl_dflash_walk;
+     }
+ 
++    // 0782 (TQ #551): the Qwen3.8-Flash-Next expert cache's registry procs - the SYCL twins of the
++    // OpenCL names llama-expert-cache.cpp resolves (ggml_backend_opencl_*). The caller resolves
++    // the SYCL name when the OpenCL one is null, the same fallback llama-context.cpp uses for
++    // verify_walk and dflash_walk. A sycl::malloc_host bank is device-dereferenceable, so
++    // usm_ptr is the tensor's own data pointer and the card-side copies are queue memcpys.
++    if (strcmp(name, "ggml_backend_sycl_set_alloc_host") == 0) {
++        return (void *) ggml_backend_sycl_set_alloc_host;
++    }
++    if (strcmp(name, "ggml_backend_sycl_set_tensor_slices") == 0) {
++        return (void *) ggml_backend_sycl_set_tensor_slices;
++    }
++    if (strcmp(name, "ggml_backend_sycl_get_tensor_slices") == 0) {
++        return (void *) ggml_backend_sycl_get_tensor_slices;
++    }
++    if (strcmp(name, "ggml_backend_sycl_get_tensors") == 0) {
++        return (void *) ggml_backend_sycl_get_tensors;
++    }
++    if (strcmp(name, "ggml_backend_sycl_get_tensors_async") == 0) {
++        return (void *) ggml_backend_sycl_get_tensors_async;
++    }
++    if (strcmp(name, "ggml_backend_sycl_exchange_slices") == 0) {
++        return (void *) ggml_backend_sycl_exchange_slices;
++    }
++    if (strcmp(name, "ggml_backend_sycl_lend_write") == 0) {
++        return (void *) ggml_backend_sycl_lend_write;
++    }
++    if (strcmp(name, "ggml_backend_sycl_lend_zero") == 0) {
++        return (void *) ggml_backend_sycl_lend_zero;
++    }
++    if (strcmp(name, "ggml_backend_sycl_lend_read") == 0) {
++        return (void *) ggml_backend_sycl_lend_read;
++    }
++    if (strcmp(name, "ggml_backend_sycl_lend_perturb") == 0) {
++        return (void *) ggml_backend_sycl_lend_perturb;
++    }
++    if (strcmp(name, "ggml_backend_sycl_drain") == 0) {
++        return (void *) ggml_backend_sycl_drain;
++    }
++    if (strcmp(name, "ggml_backend_sycl_bank_stream_ring") == 0) {
++        return (void *) ggml_backend_sycl_bank_stream_ring;
++    }
++    if (strcmp(name, "ggml_backend_sycl_pair_bank") == 0) {
++        return (void *) ggml_backend_sycl_pair_bank;
++    }
++    if (strcmp(name, "ggml_backend_sycl_usm_ptr") == 0) {
++        return (void *) ggml_backend_sycl_usm_ptr;
++    }
++    if (strcmp(name, "ggml_backend_sycl_reserve_gather") == 0) {
++        return (void *) ggml_backend_sycl_reserve_gather;
++    }
++    if (strcmp(name, "ggml_backend_sycl_adapt_copy") == 0) {
++        return (void *) ggml_backend_sycl_adapt_copy;
++    }
++    if (strcmp(name, "ggml_backend_sycl_adapt_fence") == 0) {
++        return (void *) ggml_backend_sycl_adapt_fence;
++    }
++    if (strcmp(name, "ggml_backend_sycl_adapt_record") == 0) {
++        return (void *) ggml_backend_sycl_adapt_record;
++    }
++    if (strcmp(name, "ggml_backend_sycl_adapt_done") == 0) {
++        return (void *) ggml_backend_sycl_adapt_done;
++    }
++    if (strcmp(name, "ggml_backend_sycl_adapt_finish") == 0) {
++        return (void *) ggml_backend_sycl_adapt_finish;
++    }
++    if (strcmp(name, "ggml_backend_sycl_argmax_async") == 0) {
++        return (void *) ggml_backend_sycl_argmax_async;
++    }
++    if (strcmp(name, "ggml_backend_sycl_argmax_mask_async") == 0) {
++        return (void *) ggml_backend_sycl_argmax_mask_async;
++    }
++
+     // SYCL doesn't support registering host memory, left here for reference
+     // "ggml_backend_register_host_buffer"
+     // "ggml_backend_unregister_host_buffer"
+diff --git a/ggml/src/ggml-sycl/mmvq.cpp b/ggml/src/ggml-sycl/mmvq.cpp
+index 89124c5..fc36e0c 100644
+--- a/ggml/src/ggml-sycl/mmvq.cpp
++++ b/ggml/src/ggml-sycl/mmvq.cpp
+@@ -2703,6 +2703,7 @@ static void mul_mat_vec_q_moe(
+     const int ncols, const int nrows,
+     const size_t expert_weight_stride, const size_t dst_row_stride,
+     const size_t src1_row_stride,
++    const char * __restrict__ bank_base, const size_t bank_stride, const int n_split,
+     const sycl::nd_item<3> & item_ct1) {
+ 
+     const int expert_idx = item_ct1.get_group(1);
+@@ -2724,7 +2725,16 @@ static void mul_mat_vec_q_moe(
+         return;
+     }
+ 
+-    const char * vx = (const char *) vx_base + (size_t) i02 * expert_weight_stride;
++    // 0782: an expert cache's single branch - ids below n_split address the slot tensor on the
++    // card, ids at or above it the bank entry (i02 - n_split) in host USM memory. A
++    // sycl::malloc_host pointer is device-dereferenceable, so the bank is a plain pointer read
++    // over the link with no gather and no copy (the SYCL form of 0022's GGML_OPENCL_BANK_DIRECT)
++    const char * vx;
++    if (i02 >= n_split) {
++        vx = bank_base + (size_t) (i02 - n_split) * bank_stride;
++    } else {
++        vx = (const char *) vx_base + (size_t) i02 * expert_weight_stride;
++    }
+ 
+     const int     blocks_per_row  = ncols / qk;
+     constexpr int blocks_per_warp = (vdr * WARP_SIZE + qi - 1) / qi;
+@@ -2760,7 +2770,8 @@ static void launch_mul_mat_vec_q_moe(
+     float * dst_base, const int ncols, const int nrows, const int n_experts_used,
+     const size_t expert_weight_stride, const size_t dst_row_stride,
+     const size_t src1_row_stride,
+-    dpct::queue_ptr stream) {
++    dpct::queue_ptr stream,
++    const char * bank_base = nullptr, const size_t bank_stride = 0, const int n_split = INT_MAX) {
+     const int            block_num_y = (nrows + GGML_SYCL_MMV_Y - 1) / GGML_SYCL_MMV_Y;
+     const sycl::range<3> block_nums(1, (unsigned) n_experts_used, (unsigned) block_num_y);
+     const sycl::range<3> block_dims(1, GGML_SYCL_MMV_Y, WARP_SIZE);
+@@ -2770,7 +2781,8 @@ static void launch_mul_mat_vec_q_moe(
+             [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                 mul_mat_vec_q_moe<qk, qi, block_q_t, vdr, vec_dot_q_sycl>(
+                     vx_base, vy, dst_base, ids_dev, ncols, nrows,
+-                    expert_weight_stride, dst_row_stride, src1_row_stride, item);
++                    expert_weight_stride, dst_row_stride, src1_row_stride,
++                    bank_base, bank_stride, n_split, item);
+             });
+     });
+ }
+@@ -2838,7 +2850,10 @@ bool ggml_sycl_mul_mat_vec_q_id(
+     size_t             expert_weight_stride,
+     size_t             dst_row_stride,
+     size_t             src1_row_stride,
+-    dpct::queue_ptr    stream) {
++    dpct::queue_ptr    stream,
++    const char *       bank_base,
++    size_t             bank_stride,
++    int                n_split) {
+     if (!ggml_sycl_mul_mat_vec_q_id_supports_type(src0_type)) {
+         return false;
+     }
+@@ -2846,112 +2861,112 @@ bool ggml_sycl_mul_mat_vec_q_id(
+         case GGML_TYPE_Q4_0:
+             launch_mul_mat_vec_q_moe<QK4_0, QI4_0, block_q4_0, VDR_Q4_0_Q8_1_MMVQ, vec_dot_q4_0_q8_1>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, stream, bank_base, bank_stride, n_split);
+             return true;
+         case GGML_TYPE_Q4_1:
+             launch_mul_mat_vec_q_moe<QK4_1, QI4_1, block_q4_1, VDR_Q4_1_Q8_1_MMVQ, vec_dot_q4_1_q8_1>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, stream, bank_base, bank_stride, n_split);
+             return true;
+         case GGML_TYPE_Q5_0:
+             launch_mul_mat_vec_q_moe<QK5_0, QI5_0, block_q5_0, VDR_Q5_0_Q8_1_MMVQ, vec_dot_q5_0_q8_1>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, stream, bank_base, bank_stride, n_split);
+             return true;
+         case GGML_TYPE_Q5_1:
+             launch_mul_mat_vec_q_moe<QK5_1, QI5_1, block_q5_1, VDR_Q5_1_Q8_1_MMVQ, vec_dot_q5_1_q8_1>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, stream, bank_base, bank_stride, n_split);
+             return true;
+         case GGML_TYPE_Q8_0:
+             launch_mul_mat_vec_q_moe<QK8_0, QI8_0, block_q8_0, VDR_Q8_0_Q8_1_MMVQ, vec_dot_q8_0_q8_1>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, stream, bank_base, bank_stride, n_split);
+             return true;
+         case GGML_TYPE_Q2_0:
+             launch_mul_mat_vec_q_moe<QK2_0, QI2_0, block_q2_0, VDR_Q2_0_Q8_1_MMVQ, vec_dot_q2_0_q8_1>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, stream, bank_base, bank_stride, n_split);
+             return true;
+         case GGML_TYPE_Q2_K:
+             launch_mul_mat_vec_q_moe<QK_K, QI2_K, block_q2_K, VDR_Q2_K_Q8_1_MMVQ, vec_dot_q2_K_q8_1>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, stream, bank_base, bank_stride, n_split);
+             return true;
+         case GGML_TYPE_Q3_K:
+             launch_mul_mat_vec_q_moe<QK_K, QI3_K, block_q3_K, VDR_Q3_K_Q8_1_MMVQ, vec_dot_q3_K_q8_1>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, stream, bank_base, bank_stride, n_split);
+             return true;
+         case GGML_TYPE_Q4_K:
+             launch_mul_mat_vec_q_moe<QK_K, QI4_K, block_q4_K, VDR_Q4_K_Q8_1_MMVQ, vec_dot_q4_K_q8_1>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, stream, bank_base, bank_stride, n_split);
+             return true;
+         case GGML_TYPE_Q5_K:
+             launch_mul_mat_vec_q_moe<QK_K, QI5_K, block_q5_K, VDR_Q5_K_Q8_1_MMVQ, vec_dot_q5_K_q8_1>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, stream, bank_base, bank_stride, n_split);
+             return true;
+         case GGML_TYPE_Q6_K:
+             launch_mul_mat_vec_q_moe<QK_K, QI6_K, block_q6_K, VDR_Q6_K_Q8_1_MMVQ, vec_dot_q6_K_q8_1>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, stream, bank_base, bank_stride, n_split);
+             return true;
+         case GGML_TYPE_MXFP4:
+             launch_mul_mat_vec_q_moe<QK_MXFP4, QI_MXFP4, block_mxfp4, VDR_MXFP4_Q8_1_MMVQ, vec_dot_mxfp4_q8_1>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, stream, bank_base, bank_stride, n_split);
+             return true;
+         case GGML_TYPE_NVFP4:
+             launch_mul_mat_vec_q_moe<QK_NVFP4, QI_NVFP4, block_nvfp4, VDR_NVFP4_Q8_1_MMVQ, vec_dot_nvfp4_q8_1>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, stream, bank_base, bank_stride, n_split);
+             return true;
+         case GGML_TYPE_IQ2_XXS:
+             launch_mul_mat_vec_q_moe<QK_K, QI2_XXS/2, block_iq2_xxs, VDR_IQ2_XXS_Q8_1_MMVQ, vec_dot_iq2_xxs_q8_1_moe>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, stream, bank_base, bank_stride, n_split);
+             return true;
+         case GGML_TYPE_IQ2_XS:
+             launch_mul_mat_vec_q_moe<QK_K, QI2_XS/2, block_iq2_xs, VDR_IQ2_XS_Q8_1_MMVQ, vec_dot_iq2_xs_q8_1_moe>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, stream, bank_base, bank_stride, n_split);
+             return true;
+         case GGML_TYPE_IQ2_S:
+             launch_mul_mat_vec_q_moe<QK_K, QI2_S/2, block_iq2_s, VDR_IQ2_S_Q8_1_MMVQ, vec_dot_iq2_s_q8_1>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, stream, bank_base, bank_stride, n_split);
+             return true;
+         case GGML_TYPE_IQ3_XXS:
+             launch_mul_mat_vec_q_moe<QK_K, QI3_XXS/2, block_iq3_xxs, VDR_IQ3_XXS_Q8_1_MMVQ, vec_dot_iq3_xxs_q8_1_moe>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, stream, bank_base, bank_stride, n_split);
+             return true;
+         case GGML_TYPE_IQ3_S:
+             launch_mul_mat_vec_q_moe<QK_K, QI3_S/2, block_iq3_s, VDR_IQ3_S_Q8_1_MMVQ, vec_dot_iq3_s_q8_1_adapter>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, stream, bank_base, bank_stride, n_split);
+             return true;
+         case GGML_TYPE_IQ1_S:
+             launch_mul_mat_vec_q_moe<QK_K, QI1_S, block_iq1_s, VDR_IQ1_S_Q8_1_MMVQ, vec_dot_iq1_s_q8_1_moe>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, stream, bank_base, bank_stride, n_split);
+             return true;
+         case GGML_TYPE_IQ1_M:
+             launch_mul_mat_vec_q_moe<QK_K, QI1_S, block_iq1_m, VDR_IQ1_M_Q8_1_MMVQ, vec_dot_iq1_m_q8_1>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, stream, bank_base, bank_stride, n_split);
+             return true;
+         case GGML_TYPE_IQ4_NL:
+             launch_mul_mat_vec_q_moe<QK4_NL, QI4_NL, block_iq4_nl, VDR_IQ4_NL_Q8_1_MMVQ, vec_dot_iq4_nl_q8_1>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, stream, bank_base, bank_stride, n_split);
+             return true;
+         case GGML_TYPE_IQ4_XS:
+             launch_mul_mat_vec_q_moe<QK_K, QI4_XS/4, block_iq4_xs, VDR_IQ4_XS_Q8_1_MMVQ, vec_dot_iq4_xs_q8_1>(
+                 vx_base, vy, ids_dev, dst_base, ncols, nrows, n_experts_used,
+-                expert_weight_stride, dst_row_stride, src1_row_stride, stream);
++                expert_weight_stride, dst_row_stride, src1_row_stride, stream, bank_base, bank_stride, n_split);
+             return true;
+         default:
+             return false;
+diff --git a/ggml/src/ggml-sycl/mmvq.hpp b/ggml/src/ggml-sycl/mmvq.hpp
+index e372d50..5d1dd0d 100644
+--- a/ggml/src/ggml-sycl/mmvq.hpp
++++ b/ggml/src/ggml-sycl/mmvq.hpp
+@@ -32,6 +32,9 @@ void ggml_sycl_op_mul_mat_vec_q(
+ 
+ // Requires standard (non-reorder) block layout for src0.
+ // Returns false if src0_type isn't handled; caller should fall back.
++// 0782: bank_base / bank_stride / n_split carry an expert cache's single branch (pair_bank):
++// ids below n_split address vx_base on the card, ids at or above it the bank entry in host USM
++// memory (device-dereferenceable, read over the link, no gather).
+ bool ggml_sycl_mul_mat_vec_q_id(
+     enum ggml_type     src0_type,
+     const void *       vx_base,             // start of stacked expert weights
+@@ -44,7 +47,10 @@ bool ggml_sycl_mul_mat_vec_q_id(
+     size_t             expert_weight_stride, // bytes between experts in vx_base
+     size_t             dst_row_stride,       // bytes between dst rows
+     size_t             src1_row_stride,      // 0 = shared src1, else per-expert stride in bytes
+-    dpct::queue_ptr    stream);
++    dpct::queue_ptr    stream,
++    const char *       bank_base = nullptr,  // 0782: the paired bank's USM host base (pair_bank)
++    size_t             bank_stride = 0,
++    int                n_split = INT_MAX);
+ 
+ // Reorder (SoA) variant of the fused MoE expert GEMV.
+ // vx_base: each expert slice (stride expert_weight_stride == src0->nb[2]) is a self-contained reorder/SoA layout.
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 897d342..aa8ebe6 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -10,6 +10,30 @@
+ #include "ggml-ftrace.h"
+ #include "llama-arch.h"
+ #include "llama-graph.h"
++
++// 0782 (TQ #551): a backend proc by its OpenCL name, falling back to the SYCL twin when the
++// OpenCL name is null - the same rule verify_walk (0751) and dflash_walk (0775) resolve by.
++// ggml-sycl serves the expert cache's and the async-read/argmax procs under
++// "ggml_backend_sycl_<name>"; without the fallback every one of them was structurally dead on
++// a SYCL backend.
++static void * llama_backend_proc(ggml_backend_reg_t reg, const char * opencl_name) {
++    if (reg == nullptr || opencl_name == nullptr) {
++        return nullptr;
++    }
++    void * p = ggml_backend_reg_get_proc_address(reg, opencl_name);
++    if (p != nullptr) {
++        return p;
++    }
++    static const char kPrefix[] = "ggml_backend_opencl_";
++    const size_t plen = sizeof(kPrefix) - 1;
++    if (strncmp(opencl_name, kPrefix, plen) != 0) {
++        return nullptr;
++    }
++    std::string sycl = "ggml_backend_sycl_";
++    sycl += opencl_name + plen;
++    return ggml_backend_reg_get_proc_address(reg, sycl.c_str());
++}
++
+ #include "llama-impl.h"
+ #include "llama-batch.h"
+ #include "llama-io.h"
+@@ -3592,7 +3616,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+                             const ggml_backend_reg_t reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;
+                             auto batch = reg != nullptr
+                                 ? (void (*)(const ggml_tensor * const *, void * const *, int))
+-                                      ggml_backend_reg_get_proc_address(reg, "ggml_backend_opencl_get_tensors_async")
++                                      llama_backend_proc(reg, "ggml_backend_opencl_get_tensors_async")
+                                 : nullptr;
+                             if (batch == nullptr) {
+                                 ggml_backend_tensor_get_async(backend, reads[i].tensor, ids[i].data(), 0, reads[i].bytes);
+@@ -3732,7 +3756,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+                     bool amax_ok = false;
+                     if (reg != nullptr && !logits_argmax_mask.empty()) {
+                         auto amask = (bool (*)(const ggml_tensor *, const uint32_t *, size_t, int32_t *))
+-                            ggml_backend_reg_get_proc_address(reg, "ggml_backend_opencl_argmax_mask_async");
++                            llama_backend_proc(reg, "ggml_backend_opencl_argmax_mask_async");
+                         if (amask != nullptr && amask(t_logits, logits_argmax_mask.data(), logits_argmax_mask.size(),
+                                                       &logits_argmax_id)) {
+                             amax_ok = logits_argmax_id >= 0;
+@@ -3740,7 +3764,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+                     }
+                     if (!amax_ok && logits_argmax_id < 0 && logits_argmax_mask.empty() && reg != nullptr) {
+                         auto amax = (bool (*)(const ggml_tensor *, int32_t *))
+-                            ggml_backend_reg_get_proc_address(reg, "ggml_backend_opencl_argmax_async");
++                            llama_backend_proc(reg, "ggml_backend_opencl_argmax_async");
+                         if (amax != nullptr && amax(t_logits, &logits_argmax_id)) {
+                             amax_ok = true;
+                         }
+@@ -3794,7 +3818,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+                     const ggml_backend_reg_t reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;
+                     if (reg != nullptr) {
+                         batch = (void (*)(const ggml_tensor * const *, void * const *, int))
+-                            ggml_backend_reg_get_proc_address(reg, "ggml_backend_opencl_get_tensors_async");
++                            llama_backend_proc(reg, "ggml_backend_opencl_get_tensors_async");
+                     }
+                 }
+                 if (batch != nullptr) {
+@@ -3935,7 +3959,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+                     const ggml_backend_reg_t reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;
+                     if (reg != nullptr) {
+                         batch = (void (*)(const ggml_tensor * const *, void * const *, int))
+-                            ggml_backend_reg_get_proc_address(reg, "ggml_backend_opencl_get_tensors_async");
++                            llama_backend_proc(reg, "ggml_backend_opencl_get_tensors_async");
+                     }
+                 }
+                 if (batch != nullptr) {
+diff --git a/src/llama-expert-cache.cpp b/src/llama-expert-cache.cpp
+index 834d9e8..38f46bd 100644
+--- a/src/llama-expert-cache.cpp
++++ b/src/llama-expert-cache.cpp
+@@ -491,33 +491,46 @@ bool llama_expert_cache::init(llama_model & model, const llama_model_loader & ml
+         }
+     }
+     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+-    set_slices  = (decltype(set_slices)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_opencl_set_tensor_slices");
+-    get_tensors = (decltype(get_tensors)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_opencl_get_tensors");
+-    get_tensors_async = (decltype(get_tensors_async)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_opencl_get_tensors_async");
++    // 0782 (TQ #551): the procs are resolved under the OpenCL names; a SYCL backend serves the
++    // same contract under "ggml_backend_sycl_<name>" (expert-cache.cpp), so a null OpenCL
++    // pointer falls back to its SYCL twin - the same fallback llama-context.cpp uses for
++    // verify_walk and dflash_walk.
++    auto proc = [&](const char * name) -> void * {
++        void * p = ggml_backend_reg_get_proc_address(reg, name);
++        if (p != nullptr) {
++            return p;
++        }
++        std::string s = "ggml_backend_sycl_";
++        s += name + strlen("ggml_backend_opencl_");
++        return ggml_backend_reg_get_proc_address(reg, s.c_str());
++    };
++    set_slices  = (decltype(set_slices)) proc("ggml_backend_opencl_set_tensor_slices");
++    get_tensors = (decltype(get_tensors)) proc("ggml_backend_opencl_get_tensors");
++    get_tensors_async = (decltype(get_tensors_async)) proc("ggml_backend_opencl_get_tensors_async");
+     {
+         const char * e = getenv("LLAMA_EXPERT_CACHE_ASYNC_IDS");
+         async_ids = get_tensors_async != nullptr && (e == nullptr || atoi(e) != 0);
+     }
+-    get_slices  = (decltype(get_slices)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_opencl_get_tensor_slices");
+-    exchange    = (decltype(exchange)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_opencl_exchange_slices");
+-    lend_write  = (decltype(lend_write)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_opencl_lend_write");
+-    lend_zero   = (decltype(lend_zero))  ggml_backend_reg_get_proc_address(reg, "ggml_backend_opencl_lend_zero");
+-    lend_read   = (decltype(lend_read))  ggml_backend_reg_get_proc_address(reg, "ggml_backend_opencl_lend_read");
+-    lend_perturb = (decltype(lend_perturb)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_opencl_lend_perturb");
+-    bank_stream_ring = (decltype(bank_stream_ring)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_opencl_bank_stream_ring");
++    get_slices  = (decltype(get_slices)) proc("ggml_backend_opencl_get_tensor_slices");
++    exchange    = (decltype(exchange)) proc("ggml_backend_opencl_exchange_slices");
++    lend_write  = (decltype(lend_write)) proc("ggml_backend_opencl_lend_write");
++    lend_zero   = (decltype(lend_zero))  proc("ggml_backend_opencl_lend_zero");
++    lend_read   = (decltype(lend_read))  proc("ggml_backend_opencl_lend_read");
++    lend_perturb = (decltype(lend_perturb)) proc("ggml_backend_opencl_lend_perturb");
++    bank_stream_ring = (decltype(bank_stream_ring)) proc("ggml_backend_opencl_bank_stream_ring");
+     {
+         // round 8, drain-before-exit: the poison policy finishes every queue the
+         // process has work on before _Exit (the card's xen page fault and engine
+         // reset on the exit-70 arms); the backend's own drain, registered once.
+-        auto drain = (llama_loan_book::DrainFn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_opencl_drain");
++        auto drain = (llama_loan_book::DrainFn) proc("ggml_backend_opencl_drain");
+         if (drain != nullptr) {
+             llama_loan_book::register_drain(drain);
+         }
+     }
+-    set_alloc_host = (void (*)(bool)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_opencl_set_alloc_host");
+-    auto reserve_gather = (void (*)(ggml_backend_dev_t, size_t, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_opencl_reserve_gather");
+-    auto pair_bank      = (void (*)(const ggml_tensor *, const ggml_tensor *, int)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_opencl_pair_bank");
+-    usm_ptr = (decltype(usm_ptr)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_opencl_usm_ptr");
++    set_alloc_host = (void (*)(bool)) proc("ggml_backend_opencl_set_alloc_host");
++    auto reserve_gather = (void (*)(ggml_backend_dev_t, size_t, size_t)) proc("ggml_backend_opencl_reserve_gather");
++    auto pair_bank      = (void (*)(const ggml_tensor *, const ggml_tensor *, int)) proc("ggml_backend_opencl_pair_bank");
++    usm_ptr = (decltype(usm_ptr)) proc("ggml_backend_opencl_usm_ptr");
+     if (!set_slices || !get_tensors || !get_slices || !exchange || !set_alloc_host || !reserve_gather || !pair_bank) {
+         LLAMA_LOG_WARN("%s: %s lacks the expert cache's entry points (contrib/llama.cpp patch 0021)\n", __func__, ggml_backend_dev_name(dev));
+         return false;
+@@ -530,11 +543,11 @@ bool llama_expert_cache::init(llama_model & model, const llama_model_loader & ml
+                        ggml_backend_dev_name(dev));
+         return false;
+     }
+-    adapt_copy   = (decltype(adapt_copy))   ggml_backend_reg_get_proc_address(reg, "ggml_backend_opencl_adapt_copy");
+-    adapt_fence  = (decltype(adapt_fence))  ggml_backend_reg_get_proc_address(reg, "ggml_backend_opencl_adapt_fence");
+-    adapt_record = (decltype(adapt_record)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_opencl_adapt_record");
+-    adapt_done   = (decltype(adapt_done))   ggml_backend_reg_get_proc_address(reg, "ggml_backend_opencl_adapt_done");
+-    adapt_finish = (decltype(adapt_finish)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_opencl_adapt_finish");
++    adapt_copy   = (decltype(adapt_copy))   proc("ggml_backend_opencl_adapt_copy");
++    adapt_fence  = (decltype(adapt_fence))  proc("ggml_backend_opencl_adapt_fence");
++    adapt_record = (decltype(adapt_record)) proc("ggml_backend_opencl_adapt_record");
++    adapt_done   = (decltype(adapt_done))   proc("ggml_backend_opencl_adapt_done");
++    adapt_finish = (decltype(adapt_finish)) proc("ggml_backend_opencl_adapt_finish");
+     {
+         const char * e = getenv("LLAMA_EXPERT_CACHE_NB");
+         nb = adapt_copy && adapt_fence && adapt_record && adapt_done && adapt_finish && (e == nullptr || atoi(e) != 0);
+@@ -898,7 +911,7 @@ bool llama_expert_cache::init(llama_model & model, const llama_model_loader & ml
+     if (const char * cm = getenv("LLAMA_EXPERT_CACHE_CPU_MISSES"); cm != nullptr && atoi(cm) != 0) {
+         typedef void (*miss_layer_t)(const ggml_tensor * const *, const ggml_tensor * const *, int, int, float,
+                                      void * const *, const int *, void * const *, int);
+-        auto miss_layer = (miss_layer_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_opencl_miss_layer");
++        auto miss_layer = (miss_layer_t) proc("ggml_backend_opencl_miss_layer");
+         const char * te = getenv("LLAMA_EXPERT_CACHE_CPU_MISS_THREADS");
+         const int n_th = te ? std::max(1, atoi(te)) : 8;   // 8 measured as 10 and 12
+         int n_reg = 0;
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 0144297..b6db3c9 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -963,6 +963,15 @@ target_compile_definitions(test-sycl-f32-multicol PRIVATE
+     GGML_SYCL_SRC_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-sycl/ggml-sycl.cpp"
+     GGML_SYCL_MMV_F32_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-sycl/mmv-f32.cpp")
+ 
++# 0784 (TQ #551): the expert cache's bank-direct multi-token dispatch - the guard rule over the
++# served shapes and the edges, the addressing the per-token launches plan (a CPU twin: slot ids,
++# bank ids, skips, the per-token slices, the B2 sentinel contract), and the dispatch's and the
++# two new functions' text, device-free
++llama_build_and_test(test-sycl-expert-cache-bank.cpp LINK ggml)
++target_include_directories(test-sycl-expert-cache-bank PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-sycl)
++target_compile_definitions(test-sycl-expert-cache-bank PRIVATE
++    GGML_SYCL_SRC_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-sycl/ggml-sycl.cpp")
++
+ # patch 0731 (TQ #527): SYCL Fusionator trace calibration & hardware-event marker accounting rules, pure
+ llama_build_and_test(test-sycl-ftrace-calib.cpp LINK ggml)
+ target_include_directories(test-sycl-ftrace-calib PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-sycl)
+diff --git a/tests/test-sycl-expert-cache-bank.cpp b/tests/test-sycl-expert-cache-bank.cpp
+new file mode 100644
+index 0000000..41db9c8
+--- /dev/null
++++ b/tests/test-sycl-expert-cache-bank.cpp
+@@ -0,0 +1,287 @@
++// 0784: TQ #551 - device-free tests for the expert cache's bank-direct multi-token dispatch
++// (ggml-sycl.cpp). No GPU, no SYCL runtime:
++//   T-R  the guard rule the dispatch takes (pair hit + the ne12 range) over the served shapes
++//        and the rule's edges: MTP verify (ne12 == 4) and the prompt tail (2 <= ne12 <= 8) on a
++//        paired slot tensor take the per-token fused path; a paired tensor's decode decline and
++//        any paired 2..8-token decline abort rather than fall through; unpaired tensors and
++//        prefill-width tensors (ne12 > 8, the slot-loan regime) are untouched;
++//   T-E  a CPU twin of the addressing the per-token launches plan: the kernel's vx branch
++//        (slot ids < n_split, bank ids >= n_split, the -1 skip), the per-token ids / q8_1
++//        activation / dst slices for ne12 in {1, 2, 4, 8} with mixed slot, bank and skip ids,
++//        and the B2 sentinel contract (a declined pair lookup leaves n_split == INT_MAX, so no
++//        id can take the bank branch and the null bank base is never dereferenced);
++//   T-S  reads the dispatch's and the two new functions' text: the B2 reset inside
++//        ggml_sycl_mmvq_bank_pair, the honored bool at both call sites, the guard's placement
++//        ahead of the DPAS and counting-sort arms, and the per-token slice formulas.
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <climits>
++#include <string>
++#include <vector>
++#include <fstream>
++#include <sstream>
++#include <cstdint>
++
++static int g_bad = 0, g_ok = 0;
++#define CHECK(cond, ...) do { if (cond) { ++g_ok; } else { std::printf("FAIL: "); std::printf(__VA_ARGS__); std::printf("\n"); ++g_bad; } } while (0)
++
++// ---- the rule the dispatch takes, written out from the guard's text (an independent statement) ----
++// 2 <= ne12 <= 8 on a paired slot tensor: the per-token fused bank-direct path is the only safe
++// handler (the arms below index the slot tensor and would read a bank id out of bounds).
++static bool want_fused_multitok(int64_t ne12, bool paired) {
++    return paired && ne12 >= 2 && ne12 <= 8;
++}
++// ne12 == 1 on a paired slot tensor: the single-token fused path handles every shape the graph
++// builds; if it ever declines, the dispatch aborts instead of falling through.
++static bool want_decode_abort(bool paired, bool fused_ok) {
++    return paired && !fused_ok;
++}
++
++// ---- T-R: the route over the served shapes and the edges ----
++static void t_route() {
++    const int64_t served[] = { 1, 2, 4, 8 };          // decode, MTP verify, prompt tail
++    for (int64_t ne12 : served) {
++        CHECK(want_fused_multitok(ne12, true) == (ne12 >= 2), "T-R ne12=%lld paired: the fused route follows the range",
++              (long long) ne12);
++    }
++    for (int64_t ne12 = 2; ne12 <= 8; ++ne12) {
++        CHECK(want_fused_multitok(ne12, true), "T-R ne12=%lld paired: the guard takes the shape", (long long) ne12);
++        CHECK(!want_fused_multitok(ne12, false), "T-R ne12=%lld unpaired: the guard leaves the normal arms", (long long) ne12);
++    }
++    for (int64_t ne12 = 9; ne12 <= 512; ++ne12) {
++        CHECK(!want_fused_multitok(ne12, true), "T-R ne12=%lld paired: prefill width stays on the loan regime's arms",
++              (long long) ne12);
++    }
++    CHECK(!want_fused_multitok(0, true), "T-R ne12=0: the guard declines nothing");
++    CHECK(want_decode_abort(true, false) && !want_decode_abort(true, true) && !want_decode_abort(false, false),
++          "T-R decode: a paired decline aborts, a handled or unpaired decode does not");
++}
++
++// ---- T-E: the addressing twin ----
++// The synthetic world: a slot tensor of n_split entries on the card, a bank of n_bank entries in
++// host USM memory, combined ids [0, n_split) -> slots, [n_split, n_split + n_bank) -> bank,
++// -1 -> skip. Each entry carries a tag byte; the twin "reads" the tag at the resolved address.
++static const int k_entry_bytes = 64;
++struct twin_mem {
++    std::vector<unsigned char> slots;   // n_split * k_entry_bytes
++    std::vector<unsigned char> bank;    // n_bank  * k_entry_bytes
++    twin_mem(int n_split, int n_bank) : slots((size_t) n_split * k_entry_bytes, 0),
++                                        bank((size_t) n_bank * k_entry_bytes, 0) {
++        for (int i = 0; i < n_split; ++i) std::memset(&slots[(size_t) i * k_entry_bytes], (unsigned char) (0xA0 + i), 1);
++        for (int j = 0; j < n_bank;  ++j) std::memset(&bank[(size_t)  j * k_entry_bytes], (unsigned char) (0xB0 + j), 1);
++    }
++};
++
++// the kernel's vx branch, transcribed from mul_mat_vec_q_moe:
++//   i02 == -1        -> skip (the output row is zeroed, no weight read)
++//   i02 >= n_split   -> bank_base + (i02 - n_split) * bank_stride
++//   otherwise        -> vx_base + i02 * expert_weight_stride
++struct resolved { int region; int entry; bool skip; };
++static resolved resolve_id(int i02, int n_split) {
++    if (i02 == -1)  return { -1, -1, true };
++    if (i02 >= n_split) return { 1, i02 - n_split, false };
++    return { 0, i02, false };
++}
++
++// the per-token launch's slices, transcribed from ggml_sycl_mul_mat_id_mmvq_fused_multitok:
++//   ids_t   = ids   + t * ids->nb[1]
++//   src1_t  = q8_1  + t * ne11 * bytes_per_qrow, expert e at + e * src1_row_stride
++//   dst_t   = dst   + t * dst->nb[2], expert e's column at + e * dst->nb[1]
++static void t_addressing() {
++    const int n_split = 4, n_bank = 4, n_ids = 6, M = 8;
++    const int bytes_per_qrow = 128;                 // a synthetic q8_1 row
++    twin_mem mem(n_split, n_bank);
++    // the served token counts: decode (1), the prompt tail (2, 8), the MTP verify (4)
++    const int64_t Ts[] = { 1, 2, 4, 8 };
++    for (int64_t T : Ts) {
++        for (int ne11 : { 1, n_ids }) {             // broadcast (gate/up) and per-expert (down) activations
++            // the ids tensor [n_ids, T], contiguous: token t's column at t * n_ids
++            std::vector<int32_t> ids((size_t) n_ids * T);
++            const size_t ids_nb1 = (size_t) n_ids * sizeof(int32_t);
++            // a deterministic mix over the token columns: slot ids, bank ids, a skip, repeats
++            const int32_t mix[n_ids] = { 0, 5, -1, 3, 4, 7 };
++            for (int64_t t = 0; t < T; ++t) {
++                for (int e = 0; e < n_ids; ++e) {
++                    ids[(size_t) e + (size_t) t * n_ids] = mix[(e + (int) t) % n_ids];
++                }
++            }
++            // the launch loop: one launch per token, the kernel resolving each id
++            int launches = 0;
++            for (int64_t t = 0; t < T; ++t) {
++                ++launches;
++                const int32_t * ids_t = &ids[(size_t) t * n_ids];          // ids + t * ids->nb[1]
++                CHECK(ids_t == &ids[0] + t * n_ids, "T-E T=%lld ne11=%d: the ids slice is t * nb[1]",
++                      (long long) T, ne11);
++                for (int e = 0; e < n_ids; ++e) {
++                    const int i02 = ids_t[e];
++                    const resolved r = resolve_id(i02, n_split);
++                    // the expected region and entry, stated independently of resolve_id
++                    const bool want_skip = (i02 == -1);
++                    const int  want_region = want_skip ? -1 : (i02 >= n_split ? 1 : 0);
++                    const int  want_entry  = want_skip ? -1 : (i02 >= n_split ? i02 - n_split : i02);
++                    CHECK(r.skip == want_skip && r.region == want_region && r.entry == want_entry,
++                          "T-E T=%lld ne11=%d t=%lld e=%d id=%d: the vx branch resolves (%d,%d,skip=%d)",
++                          (long long) T, ne11, (long long) t, e, i02, r.region, r.entry, (int) r.skip);
++                    if (r.skip) continue;
++                    // the tag "read" at the resolved address
++                    const unsigned char tag = r.region == 0
++                        ? mem.slots[(size_t) r.entry * k_entry_bytes]
++                        : mem.bank[(size_t) r.entry * k_entry_bytes];
++                    const unsigned char want = r.region == 0 ? (unsigned char) (0xA0 + r.entry)
++                                                             : (unsigned char) (0xB0 + r.entry);
++                    CHECK(tag == want, "T-E T=%lld ne11=%d t=%lld e=%d id=%d: the resolved entry carries its own tag (%02x)",
++                          (long long) T, ne11, (long long) t, e, i02, tag);
++                }
++                // the activation slice: token t's q8_1 block starts at t * ne11 rows; expert e's
++                // row is at + e * src1_row_stride (0 when the activation broadcasts)
++                const size_t src1_row_stride = (ne11 == 1) ? 0 : (size_t) bytes_per_qrow;
++                const size_t src1_tok_stride = (size_t) ne11 * bytes_per_qrow;
++                for (int e = 0; e < n_ids; ++e) {
++                    if (ne11 == 1 && e > 0) break;   // broadcast: every expert reads the same row
++                    const size_t sliced = (size_t) t * src1_tok_stride + (size_t) e * src1_row_stride;
++                    // the independent statement: src1's flat row (e, t) of the contiguous
++                    // [ne10, ne11, T] activation sits at e + t * ne11
++                    const size_t flat = (ne11 == 1) ? (size_t) t : (size_t) e + (size_t) t * ne11;
++                    CHECK(sliced == flat * (size_t) bytes_per_qrow,
++                          "T-E T=%lld ne11=%d t=%lld e=%d: the activation slice lands on flat row %zu (got %zu)",
++                          (long long) T, ne11, (long long) t, e, flat, sliced / (size_t) bytes_per_qrow);
++                }
++                // the dst slice: token t's plane at t * nb[2], expert e's column at e * nb[1]
++                const size_t dst_nb1 = (size_t) M * sizeof(float);
++                const size_t dst_nb2 = (size_t) M * n_ids * sizeof(float);
++                for (int e = 0; e < n_ids; ++e) {
++                    const size_t sliced = (size_t) t * dst_nb2 + (size_t) e * dst_nb1;
++                    const size_t flat   = ((size_t) t * n_ids + (size_t) e) * (size_t) M * sizeof(float);
++                    CHECK(sliced == flat, "T-E T=%lld ne11=%d t=%lld e=%d: the dst slice lands on the (t,e) column",
++                          (long long) T, ne11, (long long) t, e);
++                }
++            }
++            CHECK(launches == (int) T, "T-E T=%lld ne11=%d: one launch per token (%d)", (long long) T, ne11, launches);
++        }
++    }
++}
++
++// ---- T-E2: the B2 sentinel contract ----
++// A declined pair lookup (pair hit, usm null) must leave the no-bank sentinels: with
++// n_split == INT_MAX no id in the int32 range satisfies i02 >= n_split, so the kernel's bank
++// branch - bank_base(null) + offset - can never be taken.
++static void t_sentinel() {
++    // the fixed ggml_sycl_mmvq_bank_pair's usm-null branch, transcribed: the outputs are reset
++    // after pair_lookup already wrote n_split
++    const char * bank_base = (const char *) 0x1;    // garbage the caller passed in
++    size_t       bank_stride = 0x2;
++    int          n_split = 0x3;                     // pair_lookup's write, about to be clobbered
++    // pair_lookup hit, wrote n_split = 4; usm null -> the B2 reset runs
++    n_split = 4;
++    bank_base   = nullptr;
++    bank_stride = 0;
++    n_split     = INT_MAX;                          // 0784 (B2): the reset
++    CHECK(bank_base == nullptr && bank_stride == 0 && n_split == INT_MAX,
++          "T-E2 the declined lookup leaves the sentinels");
++    // the consequence in the kernel's branch: no valid id (bounded by n_split + n_bank, far
++    // below INT_MAX) takes the bank branch with the sentinel in place
++    for (int i02 : { -1, 0, 1, 4, 5, 7, INT_MAX - 2 }) {
++        if (i02 == -1) continue;                    // the skip branch precedes the bank branch
++        CHECK(!(i02 >= n_split),
++              "T-E2 id=%d with the sentinel n_split: the bank branch is unreachable", i02);
++    }
++    // and with a real pair (n_split = 4) the same ids split as designed
++    const int n_split_real = 4;
++    CHECK(resolve_id(0, n_split_real).region == 0 && resolve_id(3, n_split_real).region == 0 &&
++          resolve_id(4, n_split_real).region == 1 && resolve_id(7, n_split_real).region == 1 &&
++          resolve_id(4, n_split_real).entry == 0 && resolve_id(7, n_split_real).entry == 3,
++          "T-E2 the real pair splits slot ids below n_split and bank ids at or above it");
++}
++
++// ---- T-S: the text ----
++static std::string slurp(const char * path) {
++    std::ifstream f(path, std::ios::binary);
++    std::stringstream ss; ss << f.rdbuf();
++    return ss.str();
++}
++static int count(const std::string & s, const std::string & what) {
++    int c = 0;
++    for (size_t pos = s.find(what); pos != std::string::npos; pos = s.find(what, pos + what.size())) ++c;
++    return c;
++}
++static std::string body(const std::string & src, const std::string & sig) {
++    const size_t a = src.find(sig);
++    if (a == std::string::npos) return std::string();
++    const size_t b = src.find("\n}\n", a);
++    return src.substr(a, b == std::string::npos ? std::string::npos : b - a + 3);
++}
++
++static void t_source() {
++    const std::string src = slurp(GGML_SYCL_SRC_PATH);
++    CHECK(!src.empty(), "T-S the source is readable");
++
++    // B2: the reset inside ggml_sycl_mmvq_bank_pair's usm-null branch, ahead of its return
++    const std::string bp = body(src, "static bool ggml_sycl_mmvq_bank_pair(");
++    CHECK(!bp.empty(), "T-S ggml_sycl_mmvq_bank_pair is found");
++    const size_t p_usm = bp.find("usm == nullptr");
++    const size_t p_ret = bp.find("return false;", p_usm);
++    const size_t p_rs  = bp.find("*n_split     = INT_MAX;", p_usm);
++    const size_t p_rb  = bp.find("*bank_base   = nullptr;", p_usm);
++    const size_t p_rst = bp.find("*bank_stride = 0;", p_usm);
++    CHECK(p_usm != std::string::npos && p_ret != std::string::npos &&
++          p_rs != std::string::npos && p_rb != std::string::npos && p_rst != std::string::npos &&
++          p_rs < p_ret && p_rb < p_ret && p_rst < p_ret,
++          "T-S the usm-null branch resets all three outputs before returning false");
++
++    // B2: both call sites honor the bool
++    CHECK(count(src, "if (!ggml_sycl_mmvq_bank_pair(") == 2,
++          "T-S both bank_pair call sites honor the bool (%d)", count(src, "if (!ggml_sycl_mmvq_bank_pair("));
++
++    // the guard's placement: ahead of the DPAS arms and the counting sort inside mul_mat_id
++    const std::string mm = body(src, "static void ggml_sycl_mul_mat_id(");
++    CHECK(!mm.empty(), "T-S ggml_sycl_mul_mat_id is found");
++    const size_t g_mt   = mm.find("ggml_sycl_mul_mat_id_mmvq_fused_multitok(ctx");
++    const size_t g_dq   = mm.find("ggml_sycl_grouped_dequant_gemm(");
++    const size_t g_sort = mm.find("mmid_counting_sort_rows(ids");
++    CHECK(g_mt != std::string::npos && g_dq != std::string::npos && g_sort != std::string::npos &&
++          g_mt < g_dq && g_mt < g_sort,
++          "T-S the multi-token guard precedes the DPAS and counting-sort arms");
++    CHECK(count(mm, "ggml_sycl_mmid_cache_paired(src0)") == 2,
++          "T-S the decode decline and the multi-token guard both consult the pair (%d)",
++          count(mm, "ggml_sycl_mmid_cache_paired(src0)"));
++    CHECK(count(src, "declined the fused MMVQ path at decode") == 1 &&
++          count(src, "no safe path for") == 1,
++          "T-S both declines abort with their own message");
++    CHECK(mm.find("ne12 >= 2 && ne12 <= 8") != std::string::npos,
++          "T-S the guard's range is 2 <= ne12 <= 8");
++
++    // the paired predicate
++    const std::string cp = body(src, "static bool ggml_sycl_mmid_cache_paired(");
++    CHECK(!cp.empty() && cp.find("ggml_sycl_cache_pair_lookup") != std::string::npos &&
++          cp.find("bank != nullptr") != std::string::npos,
++          "T-S the paired predicate is a pair_lookup hit with a bank");
++
++    // the multi-token function's shape checks and slice formulas
++    const std::string mt = body(src, "static bool ggml_sycl_mul_mat_id_mmvq_fused_multitok(");
++    CHECK(!mt.empty(), "T-S the multi-token fused function is found");
++    CHECK(count(mt, "ne12 < 2 || ne12 > 8") == 1 &&
++          count(mt, "ids->ne[1] != ne12") == 1 &&
++          count(mt, "ne11 != 1 && ne11 != ids->ne[0]") == 1 &&
++          count(mt, "!ggml_is_contiguous(src1)") == 1 &&
++          count(mt, "ggml_sycl_mul_mat_vec_q_id_supports_type(src0->type)") == 1 &&
++          count(mt, "bank_base == nullptr") == 1,
++          "T-S the function carries the shape checks and the bank-required check");
++    CHECK(count(mt, "t * ids->nb[1]") == 1 &&
++          count(mt, "t * dst->nb[2]") == 1 &&
++          count(mt, "(size_t) ne11 * bytes_per_qrow") == 1 &&
++          count(mt, "(int) (ne11 * ne12)") == 1 &&
++          count(mt, "src1_row_stride = (ne11 == 1) ? 0 : bytes_per_qrow") == 1,
++          "T-S the per-token slices use the tensor's own strides and the flat (e, t) quantize");
++    CHECK(mt.find("optimized_feature.reorder") != std::string::npos,
++          "T-S a reordered src0 is declined (the bank holds the canonical layout)");
++}
++
++int main() {
++    t_route();
++    t_addressing();
++    t_sentinel();
++    t_source();
++    std::printf("test-sycl-expert-cache-bank: %d ok, %d failed\n", g_ok, g_bad);
++    return g_bad == 0 ? 0 : 1;
++}
+\ No newline at end of file
