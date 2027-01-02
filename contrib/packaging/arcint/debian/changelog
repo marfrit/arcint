@@ -1,3 +1,30 @@
+arcint (3.0.0-1) trixie; urgency=medium
+
+  * MAJOR (SYCL Battlemage / Xe2 primary backend, 509 patches on 74e7f44):
+    Static SYCL AOT serving builds for Intel Arc Pro B60 (bmg-g21) and B70
+    (bmg-g31) with ESIMD Xe2 INT8 DPAS GEMMs, quantized-KV DPAS flash
+    attention, fused GatedDeltaNet / Inkling-2 / FV51 kernels, 27-entry
+    Fusionator-guided laminar graph fusions, 0 register spills, and 0 xe
+    kernel faults.
+  * PERF (Qwen4-35B-A3B, B70/B60 SYCL): 3,630.1 t/s pp4k, 92.4 t/s tg_d0
+    plain, 119.9 t/s with DFlash2 K=3 at 332k ctx (B70); 2,457.7 t/s pp4k /
+    69.2 t/s tg_d0 (B60, 16k).
+  * PERF (Inkling 2 Mini + DFlash2 Q4_K_M, patch 0791, B60 SYCL): 65.4 t/s
+    at 262k SWA ctx (71.9 t/s at 32k, 2.85x plain, -1,612 MiB VRAM vs DSpark,
+    T=0 bit-exact parity).
+  * PERF (Qwen3.8-Flash-Next IQ3_S + MTP-3, patches 0790/0793/0794, B70
+    SYCL): Wave A3 expert cache with bank_stream_ring, Xe2 L1UC+L3UC uncached
+    host-USM miss doorbell, deferred argmax, and canonical IQ4_NL slot-loan
+    refill verify: 36.6 -> 45.1 t/s (86-96% MTP accept, 0/9000 loan diffs).
+  * PERF (Neutrino-2 FV51 + EAGLE-3 v2, patches 0789/0795, B70 SYCL): F16
+    LOOP_CONTROL (193 -> 1 graph splits) and 4 KiB SLM LUT + float4 x_s +
+    SLM route_pack trellis kernels: 30.1 t/s plain (+8.7%), 45.8 t/s EAGLE-3
+    v2 (+18.7-22.3%), 0 register spills, T=0 bit-exact parity.
+  * FIX (Fusionator SYCL trace, patch 0792): guard ggml_ftrace_close() to the
+    active traced sycl_ctx; binary settlement removes dead SSM_CONV+ADD+SCALE.
+
+ -- Markus Fritsche <mfritsche@reauktion.de>  Sat, 02 Jan 2027 20:08:00 +0100
+
 arcint (2.0.1-1) trixie; urgency=medium
 
   * PERF (Neutrino-2 FV51 + EAGLE-3 v2, patches 0623/0624/0625): Fusionator-

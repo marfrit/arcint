@@ -9,7 +9,7 @@
 
 An OpenAI-compatible inference server for **Intel Arc Pro B70 (32 GB)** and **B60 (24 GB)**
 (Battlemage / Xe2) under the Linux `xe` driver. GGUF models run through `libllama`
-(llama.cpp pinned at `74e7f44` with a 497-patch series in
+(llama.cpp pinned at `74e7f44` with a 509-patch series in
 [contrib/llama.cpp/patches](contrib/llama.cpp/patches)) on **ggml's SYCL backend** — ESIMD
 Xe2 INT8 DPAS GEMMs, quantized-KV DPAS flash attention, fused GatedDeltaNet / Inkling-2
 kernels, Fusionator-guided laminar graph fusions, oneDNN + oneMKL — AOT-compiled for
@@ -56,13 +56,13 @@ arcint --engine llama --gguf Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --devic
     --llama-dflash-gguf dflash2-ref-q4km.gguf --llama-dflash 3
 ```
 
-**Serve Inkling 2 Mini + DSpark on B60** (`39.4 t/s` decode, `262k` SWA ctx):
+**Serve Inkling 2 Mini + DFlash2 on B60** (`65.4 t/s` decode, `262k` SWA ctx):
 
 ```bash
 arcint --engine llama --gguf Inkling-2-Mini-IQ4_NL.gguf --device B60 \
     --served-model-name inkling2-mini --host 0.0.0.0 --port 8090 \
     --n-ctx 262144 --llama-kv q8_0:q4_0 --llama-swa-window --prefill-ubatch 1024 \
-    --llama-dflash-gguf dspark-Inkling-2-Mini-Q8_0-f32.gguf --llama-dflash-shortlist 512
+    --llama-dflash-gguf Inkling-2-Mini-DFlash2-Q4_K_M.gguf --llama-dflash 7
 ```
 
 Production unit templates live in [contrib/systemd](contrib/systemd). Build recipes for the
@@ -127,8 +127,9 @@ overhead and the card baseline — are in **[docs/benchmarks.md](docs/benchmarks
 | Model | Card | Backend | Configuration |
 |---|---|---|---|
 | **Qwen4-35B-A3B** (`qwen4exp`, UD-Q4_K_M) | B70 + host RAM | **SYCL** | `332k` ctx, `q8_0` KV, `ub=2048`, DFlash2 `K=3` |
-| **Inkling 2 Mini** (IQ4_NL) | B60 / B70 | **SYCL** | `262,144` ctx, `q8_0:q4_0` KV, `--llama-swa-window`, DSpark |
-| Qwen3.8-Flash-Next (IQ3_S) | B70 + host RAM | OpenCL → **SYCL next** | `262,144` ctx, expert cache + CPU misses, MTP 3 |
+| **Inkling 2 Mini** (IQ4_NL) | B60 / B70 | **SYCL** | `262,144` ctx, `q8_0:q4_0` KV, `--llama-swa-window`, DFlash2 `K=7` (`65.4 t/s` B60) |
+| **Qwen3.8-Flash-Next** (IQ3_S) | B70 + host RAM | **SYCL** | `262,144` ctx, expert cache + `bank_stream_ring` + CPU misses, MTP 3 (`45.1 t/s` B70) |
+| **Neutrino-2 FV51** (FV51) | B60 / B70 | **SYCL** | `32,768` ctx, `q8_0:q4_0` KV, EAGLE-3 v2 NF4 (`30.1` plain / `45.8 t/s` EAGLE-3 B70) |
 
 The full runner-up and companion-service inventory — Qwen3.8-27B, Muse Glimmer 1.5,
 Dory 2.0, Neutrino-2 FV51, Qwen3.6-27B-A3B, Cydonia 24B, GPT-OSS 20B, Gemma 4, Granite,

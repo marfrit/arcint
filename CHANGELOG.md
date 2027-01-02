@@ -18,6 +18,23 @@ plugin patch series, its patch level part of the package version (`+p1` …
 was retired in 0.8.0. Citations "DESIGN §x" in the entries before 0.8.0
 point into `DESIGN.md` at the tag `openvino-history` (`docs/history.md`).
 
+## 3.0.0 — 2027-01-02
+
+MAJOR (SYCL Battlemage / Xe2 primary backend — `movetosycl` + 509-patch series on `llama.cpp` `74e7f44`):
+- **SYCL AOT primary serving engine (`bmg-g21` B60 / `bmg-g31` B70):** migrates primary serving on Intel Arc Pro B60 (24 GB) and B70 (32 GB) from OpenCL to static SYCL AOT binaries (`-DBUILD_SHARED_LIBS=OFF`, Intel oneAPI `icx`/`icpx`, oneDNN, oneMKL, ESIMD Xe2 INT8 DPAS GEMMs, quantized-KV DPAS flash attention, fused GatedDeltaNet / Inkling-2 / FV51 kernels, and 27-entry Fusionator-guided laminar graph fusions), with `0` downgrades, `0` register spills (`xe2-isa-lint --max-spill 0`), and `0` `xe` kernel faults across all card windows. OpenCL remains in-tree as a fallback backend.
+- **Qwen4-35B-A3B (`qwen4exp`, UD-Q4_K_M, `332k` ctx, `q8_0` KV):**
+  - Arc Pro B70: **`3,630.1 t/s`** `pp4k` prefill, **`92.4 t/s`** plain `tg_d0` decode, **`119.9 t/s`** with laminar DFlash2 `K=3` (`0` downgrades, `T=0` bit-exact parity).
+  - Arc Pro B60 (`16k`, `q8_0:q4_0` KV): **`2,457.7 t/s`** `pp4k` prefill, **`69.2 t/s`** `tg_d0` decode.
+- **Inkling 2 Mini (IQ4_NL, `262,144` SWA ctx, `q8_0:q4_0` KV, patch `0791`):**
+  - Laminar DFlash2 `Q4_K_M` (`286.3 MiB`, `0` BF16 tensors, shared target `tok_norm` + unpadded `vocab.n_tokens()` slice) on Arc Pro B60: **`65.4 t/s`** at `262k` ctx (`71.9 t/s` at `32k`, `2.85×` plain, `92.4%` VRAM — saving `1,612 MiB` VRAM vs DSpark, `T=0` bit-exact parity).
+- **Qwen3.8-Flash-Next (IQ3_S + MTP-3, `262,144` ctx, patches `0790` / `0793` / `0794`):**
+  - SYCL expert cache Wave A3 (`bank_stream_ring`, deferred argmax fold, Xe2 `annotated_ptr` `L1UC+L3UC` uncached host-USM doorbell with anti-LICM barrier in `miss-cpu.cpp`, and canonical `IQ4_NL` layout support in `slot_loan` refill verify) on Arc Pro B70 (`18,000 MiB` cache): **`36.6 → 45.1 t/s`** (`86–96%` MTP accept, `210.5 t/s` 4K needle prefill, `0/9000` slot-loan row mismatches, bit-exact post-loan `T=0` parity — surpassing the prior OpenCL `33.3 t/s` baseline).
+- **Neutrino-2 FV51 + EAGLE-3 v2 NF4 (`32,768` ctx, patches `0789` / `0795`):**
+  - F16 in-register `LOOP_CONTROL` (`193 → 1` graph splits, `2.60×` speedup) plus 4 KiB SLM LUT + register Wellons `mix16` + coalesced `sycl::float4` `x_s` + dedicated `cnt==1` loop + SLM-staged `route_pack` across all 4 SYCL trellis kernels (`0` register spills) on Arc Pro B70: **`30.0–30.1 t/s`** plain (`+8.7%`), **`27.4–45.8 t/s`** EAGLE-3 v2 `K=3` (`+18.7%` to `+22.3%`), **`183.5 t/s`** prefill (`+33.4%`), bit-exact `T=0` parity across all arms.
+- **Fusionator SYCL tooling & binary settlement (`0701`–`0792`, `docs/fusionator.md`):**
+  - `GGML_SYCL_FUSIONATOR_TRACE` with active-context close guard (`0792`, fixing probe/admission teardown interference and verified on Dory 2.0-4B), 27-entry SYCL fusion catalogue invariant (`test_ftrace_sycl_sites`), `xe2-isa-lint --max-spill 0`, and binary settlement removing dead `SSM_CONV+ADD+SCALE` (`0/192` fires).
+- **Documentation & release notes:** streamlined top-level `README.md`, `llm.txt`, `docs/benchmarks.md`, `docs/models.md`, `docs/fusionator.md`, `docs/switches.md`, and `docs/release-3.0.0.md`.
+
 ## 2.0.1 — 2026-12-27
 
 PERF (Neutrino-2 FV51 + EAGLE-3 v2 on Intel Xe2, patches 0623/0624/0625):
