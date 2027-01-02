@@ -1,0 +1,54 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sun, 27 Dec 2026 08:40:00 +0100
+Subject: [PATCH] sycl: 0700 - propagate SYCL AOT target_link_options PUBLIC for static builds
+
+When BUILD_SHARED_LIBS=OFF, ggml-sycl is a static archive whose SYCL
+spir64_gen device objects must be lowered by ocloc at final executable
+link time. Because ggml/src/ggml-sycl/CMakeLists.txt attached
+-fsycl-targets=spir64_gen and the >4 GiB buffer flags as PRIVATE, static
+executables like test-backend-ops linked without spir64_gen device images
+and segfaulted on the first SYCL kernel launch (measured-here 2026-12-27
+on Arc Pro B60 8086:e211).
+
+Make the SYCL link options PUBLIC on ggml-sycl so every static consumer
+inherits the matching -fsycl, -fsycl-targets=spir64_gen, and
+-fsycl-max-parallel-link-jobs link flags cleanly.
+
+Co-Authored-By: Antigravity <noreply@google.com>
+---
+ ggml/src/ggml-sycl/CMakeLists.txt | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-sycl/CMakeLists.txt b/ggml/src/ggml-sycl/CMakeLists.txt
+index 111111111..222222222 100644
+--- a/ggml/src/ggml-sycl/CMakeLists.txt
++++ b/ggml/src/ggml-sycl/CMakeLists.txt
+@@ -100,7 +100,7 @@ if (IntelSYCL_FOUND)
+ else()
+     # Fallback to the simplest way of enabling SYCL when using intel/llvm nightly for instance
+     target_compile_options(ggml-sycl PRIVATE "-fsycl")
+-    target_link_options(ggml-sycl PRIVATE "-fsycl")
++    target_link_options(ggml-sycl PUBLIC "-fsycl")
+ endif()
+ 
+ target_compile_options(ggml-sycl PRIVATE "-Wno-narrowing")
+@@ -221,7 +221,7 @@ if (GGML_SYCL_TARGET STREQUAL "INTEL")
+     # With AOT the option goes to ocloc inside -options (see GGML_SYCL_DEVICE_ARCH below): a bare
+     # -Xs hands it to ocloc as a command-line flag, which fails the device link.
+     if (NOT GGML_SYCL_DEVICE_ARCH)
+-        target_link_options(ggml-sycl PRIVATE -Xs -ze-intel-greater-than-4GB-buffer-required)
++        target_link_options(ggml-sycl PUBLIC -Xs -ze-intel-greater-than-4GB-buffer-required)
+     else()
+         message(STATUS "spir64_gen AOT: -ze-intel-greater-than-4GB-buffer-required passed to ocloc")
+     endif()
+@@ -274,7 +274,7 @@ if (GGML_SYCL_DEVICE_ARCH)
+     set(GGML_SYCL_MAX_PARALLEL_LINK_JOBS ${_ggml_sycl_nproc} CACHE STRING
+         "Parallel ocloc jobs for spir64_gen AOT device-image lowering")
+     target_link_options(
+-        ggml-sycl PRIVATE
++        ggml-sycl PUBLIC
+         -fsycl-targets=spir64_gen
+         "SHELL:-Xsycl-target-backend=spir64_gen \"${GGML_SYCL_AOT_BACKEND_OPTIONS}\""
+         -fsycl-max-parallel-link-jobs=${GGML_SYCL_MAX_PARALLEL_LINK_JOBS}
+-- 
+2.47.3

@@ -79,7 +79,7 @@
      llm_graph_result_ptr gf_res_reserve;
  
      // the graph result that is currently allocated in the main scheduler
-@@ -580,6 +596,9 @@ private:
+@@ -580,9 +596,17 @@ private:
  
      llm_graph_result * get_gf_res_prev();
 +    dflash_arena     & get_dflash_arena(const llm_graph_params & params);
@@ -129,7 +129,7 @@
 +    dflash_arenas_invalidate();
  
      sched_new({
-@@ -1992,6 +2007,10 @@ bool llama_context::memory_update(bool optimize) {
+@@ -1992,5 +2007,9 @@ bool llama_context::memory_update(bool optimize) {
          for (auto & res : gf_res_prev) {
              res->reset();
          }
@@ -139,7 +139,7 @@
 +        dflash_arenas_invalidate();
          gf_res_prev_active = nullptr;
  
-@@ -2845,28 +2864,62 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -2845,26 +2864,52 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
          return nullptr;
      }
  
@@ -198,7 +198,7 @@
 +        ggml_backend_sched_reset(sched_ub);
 +        ggml_backend_sched_set_eval_callback(sched_ub, cparams.cb_eval, cparams.cb_eval_user_data);
  
-@@ -2881,14 +2934,18 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -2881,13 +2934,17 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
          }
  
          if (dt) { const int64_t t = ggml_time_us(); dt->t_build += t - dt_t; dt_t = t; }
@@ -218,7 +218,7 @@
 +        }
      }
  
-@@ -2908,7 +2965,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -2908,6 +2965,6 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
  #if !(defined(GGML_FTRACE_RED) && GGML_FTRACE_RED == 13)
      ggml_ftrace_begin_ubatch(ubatch.n_tokens, ubatch.pos != nullptr ? (int64_t) ubatch.pos[0] : -1);
  #endif
@@ -236,7 +236,7 @@
          GGML_ASSERT(backend_res != nullptr);
          GGML_ASSERT(logits.data != nullptr);
  
-@@ -3695,6 +3753,36 @@ llm_graph_result * llama_context::get_gf_res_prev() {
+@@ -3695,3 +3753,33 @@ llm_graph_result * llama_context::get_gf_res_prev() {
      return gf_res_prev[n_outputs > 0].get();
  }
  
@@ -270,7 +270,7 @@
 +    return *lru;
 +}
 +
-@@ -4322,6 +4410,10 @@ ggml_cgraph * llama_context::graph_reserve(
+@@ -4322,5 +4410,9 @@ ggml_cgraph * llama_context::graph_reserve(
      for (auto & res : gf_res_prev) {
          res->reset();
      }
@@ -280,7 +280,7 @@
 +    dflash_arenas_invalidate();
      gf_res_prev_active = nullptr;
  
-@@ -4391,13 +4483,15 @@ llm_graph_params llama_context::graph_params(
+@@ -4391,11 +4483,13 @@ llm_graph_params llama_context::graph_params(
                          llm_graph_result * res,
                        const llama_ubatch & ubatch,
              const llama_memory_context_i * mctx,
@@ -296,7 +296,7 @@
 -        /*.sched       =*/ sched.get(),
 +        /*.sched       =*/ s,
          /*.backend_cpu =*/ backend_cpu,
-@@ -4437,7 +4531,11 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph
+@@ -4437,6 +4531,10 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph
  
  ggml_status llama_context::graph_compute(
              ggml_cgraph * gf,
@@ -308,7 +308,7 @@
 +    }
      // replace existing graph_compute's sched.get() references with sched_arg
      int n_threads = batched ? cparams.n_threads_batch : cparams.n_threads;
-@@ -5589,6 +5687,17 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
+@@ -5589,3 +5687,14 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
              ret[buft].compute += ggml_backend_sched_get_buffer_size(sched.get(), backend);
          }
      }

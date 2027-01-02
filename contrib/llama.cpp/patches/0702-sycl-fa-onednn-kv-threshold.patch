@@ -1,0 +1,31 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sun, 27 Dec 2026 09:46:00 +0100
+Subject: [PATCH] sycl: 0702 - lower oneDNN quantized-KV Flash Attention threshold to K>=256
+
+Paired Fusionator prefill traces on Arc Pro B60 (8086:e211, Cydonia 24B
+Q4_K_M, q8_0 KV) showed that fattn-onednn.cpp's K->ne[1] >= 1024 gate
+forced pp693 (N=171, depth=512, K=683) onto the scalar sycl_fa_tile_q8_0
+kernel (39.55 ms / 988.8 us per layer) instead of oneDNN XMX SDPA, which
+runs at 667 us/layer at K=1024 (1.67x faster than OpenCL dpas2).
+
+Lower the quantized-KV prefill shape limit from K->ne[1] < 1024 to
+K->ne[1] < 256 (keeping Q->ne[1] >= 32 so decode stays on fattn-dpas).
+
+Co-Authored-By: Antigravity <noreply@google.com>
+---
+ ggml/src/ggml-sycl/fattn-onednn.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-sycl/fattn-onednn.cpp b/ggml/src/ggml-sycl/fattn-onednn.cpp
+index 9ff8f90..d9a5a62 100644
+--- a/ggml/src/ggml-sycl/fattn-onednn.cpp
++++ b/ggml/src/ggml-sycl/fattn-onednn.cpp
+@@ -75,7 +75,7 @@ bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use
+         if (!k_ok || !v_ok) {
+             return false;
+         }
+-        if (use_shape_limit && (Q->ne[1] < 32 || K->ne[1] < 1024)) {
++        if (use_shape_limit && (Q->ne[1] < 32 || K->ne[1] < 256)) {
+             return false;
+         }
+         for (const ggml_tensor * t : {K, V}) {

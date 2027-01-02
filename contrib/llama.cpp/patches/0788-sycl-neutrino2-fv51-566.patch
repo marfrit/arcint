@@ -1,0 +1,2500 @@
+Subject: [PATCH] sycl: 0788 - Neutrino-2 FV51 + EAGLE-3 v2 NF3/NF4/NF5 SYCL kernels (TQ #566)
+
+Port Neutrino-2 FV51 ops (GGML_OP_FV51_ROT, GGML_OP_FV51_EMBED,
+GGML_OP_FV51_TRELLIS_MM, GGML_OP_FV51_TRELLIS_MM_ID) and NormalFloat
+NF3_FV51/NF4_FV51/NF5_FV51 MUL_MAT (covering both Neutrino-2 and
+EAGLE-3 v2 NF4 draft heads) to ggml-sycl:
+
+- ggml/src/ggml-sycl/fv51-math.hpp: header-only device-free shared math
+  (exact fp16->fp32, NF3/4/5 centroids & bit unpack, 0616 Wellons mix16,
+  cb65k pack/unpack, tail-biting trellis window extraction).
+- ggml/src/ggml-sycl/fv51.{hpp,cpp}: zero-spill Xe2 reqd_sub_group_size(16)
+  kernels: zero-SLM SG16 R51 butterfly (hsz=128/256) + 4-SG hsz=1024 +
+  generic fallback; 4-tier EMBED (F32 & F16 t0, SLM NF4/NF3 LUTs);
+  256 KiB L2-resident cb65k cache per (ctx, LUT) freed on backend teardown;
+  TRELLIS_MM N=1 scalar & BM=4 SSA; TRELLIS_MM_ID single-token & device-side
+  route_pack BM=4 SSA (zero host sync); NF3/4/5 MUL_MAT M=1 SLM-LUT, BM=4
+  SSA, and BM=32xBN=16 tiled GEMM.
+- ggml/src/ggml-sycl/ggml-sycl.cpp: supports_op (including llama-model-loader
+  src[0]&&!src[1] probe), compute_forward, early NF3/4/5 MUL_MAT dispatch,
+  and ggml_sycl_fv51_free on context teardown.
+- tests/test-sycl-fv51.cpp: device-free math twin (8/8 PASS, 0.000e+00) +
+  live SYCL vs CPU parity suite (33/33 GPU checks PASS on Arc Pro B70,
+  41/41 total PASS, max_err <= 1.14e-5, 0 xe faults).
+- xe2-isa-lint --max-spill 0: 0 kernel spills on both bmg-g31 and bmg-g21.
+
+Co-Authored-By: Antigravity <noreply@example.invalid>
+---
+diff --git a/ggml/src/ggml-sycl/fv51-math.hpp b/ggml/src/ggml-sycl/fv51-math.hpp
+new file mode 100644
+index 0000000..9ec0470
+--- /dev/null
++++ b/ggml/src/ggml-sycl/fv51-math.hpp
+@@ -0,0 +1,210 @@
++// 0788: Neutrino-2 FV51 + EAGLE-3 v2 NF3/NF4/NF5 shared math helpers for ggml-sycl.
++// Header-only and zero-SYCL-dependency so tests/test-sycl-fv51.cpp exercises the
++// exact same bit-unpack, codebook, and R51 math on CPU without a GPU.
++//
++// Bit layouts match ggml/src/ggml-quants.c (dequantize_row_nf{4,5,3}_fv51) and
++// ggml/src/ggml-cpu/ops.cpp (0616 fv51_* reference) value for value.
++#pragma once
++
++#include <cstdint>
++#include <cstring>
++#include <cmath>
++
++#if defined(__SYCL_DEVICE_ONLY__)
++#include <sycl/sycl.hpp>
++#endif
++
++namespace ggml_sycl_fv51 {
++
++struct f4 {
++    float s0, s1, s2, s3;
++};
++
++static inline float as_f32(uint32_t u) {
++#if defined(__SYCL_DEVICE_ONLY__)
++    return sycl::bit_cast<float>(u);
++#else
++    float f;
++    std::memcpy(&f, &u, sizeof(f));
++    return f;
++#endif
++}
++
++// Exact IEEE-754 binary16 -> binary32 (normal, subnormal, inf/nan), alignment-safe.
++static inline float h2f(uint32_t h) {
++    const uint32_t sign = (h & 0x8000u) << 16;
++    const uint32_t exp  = (h >> 10) & 31u;
++    uint32_t       mant = h & 1023u;
++    uint32_t       bits;
++    if (exp == 0u) {
++        if (mant == 0u) {
++            bits = sign;
++        } else {
++            int e = -14;
++            while ((mant & 1024u) == 0u) {
++                mant <<= 1;
++                e -= 1;
++            }
++            mant &= 1023u;
++            bits = sign | (static_cast<uint32_t>(e + 127) << 23) | (mant << 13);
++        }
++    } else if (exp == 31u) {
++        bits = sign | 0x7F800000u | (mant << 13);
++    } else {
++        bits = sign | ((exp + 112u) << 23) | (mant << 13);
++    }
++    return as_f32(bits);
++}
++
++static inline float half_at(const uint8_t * p) {
++    return h2f(static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8));
++}
++
++static inline int i8_value(uint8_t b) {
++    return static_cast<int>(static_cast<int8_t>(b));
++}
++
++// Symmetric NormalFloat centroids (bit-exact with ggml-quants.c 0616).
++static inline float nf3_centroid(int idx) {
++    static constexpr float k[8] = {
++        -2.1519456f, -1.3439093f, -0.7560053f, -0.2450942f,
++         0.2450942f,  0.7560053f,  1.3439093f,  2.1519456f,
++    };
++    return k[idx & 7];
++}
++
++static inline float nf4_centroid(int idx) {
++    static constexpr float k[16] = {
++        -2.7325894832611084f, -2.069017171859741f,  -1.6180464029312134f, -1.2562311887741089f,
++        -0.9423404932022095f, -0.6567590832710266f, -0.38804829120635986f,-0.12839500606060028f,
++         0.12839500606060028f, 0.38804829120635986f, 0.6567590832710266f,  0.9423404932022095f,
++         1.2562311887741089f,  1.6180464029312134f,  2.069017171859741f,   2.7325894832611084f,
++    };
++    return k[idx & 15];
++}
++
++static inline float nf5_centroid(int idx) {
++    static constexpr float k[32] = {
++        -3.2617583f, -2.6922830f, -2.3189867f, -2.0300245f, -1.7885486f, -1.5775354f, -1.3876137f, -1.2130193f,
++        -1.0499164f, -0.8955948f, -0.7480425f, -0.6057003f, -0.4673115f, -0.3318240f, -0.1983227f, -0.0659805f,
++         0.0659805f,  0.1983227f,  0.3318240f,  0.4673115f,  0.6057003f,  0.7480425f,  0.8955948f,  1.0499164f,
++         1.2130193f,  1.3876137f,  1.5775354f,  1.7885486f,  2.0300245f,  2.3189867f,  2.6922830f,  3.2617583f,
++    };
++    return k[idx & 31];
++}
++
++// Block index extractors (for use with SLM LUTs on GPU or direct centroids on CPU).
++static inline uint32_t nf4_idx(const uint8_t * bp, int j) {
++    const uint32_t b = bp[2 + (j >> 1)];
++    return (b >> ((j & 1) << 2)) & 0x0Fu;
++}
++
++static inline uint32_t nf5_idx(const uint8_t * bp, int j) {
++    const uint32_t lo = (bp[2 + (j >> 1)] >> ((j & 1) << 2)) & 0x0Fu;
++    const uint32_t hi = (bp[2 + 32 + (j >> 3)] >> (j & 7)) & 1u;
++    return lo | (hi << 4);
++}
++
++static inline uint32_t nf3_idx(const uint8_t * bp, int j) {
++    const uint32_t lo = (bp[2 + (j >> 2)] >> ((j & 3) << 1)) & 0x03u;
++    const uint32_t hi = (bp[2 + 32 + (j >> 3)] >> (j & 7)) & 1u;
++    return lo | (hi << 2);
++}
++
++// Wellons mix16_bijective (bit-exact with 0616 ggml-cpu/ops.cpp).
++static inline uint32_t mix16(uint32_t idx) {
++    uint32_t u = idx & 0xFFFFu;
++    u = ((u ^ (u >> 8)) * 0x88B5u) & 0xFFFFu;
++    u = ((u ^ (u >> 7)) * 0xDB2Du) & 0xFFFFu;
++    u =  (u ^ (u >> 9))            & 0xFFFFu;
++    return u;
++}
++
++// Direct codebook decode WITH 1/36 scaling (used by FV51_EMBED tier 2).
++static inline f4 cb4_scaled(const uint8_t * lutl, uint32_t idx) {
++    const uint32_t m   = mix16(idx);
++    const uint32_t row = m & 1023u;
++    const uint32_t sgn = (m >> 10) & 0x0Fu;
++    const uint32_t rot = (m >> 14) & 0x3u;
++    const uint8_t * base = lutl + static_cast<size_t>(row) * 4u;
++    constexpr float inv36 = 1.0f / 36.0f;
++    const float v0 = static_cast<float>(i8_value(base[(0u + rot) & 3u])) * inv36;
++    const float v1 = static_cast<float>(i8_value(base[(1u + rot) & 3u])) * inv36;
++    const float v2 = static_cast<float>(i8_value(base[(2u + rot) & 3u])) * inv36;
++    const float v3 = static_cast<float>(i8_value(base[(3u + rot) & 3u])) * inv36;
++    return {
++        (sgn & 1u) ? -v0 : v0,
++        (sgn & 2u) ? -v1 : v1,
++        (sgn & 4u) ? -v2 : v2,
++        (sgn & 8u) ? -v3 : v3,
++    };
++}
++
++// Pack pre-expanded cb65k entry (4 signed int8s, unscaled by 1/36; saturates -128 on negate).
++static inline uint32_t pack_cb65k_entry(const uint8_t * lutl, uint32_t idx) {
++    const uint32_t m   = mix16(idx);
++    const uint32_t row = m & 1023u;
++    const uint32_t sgn = (m >> 10) & 0x0Fu;
++    const uint32_t rot = (m >> 14) & 0x3u;
++    const uint8_t * base = lutl + static_cast<size_t>(row) * 4u;
++    int v0 = i8_value(base[(0u + rot) & 3u]);
++    int v1 = i8_value(base[(1u + rot) & 3u]);
++    int v2 = i8_value(base[(2u + rot) & 3u]);
++    int v3 = i8_value(base[(3u + rot) & 3u]);
++    if (sgn & 1u) v0 = (v0 == -128) ? 127 : -v0;
++    if (sgn & 2u) v1 = (v1 == -128) ? 127 : -v1;
++    if (sgn & 4u) v2 = (v2 == -128) ? 127 : -v2;
++    if (sgn & 8u) v3 = (v3 == -128) ? 127 : -v3;
++    return static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(v0)))
++         | (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(v1))) << 8)
++         | (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(v2))) << 16)
++         | (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(v3))) << 24);
++}
++
++// Unpack cb65k entry to unscaled floats (caller multiplies by alpha * (1/36)).
++static inline f4 cb4_from_u32(uint32_t pack) {
++    return {
++        static_cast<float>(static_cast<int8_t>(pack & 0xFFu)),
++        static_cast<float>(static_cast<int8_t>((pack >> 8) & 0xFFu)),
++        static_cast<float>(static_cast<int8_t>((pack >> 16) & 0xFFu)),
++        static_cast<float>(static_cast<int8_t>((pack >> 24) & 0xFFu)),
++    };
++}
++
++// Server-order MSB-first r-bit symbol at position pos (0..143) of 18*r-byte tile.
++static inline uint32_t trellis_sym(const uint8_t * tile, int r, int pos, int nbytes) {
++    const uint32_t bitpos = static_cast<uint32_t>(pos) * static_cast<uint32_t>(r);
++    const uint32_t b0     = bitpos >> 3;
++    const uint32_t sh     = bitpos & 7u;
++    uint32_t v = static_cast<uint32_t>(tile[b0]) << 16;
++    if (static_cast<int>(b0 + 1u) < nbytes) v |= static_cast<uint32_t>(tile[b0 + 1u]) << 8;
++    if (static_cast<int>(b0 + 2u) < nbytes) v |= static_cast<uint32_t>(tile[b0 + 2u]);
++    const uint32_t mask = (1u << r) - 1u;
++    return (v >> (24u - sh - static_cast<uint32_t>(r))) & mask;
++}
++
++// 16-bit tail-biting sliding window ending at step t (0..143).
++static inline uint32_t trellis_idx(const uint8_t * tile, int r, int t, int nbytes) {
++    uint32_t idx = 0u;
++    for (int k = 0; k * r < 16; ++k) {
++        int pos = t - k;
++        if (pos < 0) pos += 144;
++        idx |= trellis_sym(tile, r, pos, nbytes) << static_cast<uint32_t>(k * r);
++    }
++    return idx & 0xFFFFu;
++}
++
++// Branchless 16-bit tail-biting window from a 2-byte-wrap-prefixed buffer tb[0..18*r+2].
++// tb[0..1] = tile[tile_bytes-2..tile_bytes-1], tb[2..2+tile_bytes-1] = tile[0..tile_bytes-1], tb[2+tile_bytes] = 0.
++template <typename BytePtr>
++static inline uint32_t trellis_idx_wrapped(BytePtr tb, int r, int t) {
++    const uint32_t bit0 = static_cast<uint32_t>(t + 1) * static_cast<uint32_t>(r);
++    const uint32_t b    = bit0 >> 3;
++    const uint32_t sh   = bit0 & 7u;
++    const uint32_t w24  = (static_cast<uint32_t>(tb[b]) << 16)
++                        | (static_cast<uint32_t>(tb[b + 1]) << 8)
++                        |  static_cast<uint32_t>(tb[b + 2]);
++    return (w24 >> (8u - sh)) & 0xFFFFu;
++}
++
++} // namespace ggml_sycl_fv51
+diff --git a/ggml/src/ggml-sycl/fv51.cpp b/ggml/src/ggml-sycl/fv51.cpp
+new file mode 100644
+index 0000000..2d376dc
+--- /dev/null
++++ b/ggml/src/ggml-sycl/fv51.cpp
+@@ -0,0 +1,1608 @@
++// 0788: Neutrino-2 FV51 + EAGLE-3 v2 NF3/NF4/NF5 SYCL backend kernels.
++//
++// Laminar Xe2 design (reqd_sub_group_size(16), zero private-VRAM spills):
++//   - GGML_OP_FV51_ROT: zero-SLM SG16 butterfly for hsz in {128, 256}, 4-SG SLM
++//     radix-4 for hsz == 1024, general SLM fallback for all C <= 3072.
++//   - GGML_OP_FV51_EMBED: 4-tier lookup (NF4 / NF3 / rate-7 trellis / dense F32|F16)
++//     + inverse R51 on GPU, SLM LUTs (zero a0.0 indirect-GRF).
++//   - GGML_OP_FV51_TRELLIS_MM: L2-resident 256 KiB cb65k (built once per LUT),
++//     specialized N=1 scalar and BM=4 SSA accumulators.
++//   - GGML_OP_FV51_TRELLIS_MM_ID: single-token SG16 kernel + device-side route_pack
++//     and BM=4 SSA batched kernel for verify/prefill (zero host sync).
++//   - GGML_OP_MUL_MAT (NF3/NF4/NF5): SLM-LUT M=1 decode, BM=4 SSA verify, and
++//     BM=32 x BN=16 tiled GEMM for prefill (covers both Neutrino-2 & EAGLE-3 v2).
++
++#include "fv51.hpp"
++#include "fv51-math.hpp"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <mutex>
++#include <vector>
++
++using namespace sycl;
++using namespace ggml_sycl_fv51;
++
++extern thread_local const char * g_sycl_ftrace_kernel;
++
++namespace {
++
++// ---------------------------------------------------------------------------
++// Shared device helpers
++// ---------------------------------------------------------------------------
++
++static inline void fwht_slm(const local_accessor<float, 1> & y, int hsz, int tid, int nth, const nd_item<1> & item) {
++    for (int h = 1; h < hsz; h <<= 1) {
++        for (int i = tid; i < hsz / 2; i += nth) {
++            const int j = 2 * i - (i & (h - 1));
++            const float a = y[j];
++            const float b = y[j + h];
++            y[j]     = a + b;
++            y[j + h] = a - b;
++        }
++        item.barrier(access::fence_space::local_space);
++    }
++}
++
++static inline void rot_row_slm(
++        const float * sg,
++        const float * Q,
++        float * out,
++        const local_accessor<float, 1> & xs,
++        const local_accessor<float, 1> & y,
++        const local_accessor<float, 1> & qs,
++        int nb, int hsz, int inv, int tid, int nth,
++        const nd_item<1> & item) {
++    const int qn = nb * nb;
++    for (int i = tid; i < qn; i += nth) {
++        qs[i] = Q[i];
++    }
++    item.barrier(access::fence_space::local_space);
++
++    const float inv_s = 1.0f / sycl::sqrt(static_cast<float>(hsz));
++    for (int i = 0; i < nb; ++i) {
++        for (int k = tid; k < hsz; k += nth) {
++            float acc = 0.0f;
++            for (int j = 0; j < nb; ++j) {
++                const float qv = inv ? qs[j * nb + i] : qs[i * nb + j];
++                acc = sycl::fma(qv, xs[j * hsz + k], acc);
++            }
++            y[k] = acc;
++        }
++        item.barrier(access::fence_space::local_space);
++        fwht_slm(y, hsz, tid, nth, item);
++        for (int k = tid; k < hsz; k += nth) {
++            float v = y[k] * inv_s;
++            if (inv) {
++                v *= sg[i * hsz + k];
++            }
++            out[i * hsz + k] = v;
++        }
++        item.barrier(access::fence_space::local_space);
++    }
++}
++
++// Coalesced SG16 Sylvester FWHT H_128 = H_16 (x) H_8 in registers (zero SLM, zero barriers).
++static inline void fwht_reg8_coal(float v[8], int lane, const sub_group & sg) {
++#pragma unroll
++    for (int t = 0; t < 8; ++t) {
++        float x = v[t];
++        float o;
++        o = permute_group_by_xor(sg, x, 1u); x = (lane & 1) ? (o - x) : (x + o);
++        o = permute_group_by_xor(sg, x, 2u); x = (lane & 2) ? (o - x) : (x + o);
++        o = permute_group_by_xor(sg, x, 4u); x = (lane & 4) ? (o - x) : (x + o);
++        o = permute_group_by_xor(sg, x, 8u); x = (lane & 8) ? (o - x) : (x + o);
++        v[t] = x;
++    }
++#pragma unroll
++    for (int i = 0; i < 8; i += 2) {
++        const float a = v[i], b = v[i + 1];
++        v[i] = a + b; v[i + 1] = a - b;
++    }
++#pragma unroll
++    for (int i = 0; i < 8; i += 4) {
++        const float a0 = v[i],     b0 = v[i + 2]; v[i]     = a0 + b0; v[i + 2] = a0 - b0;
++        const float a1 = v[i + 1], b1 = v[i + 3]; v[i + 1] = a1 + b1; v[i + 3] = a1 - b1;
++    }
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        const float a = v[i], b = v[i + 4];
++        v[i] = a + b; v[i + 4] = a - b;
++    }
++}
++
++// Coalesced SG16 Sylvester FWHT H_256 = H_16 (x) H_16 in registers (zero SLM, zero barriers).
++static inline void fwht_reg16_coal(float v[16], int lane, const sub_group & sg) {
++#pragma unroll
++    for (int t = 0; t < 16; ++t) {
++        float x = v[t];
++        float o;
++        o = permute_group_by_xor(sg, x, 1u); x = (lane & 1) ? (o - x) : (x + o);
++        o = permute_group_by_xor(sg, x, 2u); x = (lane & 2) ? (o - x) : (x + o);
++        o = permute_group_by_xor(sg, x, 4u); x = (lane & 4) ? (o - x) : (x + o);
++        o = permute_group_by_xor(sg, x, 8u); x = (lane & 8) ? (o - x) : (x + o);
++        v[t] = x;
++    }
++#pragma unroll
++    for (int i = 0; i < 16; i += 2) {
++        const float a = v[i], b = v[i + 1];
++        v[i] = a + b; v[i + 1] = a - b;
++    }
++#pragma unroll
++    for (int i = 0; i < 16; i += 4) {
++        const float a0 = v[i],     b0 = v[i + 2]; v[i]     = a0 + b0; v[i + 2] = a0 - b0;
++        const float a1 = v[i + 1], b1 = v[i + 3]; v[i + 1] = a1 + b1; v[i + 3] = a1 - b1;
++    }
++#pragma unroll
++    for (int i = 0; i < 16; i += 8) {
++#pragma unroll
++        for (int k = 0; k < 4; ++k) {
++            const float a = v[i + k], b = v[i + k + 4];
++            v[i + k] = a + b; v[i + k + 4] = a - b;
++        }
++    }
++#pragma unroll
++    for (int k = 0; k < 8; ++k) {
++        const float a = v[k], b = v[k + 8];
++        v[k] = a + b; v[k + 8] = a - b;
++    }
++}
++
++// Stage one 18*r-byte trellis tile into SLM slice tb[0..147] with 2-byte wrap prefix.
++static inline void load_tile_slm(
++        uint8_t * tb, const uint8_t * tp, int tile_bytes, int lane) {
++    for (int i = lane; i < tile_bytes; i += 16) {
++        tb[2 + i] = tp[i];
++    }
++    if (lane < 2) {
++        tb[lane] = tp[tile_bytes - 2 + lane];
++    }
++    if (lane == 2) {
++        tb[tile_bytes + 2] = 0;
++    }
++}
++
++struct fv51_cb65k_entry {
++    const ggml_backend_sycl_context * ctx_key = nullptr;
++    const void * lut_ptr = nullptr;
++    uint32_t   * d_cb65k = nullptr;
++};
++
++static std::mutex g_fv51_cb65k_mu;
++static std::vector<fv51_cb65k_entry> g_fv51_cb65k_cache;
++
++// Build or fetch 256 KiB L2-resident cb65k table for a (ctx, LUT) pair.
++static uint32_t * fv51_get_cb65k(ggml_backend_sycl_context & ctx, const uint8_t * lut_ptr) {
++    {
++        std::lock_guard<std::mutex> lk(g_fv51_cb65k_mu);
++        for (const auto & e : g_fv51_cb65k_cache) {
++            if (e.ctx_key == &ctx && e.lut_ptr == lut_ptr) {
++                return e.d_cb65k;
++            }
++        }
++    }
++    queue_ptr stream = ctx.stream();
++    uint32_t * d_cb = sycl::malloc_device<uint32_t>(65536, *stream);
++    GGML_ASSERT(d_cb != nullptr);
++    stream->submit([&](handler & cgh) {
++        cgh.parallel_for(
++            nd_range<1>(range<1>(65536), range<1>(256)),
++            [=](nd_item<1> item) {
++                const uint32_t idx = static_cast<uint32_t>(item.get_global_id(0));
++                if (idx < 65536u) {
++                    d_cb[idx] = pack_cb65k_entry(lut_ptr, idx);
++                }
++            });
++    });
++    std::lock_guard<std::mutex> lk(g_fv51_cb65k_mu);
++    g_fv51_cb65k_cache.push_back({ &ctx, lut_ptr, d_cb });
++    return d_cb;
++}
++
++template <int NF_KIND>
++struct nf_traits;
++
++template <> struct nf_traits<3> {
++    static constexpr int QK = 128;
++    static constexpr int BLK = 50;
++    static constexpr int NLUT = 8;
++    static inline float centroid(int i) { return nf3_centroid(i); }
++    static inline uint32_t idx(const uint8_t * bp, int j) { return nf3_idx(bp, j); }
++};
++template <> struct nf_traits<4> {
++    static constexpr int QK = 128;
++    static constexpr int BLK = 66;
++    static constexpr int NLUT = 16;
++    static inline float centroid(int i) { return nf4_centroid(i); }
++    static inline uint32_t idx(const uint8_t * bp, int j) { return nf4_idx(bp, j); }
++};
++template <> struct nf_traits<5> {
++    static constexpr int QK = 64;
++    static constexpr int BLK = 42;
++    static constexpr int NLUT = 32;
++    static inline float centroid(int i) { return nf5_centroid(i); }
++    static inline uint32_t idx(const uint8_t * bp, int j) { return nf5_idx(bp, j); }
++};
++
++// ---------------------------------------------------------------------------
++// NF3/NF4/NF5 MUL_MAT kernels (templated by NF_KIND in {3, 4, 5})
++// ---------------------------------------------------------------------------
++
++template <int NF_KIND>
++static void launch_mul_mv_fv51_m1(
++        queue & q,
++        const char * src0, const char * src1, char * dst,
++        int ne00, int ne01, int ne02, int ne03,
++        size_t nb01, size_t nb02, size_t nb03,
++        int ne12, int ne13,
++        size_t nb12, size_t nb13,
++        size_t nb2, size_t nb3) {
++    constexpr int QK   = nf_traits<NF_KIND>::QK;
++    constexpr int BLK  = nf_traits<NF_KIND>::BLK;
++    constexpr int NLUT = nf_traits<NF_KIND>::NLUT;
++
++    const size_t nrows_pad = ((static_cast<size_t>(ne01) + 3u) / 4u) * 4u;
++    const size_t nbatch    = static_cast<size_t>(ne12) * static_cast<size_t>(ne13);
++    const int    n_blk     = ne00 / QK;
++    const int    r2        = ne12 / ne02;
++    const int    r3        = ne13 / ne03;
++
++    q.submit([&](handler & cgh) {
++        local_accessor<float, 1> lut_s(range<1>(32), cgh);
++        cgh.parallel_for(
++            nd_range<3>(range<3>(nbatch, nrows_pad, 16), range<3>(1, 4, 16)),
++            [=](nd_item<3> item) [[sycl::reqd_sub_group_size(16)]] {
++                const sub_group sg = item.get_sub_group();
++                const int lane = static_cast<int>(sg.get_local_linear_id());
++                const int ly   = static_cast<int>(item.get_local_id(1));
++                const int lid  = ly * 16 + lane;
++                if (lid < NLUT) {
++                    lut_s[lid] = nf_traits<NF_KIND>::centroid(lid);
++                }
++                item.barrier(access::fence_space::local_space);
++
++                const int row = static_cast<int>(item.get_global_id(1));
++                if (row >= ne01) {
++                    return;
++                }
++                const int bidx = static_cast<int>(item.get_group(0));
++                const int i12  = bidx % ne12;
++                const int i13  = bidx / ne12;
++                const int i02  = i12 / r2;
++                const int i03  = i13 / r3;
++
++                const uint8_t * wrow = reinterpret_cast<const uint8_t *>(
++                    src0 + static_cast<size_t>(row) * nb01 + static_cast<size_t>(i02) * nb02 + static_cast<size_t>(i03) * nb03);
++                const float * xp = reinterpret_cast<const float *>(
++                    src1 + static_cast<size_t>(i12) * nb12 + static_cast<size_t>(i13) * nb13);
++
++                constexpr int per_lane = QK / 16;
++                const int j0 = lane * per_lane;
++
++                float acc = 0.0f;
++                for (int blk = 0; blk < n_blk; ++blk) {
++                    const uint8_t * bp = wrow + static_cast<size_t>(blk) * BLK;
++                    const float d = half_at(bp);
++                    const float * xb = xp + static_cast<size_t>(blk) * QK + j0;
++                    float s = 0.0f;
++#pragma unroll
++                    for (int p = 0; p < per_lane; ++p) {
++                        const uint32_t id = nf_traits<NF_KIND>::idx(bp, j0 + p);
++                        s = sycl::fma(lut_s[id], xb[p], s);
++                    }
++                    acc = sycl::fma(s, d, acc);
++                }
++
++                const float sum = reduce_over_group(sg, acc, sycl::plus<float>());
++                if (lane == 0) {
++                    float * out = reinterpret_cast<float *>(
++                        dst + static_cast<size_t>(i12) * nb2 + static_cast<size_t>(i13) * nb3);
++                    out[row] = sum;
++                }
++            });
++    });
++}
++
++template <int NF_KIND>
++static void launch_mul_mv_fv51_bm4(
++        queue & q,
++        const char * src0, const char * src1, char * dst,
++        int ne00, int ne01, int ne02, int ne03,
++        size_t nb01, size_t nb02, size_t nb03,
++        int ne11, int ne12, int ne13,
++        size_t nb11, size_t nb12, size_t nb13,
++        size_t nb1, size_t nb2, size_t nb3) {
++    constexpr int QK   = nf_traits<NF_KIND>::QK;
++    constexpr int BLK  = nf_traits<NF_KIND>::BLK;
++    constexpr int NLUT = nf_traits<NF_KIND>::NLUT;
++
++    const int n_blk_c   = (ne11 + 3) / 4;
++    const size_t z_tot  = static_cast<size_t>(n_blk_c) * static_cast<size_t>(ne12) * static_cast<size_t>(ne13);
++    const size_t r_pad  = ((static_cast<size_t>(ne01) + 7u) / 8u) * 8u;
++    const int n_blk     = ne00 / QK;
++    const int r2        = ne12 / ne02;
++    const int r3        = ne13 / ne03;
++
++    q.submit([&](handler & cgh) {
++        local_accessor<float, 1> lut_s(range<1>(32), cgh);
++        local_accessor<float, 1> x_s(range<1>(4 * QK), cgh);
++        cgh.parallel_for(
++            nd_range<3>(range<3>(z_tot, r_pad, 16), range<3>(1, 8, 16)),
++            [=](nd_item<3> item) [[sycl::reqd_sub_group_size(16)]] {
++                const sub_group sg = item.get_sub_group();
++                const int lane = static_cast<int>(sg.get_local_linear_id());
++                const int ly   = static_cast<int>(item.get_local_id(1));
++                const int lid  = ly * 16 + lane;
++                constexpr int lsz = 8 * 16;
++
++                if (lid < NLUT) {
++                    lut_s[lid] = nf_traits<NF_KIND>::centroid(lid);
++                }
++
++                const int row = static_cast<int>(item.get_global_id(1));
++                const int z   = static_cast<int>(item.get_group(0));
++                const int cb  = z % n_blk_c;
++                const int tmp = z / n_blk_c;
++                const int i12 = tmp % ne12;
++                const int i13 = tmp / ne12;
++                const int i02 = i12 / r2;
++                const int i03 = i13 / r3;
++                const int c0  = cb * 4;
++                const int cnt = (ne11 - c0) < 4 ? (ne11 - c0) : 4;
++
++                const uint8_t * wrow = reinterpret_cast<const uint8_t *>(
++                    src0 + static_cast<size_t>(row < ne01 ? row : 0) * nb01
++                         + static_cast<size_t>(i02) * nb02
++                         + static_cast<size_t>(i03) * nb03);
++
++                constexpr int per_lane = QK / 16;
++                const int j0 = lane * per_lane;
++
++                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
++
++                for (int blk = 0; blk < n_blk; ++blk) {
++                    for (int m = 0; m < cnt; ++m) {
++                        const float * xm = reinterpret_cast<const float *>(
++                            src1 + static_cast<size_t>(c0 + m) * nb11
++                                 + static_cast<size_t>(i12) * nb12
++                                 + static_cast<size_t>(i13) * nb13) + static_cast<size_t>(blk) * QK;
++                        for (int k = lid; k < QK; k += lsz) {
++                            x_s[m * QK + k] = xm[k];
++                        }
++                    }
++                    item.barrier(access::fence_space::local_space);
++
++                    if (row < ne01) {
++                        const uint8_t * bp = wrow + static_cast<size_t>(blk) * BLK;
++                        const float d = half_at(bp);
++                        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
++#pragma unroll
++                        for (int p = 0; p < per_lane; ++p) {
++                            const int jj = j0 + p;
++                            const float w = lut_s[nf_traits<NF_KIND>::idx(bp, jj)];
++                            s0 = sycl::fma(w, x_s[0 * QK + jj], s0);
++                            if (cnt > 1) s1 = sycl::fma(w, x_s[1 * QK + jj], s1);
++                            if (cnt > 2) s2 = sycl::fma(w, x_s[2 * QK + jj], s2);
++                            if (cnt > 3) s3 = sycl::fma(w, x_s[3 * QK + jj], s3);
++                        }
++                        a0 = sycl::fma(s0, d, a0);
++                        if (cnt > 1) a1 = sycl::fma(s1, d, a1);
++                        if (cnt > 2) a2 = sycl::fma(s2, d, a2);
++                        if (cnt > 3) a3 = sycl::fma(s3, d, a3);
++                    }
++                    item.barrier(access::fence_space::local_space);
++                }
++
++                if (row < ne01) {
++                    const float sum0 = reduce_over_group(sg, a0, sycl::plus<float>());
++                    const float sum1 = (cnt > 1) ? reduce_over_group(sg, a1, sycl::plus<float>()) : 0.0f;
++                    const float sum2 = (cnt > 2) ? reduce_over_group(sg, a2, sycl::plus<float>()) : 0.0f;
++                    const float sum3 = (cnt > 3) ? reduce_over_group(sg, a3, sycl::plus<float>()) : 0.0f;
++                    if (lane == 0) {
++                        const size_t base_off = static_cast<size_t>(i12) * nb2 + static_cast<size_t>(i13) * nb3;
++                        reinterpret_cast<float *>(dst + base_off + static_cast<size_t>(c0 + 0) * nb1)[row] = sum0;
++                        if (cnt > 1) reinterpret_cast<float *>(dst + base_off + static_cast<size_t>(c0 + 1) * nb1)[row] = sum1;
++                        if (cnt > 2) reinterpret_cast<float *>(dst + base_off + static_cast<size_t>(c0 + 2) * nb1)[row] = sum2;
++                        if (cnt > 3) reinterpret_cast<float *>(dst + base_off + static_cast<size_t>(c0 + 3) * nb1)[row] = sum3;
++                    }
++                }
++            });
++    });
++}
++
++template <int NF_KIND>
++static void launch_mul_mm_fv51_tiled(
++        queue & q,
++        const char * src0, const char * src1, char * dst,
++        int ne00, int ne01, int ne02, int ne03,
++        size_t nb01, size_t nb02, size_t nb03,
++        int ne11, int ne12, int ne13,
++        size_t nb11, size_t nb12, size_t nb13,
++        size_t nb1, size_t nb2, size_t nb3) {
++    constexpr int QK   = nf_traits<NF_KIND>::QK;
++    constexpr int BLK  = nf_traits<NF_KIND>::BLK;
++    constexpr int NLUT = nf_traits<NF_KIND>::NLUT;
++    constexpr int BM   = 32;
++    constexpr int BN   = 16;
++
++    const size_t g_col = ((static_cast<size_t>(ne11) + BN - 1u) / BN) * 16u;
++    const size_t g_row = ((static_cast<size_t>(ne01) + BM - 1u) / BM) * 16u;
++    const size_t g_b   = static_cast<size_t>(ne12) * static_cast<size_t>(ne13);
++    const int n_blk    = ne00 / QK;
++    const int r2       = ne12 / ne02;
++    const int r3       = ne13 / ne03;
++
++    q.submit([&](handler & cgh) {
++        local_accessor<float, 1> lut_s(range<1>(32), cgh);
++        local_accessor<float, 1> As(range<1>(BM * QK), cgh);
++        local_accessor<float, 1> Bs(range<1>(BN * QK), cgh);
++        cgh.parallel_for(
++            nd_range<3>(range<3>(g_b, g_row, g_col), range<3>(1, 16, 16)),
++            [=](nd_item<3> item) [[sycl::reqd_sub_group_size(16)]] {
++                const int lx = static_cast<int>(item.get_local_id(2));
++                const int ly = static_cast<int>(item.get_local_id(1));
++                const int lid = ly * 16 + lx;
++                if (lid < NLUT) {
++                    lut_s[lid] = nf_traits<NF_KIND>::centroid(lid);
++                }
++
++                const int col_base = static_cast<int>(item.get_group(2)) * BN;
++                const int row_base = static_cast<int>(item.get_group(1)) * BM;
++                const int bidx     = static_cast<int>(item.get_group(0));
++
++                const int i12 = bidx % ne12;
++                const int i13 = bidx / ne12;
++                const int i02 = i12 / r2;
++                const int i03 = i13 / r3;
++
++                const char * base0 = src0 + static_cast<size_t>(i02) * nb02 + static_cast<size_t>(i03) * nb03;
++                const char * base1 = src1 + static_cast<size_t>(i12) * nb12 + static_cast<size_t>(i13) * nb13;
++
++                item.barrier(access::fence_space::local_space);
++
++                float acc0 = 0.0f;
++                float acc1 = 0.0f;
++
++                for (int blk = 0; blk < n_blk; ++blk) {
++                    for (int h = 0; h < 2; ++h) {
++                        const int r_loc = ly + h * 16;
++                        const int r_glb = row_base + r_loc;
++                        if (r_glb < ne01) {
++                            const uint8_t * bp = reinterpret_cast<const uint8_t *>(
++                                base0 + static_cast<size_t>(r_glb) * nb01) + static_cast<size_t>(blk) * BLK;
++                            const float d = half_at(bp);
++                            for (int j = lx; j < QK; j += 16) {
++                                As[r_loc * QK + j] = lut_s[nf_traits<NF_KIND>::idx(bp, j)] * d;
++                            }
++                        } else {
++                            for (int j = lx; j < QK; j += 16) {
++                                As[r_loc * QK + j] = 0.0f;
++                            }
++                        }
++                    }
++
++                    const int c_glb = col_base + ly;
++                    if (c_glb < ne11) {
++                        const float * xp = reinterpret_cast<const float *>(
++                            base1 + static_cast<size_t>(c_glb) * nb11) + static_cast<size_t>(blk) * QK;
++                        for (int j = lx; j < QK; j += 16) {
++                            Bs[ly * QK + j] = xp[j];
++                        }
++                    } else {
++                        for (int j = lx; j < QK; j += 16) {
++                            Bs[ly * QK + j] = 0.0f;
++                        }
++                    }
++                    item.barrier(access::fence_space::local_space);
++
++                    const int a0_off = ly * QK;
++                    const int a1_off = (ly + 16) * QK;
++                    const int b_off  = lx * QK;
++                    for (int k = 0; k < QK; ++k) {
++                        const float bv = Bs[b_off + k];
++                        acc0 = sycl::fma(As[a0_off + k], bv, acc0);
++                        acc1 = sycl::fma(As[a1_off + k], bv, acc1);
++                    }
++                    item.barrier(access::fence_space::local_space);
++                }
++
++                const int c_out = col_base + lx;
++                if (c_out < ne11) {
++                    float * out = reinterpret_cast<float *>(
++                        dst + static_cast<size_t>(c_out) * nb1
++                            + static_cast<size_t>(i12) * nb2
++                            + static_cast<size_t>(i13) * nb3);
++                    const int r0 = row_base + ly;
++                    const int r1 = r0 + 16;
++                    if (r0 < ne01) out[r0] = acc0;
++                    if (r1 < ne01) out[r1] = acc1;
++                }
++            });
++    });
++}
++
++} // anonymous namespace
++
++// ---------------------------------------------------------------------------
++// Public SYCL entrypoints
++// ---------------------------------------------------------------------------
++
++bool ggml_sycl_fv51_is_nf_type(enum ggml_type t) {
++    return t == GGML_TYPE_NF4_FV51 || t == GGML_TYPE_NF5_FV51 || t == GGML_TYPE_NF3_FV51;
++}
++
++bool ggml_sycl_fv51_supports_op(const struct ggml_tensor * op) {
++    if (op == nullptr) {
++        return false;
++    }
++    switch (op->op) {
++        case GGML_OP_FV51_ROT: {
++            // llama-model-loader weight_buft_supported probes with src[0]=w, src[1]=nullptr.
++            if (op->src[0] && !op->src[1]) {
++                return true;
++            }
++            if (!op->src[0] || !op->src[1] || !op->src[2]) {
++                ggml_sycl_downgrade("op=FV51_ROT path=cpu reason=missing-src");
++                return false;
++            }
++            if (op->src[0]->type != GGML_TYPE_F32 || op->src[1]->type != GGML_TYPE_F32 ||
++                op->src[2]->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
++                ggml_sycl_downgrade("op=FV51_ROT path=cpu reason=type");
++                return false;
++            }
++            const ggml_tensor * q = op->src[2];
++            const int64_t C  = op->src[0]->ne[0];
++            const int64_t nb = q->ne[0];
++            const int64_t hsz = (nb > 0) ? (C / nb) : 0;
++            if (nb != q->ne[1] || nb <= 0 || nb > 12 || op->src[1]->ne[0] != C ||
++                C <= 0 || C > 3072 || C % nb != 0 || hsz <= 0 || hsz > 1024 || (hsz & (hsz - 1)) != 0) {
++                ggml_sycl_downgrade("op=FV51_ROT path=cpu reason=shape");
++                return false;
++            }
++            return true;
++        }
++        case GGML_OP_FV51_EMBED: {
++            const ggml_tensor * tokens  = op->src[0];
++            const ggml_tensor * tier_t  = op->src[1];
++            const ggml_tensor * row_t   = op->src[2];
++            const ggml_tensor * q4      = op->src[3];
++            const ggml_tensor * q3      = op->src[4];
++            const ggml_tensor * tail_p  = op->src[5];
++            const ggml_tensor * tail_al = op->src[6];
++            const ggml_tensor * t0      = op->src[7];
++            const ggml_tensor * lut_t   = op->src[8];
++            const ggml_tensor * sg_t    = op->src[9];
++            const ggml_tensor * Q_t     = op->src[10];
++            // llama-model-loader weight_buft_supported probes with src[0]=w, src[1]=nullptr.
++            if (tokens && !tier_t) {
++                return true;
++            }
++            if (!tokens || !tier_t || !row_t || !q4 || !q3 || !tail_p || !tail_al || !t0 || !lut_t || !sg_t || !Q_t) {
++                ggml_sycl_downgrade("op=FV51_EMBED path=cpu reason=missing-src");
++                return false;
++            }
++            if (tokens->type != GGML_TYPE_I32 || tier_t->type != GGML_TYPE_I8 || row_t->type != GGML_TYPE_I32 ||
++                q4->type != GGML_TYPE_NF4_FV51 || q3->type != GGML_TYPE_NF3_FV51 || tail_p->type != GGML_TYPE_I8 ||
++                tail_al->type != GGML_TYPE_F16 || (t0->type != GGML_TYPE_F32 && t0->type != GGML_TYPE_F16) ||
++                lut_t->type != GGML_TYPE_I8 || sg_t->type != GGML_TYPE_F32 || Q_t->type != GGML_TYPE_F32 ||
++                op->type != GGML_TYPE_F32) {
++                ggml_sycl_downgrade("op=FV51_EMBED path=cpu reason=type");
++                return false;
++            }
++            const int64_t C  = op->ne[0];
++            const int64_t nb = Q_t->ne[0];
++            const int64_t hsz = (nb > 0) ? (C / nb) : 0;
++            if (C <= 0 || C > 3072 || nb != Q_t->ne[1] || nb <= 0 || nb > 12 || C % nb != 0 ||
++                hsz <= 0 || hsz > 1024 || (hsz & (hsz - 1)) != 0 ||
++                C % 576 != 0 || C % 128 != 0 || sg_t->ne[0] != C || lut_t->ne[0] != 4 || lut_t->ne[1] != 1024 ||
++                q4->ne[0] != C || q3->ne[0] != C || t0->ne[0] != C ||
++                tier_t->ne[0] <= 0 || row_t->ne[0] != tier_t->ne[0]) {
++                ggml_sycl_downgrade("op=FV51_EMBED path=cpu reason=shape");
++                return false;
++            }
++            return true;
++        }
++        case GGML_OP_FV51_TRELLIS_MM: {
++            const ggml_tensor * pay   = op->src[0];
++            const ggml_tensor * al    = op->src[1];
++            const ggml_tensor * lut_t = op->src[2];
++            const ggml_tensor * x_t   = op->src[3];
++            // llama-model-loader weight_buft_supported probes with src[0]=w, src[1]=nullptr.
++            if (pay && !al) {
++                return true;
++            }
++            if (!pay || !al || !lut_t || !x_t) {
++                ggml_sycl_downgrade("op=FV51_TRELLIS_MM path=cpu reason=missing-src");
++                return false;
++            }
++            if (pay->type != GGML_TYPE_I8 || al->type != GGML_TYPE_F16 || lut_t->type != GGML_TYPE_I8 ||
++                x_t->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
++                ggml_sycl_downgrade("op=FV51_TRELLIS_MM path=cpu reason=type");
++                return false;
++            }
++            const int rate   = ggml_get_op_params_i32(op, 0);
++            const int n_cols = ggml_get_op_params_i32(op, 1);
++            if (rate < 4 || rate > 8 || n_cols <= 0 || n_cols % 576 != 0 || x_t->ne[0] != n_cols ||
++                lut_t->ne[0] != 4 || lut_t->ne[1] * lut_t->ne[2] * lut_t->ne[3] < 1024 ||
++                pay->ne[1] != op->ne[0] || al->ne[0] != op->ne[0]) {
++                ggml_sycl_downgrade("op=FV51_TRELLIS_MM path=cpu reason=shape");
++                return false;
++            }
++            return true;
++        }
++        case GGML_OP_FV51_TRELLIS_MM_ID: {
++            const ggml_tensor * pay   = op->src[0];
++            const ggml_tensor * al    = op->src[1];
++            const ggml_tensor * meta  = op->src[2];
++            const ggml_tensor * lut_t = op->src[3];
++            const ggml_tensor * x_t   = op->src[4];
++            const ggml_tensor * ids   = op->src[5];
++            // llama-model-loader weight_buft_supported probes with src[0]=w, src[1]=nullptr.
++            if (pay && !al) {
++                return true;
++            }
++            if (!pay || !al || !meta || !lut_t || !x_t || !ids) {
++                ggml_sycl_downgrade("op=FV51_TRELLIS_MM_ID path=cpu reason=missing-src");
++                return false;
++            }
++            if (pay->type != GGML_TYPE_I8 || al->type != GGML_TYPE_F16 || meta->type != GGML_TYPE_I32 ||
++                lut_t->type != GGML_TYPE_I8 || x_t->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 ||
++                op->type != GGML_TYPE_F32) {
++                ggml_sycl_downgrade("op=FV51_TRELLIS_MM_ID path=cpu reason=type");
++                return false;
++            }
++            if (meta->ne[0] != 4 || al->ne[1] != meta->ne[1] || al->ne[0] != op->ne[0] ||
++                x_t->ne[0] % 576 != 0 || lut_t->ne[0] != 4 ||
++                lut_t->ne[1] * lut_t->ne[2] * lut_t->ne[3] < 1024 ||
++                ids->ne[0] != op->ne[1] || ids->ne[1] != op->ne[2] ||
++                (x_t->ne[1] != 1 && x_t->ne[1] != ids->ne[0])) {
++                ggml_sycl_downgrade("op=FV51_TRELLIS_MM_ID path=cpu reason=shape");
++                return false;
++            }
++            return true;
++        }
++        case GGML_OP_MUL_MAT: {
++            const ggml_tensor * a = op->src[0];
++            const ggml_tensor * b = op->src[1];
++            if (!a || !b || !ggml_sycl_fv51_is_nf_type(a->type)) {
++                return false;
++            }
++            if (b->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
++                ggml_sycl_downgrade("op=MUL_MAT type=%s k=%d path=cpu reason=type", ggml_type_name(a->type), (int) a->ne[0]);
++                return false;
++            }
++            if (a->ne[0] != b->ne[0] ||
++                a->ne[0] % ggml_blck_size(a->type) != 0 ||
++                a->view_offs % ggml_type_size(a->type) != 0 ||
++                !ggml_is_contiguous_rows(b) || b->nb[0] != sizeof(float) || op->nb[0] != sizeof(float)) {
++                ggml_sycl_downgrade("op=MUL_MAT type=%s k=%d path=cpu reason=shape", ggml_type_name(a->type), (int) a->ne[0]);
++                return false;
++            }
++            return true;
++        }
++        default:
++            return false;
++    }
++}
++
++void ggml_sycl_fv51_rot(ggml_backend_sycl_context & ctx, struct ggml_tensor * dst) {
++    const ggml_tensor * x  = dst->src[0];
++    const ggml_tensor * sg_t = dst->src[1];
++    const ggml_tensor * Q_t  = dst->src[2];
++    GGML_ASSERT(x && sg_t && Q_t && dst);
++
++    const char * src_p = static_cast<const char *>(x->data);
++    const float * sg_p = static_cast<const float *>(sg_t->data);
++    const float * Q_p  = static_cast<const float *>(Q_t->data);
++    char * dst_p       = static_cast<char *>(dst->data);
++
++    const size_t nbs1 = x->nb[1], nbs2 = x->nb[2], nbs3 = x->nb[3];
++    const size_t nbd1 = dst->nb[1], nbd2 = dst->nb[2], nbd3 = dst->nb[3];
++    const int ne1 = static_cast<int>(x->ne[1]);
++    const int ne2 = static_cast<int>(x->ne[2]);
++    const int ne3 = static_cast<int>(x->ne[3]);
++    const int C   = static_cast<int>(x->ne[0]);
++    const int nb  = static_cast<int>(Q_t->ne[0]);
++    const int inv = ggml_get_op_params_i32(dst, 0);
++    const int hsz = C / nb;
++    const size_t nrows = static_cast<size_t>(ne1) * static_cast<size_t>(ne2) * static_cast<size_t>(ne3);
++    if (nrows == 0) {
++        return;
++    }
++
++    queue & q = *ctx.stream();
++
++    if (hsz == 128 && nb >= 1 && nb <= 12) {
++        g_sycl_ftrace_kernel = "sycl_fv51_rot_sg16_128";
++        q.submit([&](handler & cgh) {
++            cgh.parallel_for(
++                nd_range<2>(range<2>(nrows, static_cast<size_t>(nb) * 16u), range<2>(1, 16)),
++                [=](nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
++                    const int row  = static_cast<int>(item.get_group(0));
++                    const int i    = static_cast<int>(item.get_group(1));
++                    const sub_group sgrp = item.get_sub_group();
++                    const int lane = static_cast<int>(sgrp.get_local_linear_id());
++
++                    const int i1 = row % ne1;
++                    const int i2 = (row / ne1) % ne2;
++                    const int i3 = row / (ne1 * ne2);
++
++                    const float * xp = reinterpret_cast<const float *>(
++                        src_p + static_cast<size_t>(i1) * nbs1 + static_cast<size_t>(i2) * nbs2 + static_cast<size_t>(i3) * nbs3);
++                    float * out = reinterpret_cast<float *>(
++                        dst_p + static_cast<size_t>(i1) * nbd1 + static_cast<size_t>(i2) * nbd2 + static_cast<size_t>(i3) * nbd3);
++
++                    float v[8];
++#pragma unroll
++                    for (int t = 0; t < 8; ++t) v[t] = 0.0f;
++                    for (int j = 0; j < nb; ++j) {
++                        const float qv = inv ? Q_p[j * nb + i] : Q_p[i * nb + j];
++                        const int b0 = j * 128 + lane;
++#pragma unroll
++                        for (int t = 0; t < 8; ++t) {
++                            float xv = xp[b0 + t * 16];
++                            if (!inv) xv *= sg_p[b0 + t * 16];
++                            v[t] = sycl::fma(qv, xv, v[t]);
++                        }
++                    }
++                    fwht_reg8_coal(v, lane, sgrp);
++                    constexpr float inv_s = 0.08838834764831844f; // 1 / sqrt(128)
++                    const int o0 = i * 128 + lane;
++#pragma unroll
++                    for (int t = 0; t < 8; ++t) {
++                        float val = v[t] * inv_s;
++                        if (inv) val *= sg_p[o0 + t * 16];
++                        out[o0 + t * 16] = val;
++                    }
++                });
++        });
++        return;
++    }
++
++    if (hsz == 256 && nb >= 1 && nb <= 12) {
++        g_sycl_ftrace_kernel = "sycl_fv51_rot_sg16_256";
++        q.submit([&](handler & cgh) {
++            cgh.parallel_for(
++                nd_range<2>(range<2>(nrows, static_cast<size_t>(nb) * 16u), range<2>(1, 16)),
++                [=](nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
++                    const int row  = static_cast<int>(item.get_group(0));
++                    const int i    = static_cast<int>(item.get_group(1));
++                    const sub_group sgrp = item.get_sub_group();
++                    const int lane = static_cast<int>(sgrp.get_local_linear_id());
++
++                    const int i1 = row % ne1;
++                    const int i2 = (row / ne1) % ne2;
++                    const int i3 = row / (ne1 * ne2);
++
++                    const float * xp = reinterpret_cast<const float *>(
++                        src_p + static_cast<size_t>(i1) * nbs1 + static_cast<size_t>(i2) * nbs2 + static_cast<size_t>(i3) * nbs3);
++                    float * out = reinterpret_cast<float *>(
++                        dst_p + static_cast<size_t>(i1) * nbd1 + static_cast<size_t>(i2) * nbd2 + static_cast<size_t>(i3) * nbd3);
++
++                    float v[16];
++#pragma unroll
++                    for (int t = 0; t < 16; ++t) v[t] = 0.0f;
++                    for (int j = 0; j < nb; ++j) {
++                        const float qv = inv ? Q_p[j * nb + i] : Q_p[i * nb + j];
++                        const int b0 = j * 256 + lane;
++#pragma unroll
++                        for (int t = 0; t < 16; ++t) {
++                            float xv = xp[b0 + t * 16];
++                            if (!inv) xv *= sg_p[b0 + t * 16];
++                            v[t] = sycl::fma(qv, xv, v[t]);
++                        }
++                    }
++                    fwht_reg16_coal(v, lane, sgrp);
++                    constexpr float inv_s = 0.0625f; // 1 / sqrt(256)
++                    const int o0 = i * 256 + lane;
++#pragma unroll
++                    for (int t = 0; t < 16; ++t) {
++                        float val = v[t] * inv_s;
++                        if (inv) val *= sg_p[o0 + t * 16];
++                        out[o0 + t * 16] = val;
++                    }
++                });
++        });
++        return;
++    }
++
++    if (hsz == 1024 && nb >= 1 && nb <= 3) {
++        g_sycl_ftrace_kernel = "sycl_fv51_rot_sg16_1024";
++        q.submit([&](handler & cgh) {
++            local_accessor<float, 1> ys(range<1>(1024), cgh);
++            cgh.parallel_for(
++                nd_range<2>(range<2>(nrows, static_cast<size_t>(nb) * 64u), range<2>(1, 64)),
++                [=](nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
++                    const int row  = static_cast<int>(item.get_group(0));
++                    const int i    = static_cast<int>(item.get_group(1));
++                    const sub_group sgrp = item.get_sub_group();
++                    const int sub  = static_cast<int>(sgrp.get_group_linear_id());
++                    const int lane = static_cast<int>(sgrp.get_local_linear_id());
++
++                    const int i1 = row % ne1;
++                    const int i2 = (row / ne1) % ne2;
++                    const int i3 = row / (ne1 * ne2);
++
++                    const float * xp = reinterpret_cast<const float *>(
++                        src_p + static_cast<size_t>(i1) * nbs1 + static_cast<size_t>(i2) * nbs2 + static_cast<size_t>(i3) * nbs3);
++                    float * out = reinterpret_cast<float *>(
++                        dst_p + static_cast<size_t>(i1) * nbd1 + static_cast<size_t>(i2) * nbd2 + static_cast<size_t>(i3) * nbd3);
++
++                    float v[16];
++#pragma unroll
++                    for (int t = 0; t < 16; ++t) v[t] = 0.0f;
++                    for (int j = 0; j < nb; ++j) {
++                        const float qv = inv ? Q_p[j * nb + i] : Q_p[i * nb + j];
++                        const int b0 = j * 1024 + sub * 256 + lane;
++#pragma unroll
++                        for (int t = 0; t < 16; ++t) {
++                            float xv = xp[b0 + t * 16];
++                            if (!inv) xv *= sg_p[b0 + t * 16];
++                            v[t] = sycl::fma(qv, xv, v[t]);
++                        }
++                    }
++                    fwht_reg16_coal(v, lane, sgrp);
++                    const int s0 = sub * 256 + lane;
++#pragma unroll
++                    for (int t = 0; t < 16; ++t) {
++                        ys[s0 + t * 16] = v[t];
++                    }
++                    item.barrier(access::fence_space::local_space);
++
++                    constexpr float inv_s = 0.03125f; // 1 / sqrt(1024)
++                    const int o0 = i * 1024 + sub * 256 + lane;
++#pragma unroll
++                    for (int t = 0; t < 16; ++t) {
++                        const int k = t * 16 + lane;
++                        const float a = ys[k];
++                        const float b = ys[k + 256];
++                        const float c = ys[k + 512];
++                        const float d = ys[k + 768];
++                        float val;
++                        if (sub == 0)      val = (a + b) + (c + d);
++                        else if (sub == 1) val = (a - b) + (c - d);
++                        else if (sub == 2) val = (a + b) - (c + d);
++                        else               val = (a - b) - (c - d);
++                        val *= inv_s;
++                        if (inv) val *= sg_p[o0 + t * 16];
++                        out[o0 + t * 16] = val;
++                    }
++                });
++        });
++        return;
++    }
++
++    g_sycl_ftrace_kernel = "sycl_fv51_rot_generic";
++    q.submit([&](handler & cgh) {
++        local_accessor<float, 1> xs(range<1>(3072), cgh);
++        local_accessor<float, 1> y(range<1>(1024), cgh);
++        local_accessor<float, 1> qs(range<1>(144), cgh);
++        cgh.parallel_for(
++            nd_range<1>(range<1>(nrows * 256u), range<1>(256)),
++            [=](nd_item<1> item) {
++                const int row = static_cast<int>(item.get_group(0));
++                const int tid = static_cast<int>(item.get_local_id(0));
++                constexpr int nth = 256;
++                const int i1 = row % ne1;
++                const int i2 = (row / ne1) % ne2;
++                const int i3 = row / (ne1 * ne2);
++
++                const float * xp = reinterpret_cast<const float *>(
++                    src_p + static_cast<size_t>(i1) * nbs1 + static_cast<size_t>(i2) * nbs2 + static_cast<size_t>(i3) * nbs3);
++                float * out = reinterpret_cast<float *>(
++                    dst_p + static_cast<size_t>(i1) * nbd1 + static_cast<size_t>(i2) * nbd2 + static_cast<size_t>(i3) * nbd3);
++
++                if (!inv) {
++                    for (int i = tid; i < C; i += nth) xs[i] = xp[i] * sg_p[i];
++                } else {
++                    for (int i = tid; i < C; i += nth) xs[i] = xp[i];
++                }
++                item.barrier(access::fence_space::local_space);
++                rot_row_slm(sg_p, Q_p, out, xs, y, qs, nb, hsz, inv, tid, nth, item);
++            });
++    });
++}
++
++void ggml_sycl_fv51_embed(ggml_backend_sycl_context & ctx, struct ggml_tensor * dst) {
++    const ggml_tensor * tokens  = dst->src[0];
++    const ggml_tensor * tier_t  = dst->src[1];
++    const ggml_tensor * row_t   = dst->src[2];
++    const ggml_tensor * q4      = dst->src[3];
++    const ggml_tensor * q3      = dst->src[4];
++    const ggml_tensor * tail_p  = dst->src[5];
++    const ggml_tensor * tail_al = dst->src[6];
++    const ggml_tensor * t0      = dst->src[7];
++    const ggml_tensor * lut_t   = dst->src[8];
++    const ggml_tensor * sg_t    = dst->src[9];
++    const ggml_tensor * Q_t     = dst->src[10];
++    GGML_ASSERT(tokens && tier_t && row_t && q4 && q3 && tail_p && tail_al && t0 && lut_t && sg_t && Q_t);
++
++    const int C     = static_cast<int>(dst->ne[0]);
++    const int n_tok = static_cast<int>(dst->ne[1]);
++    const int nb    = static_cast<int>(Q_t->ne[0]);
++    if (n_tok <= 0) {
++        return;
++    }
++
++    const int32_t * tok_p  = static_cast<const int32_t *>(tokens->data);
++    const uint8_t * tier_p = static_cast<const uint8_t *>(tier_t->data);
++    const int32_t * row_p  = static_cast<const int32_t *>(row_t->data);
++    const char * q4_p      = static_cast<const char *>(q4->data);
++    const char * q3_p      = static_cast<const char *>(q3->data);
++    const char * tp_p      = static_cast<const char *>(tail_p->data);
++    const uint8_t * ta_p   = static_cast<const uint8_t *>(tail_al->data);
++    const char * t0_p      = static_cast<const char *>(t0->data);
++    const uint8_t * lut_p  = static_cast<const uint8_t *>(lut_t->data);
++    const float * sg_p     = static_cast<const float *>(sg_t->data);
++    const float * Q_p      = static_cast<const float *>(Q_t->data);
++    char * dst_p           = static_cast<char *>(dst->data);
++
++    const size_t nb_q4_1 = q4->nb[1];
++    const size_t nb_q3_1 = q3->nb[1];
++    const size_t nb_tp_1 = tail_p->nb[1];
++    const size_t nb_ta_0 = tail_al->nb[0];
++    const size_t nb_t0_1 = t0->nb[1];
++    const size_t nb_d1   = dst->nb[1];
++    const int t0_is_f16  = (t0->type == GGML_TYPE_F16) ? 1 : 0;
++
++    g_sycl_ftrace_kernel = "sycl_fv51_embed";
++    queue & q = *ctx.stream();
++    q.submit([&](handler & cgh) {
++        local_accessor<float, 1> xs(range<1>(3072), cgh);
++        local_accessor<float, 1> y(range<1>(1024), cgh);
++        local_accessor<float, 1> qs(range<1>(144), cgh);
++        local_accessor<float, 1> lut4_s(range<1>(16), cgh);
++        local_accessor<float, 1> lut3_s(range<1>(8), cgh);
++        cgh.parallel_for(
++            nd_range<1>(range<1>(static_cast<size_t>(n_tok) * 256u), range<1>(256)),
++            [=](nd_item<1> item) {
++                const int tok_idx = static_cast<int>(item.get_group(0));
++                const int tid     = static_cast<int>(item.get_local_id(0));
++                constexpr int nth = 256;
++
++                if (tid < 16) lut4_s[tid] = nf4_centroid(tid);
++                if (tid < 8)  lut3_s[tid] = nf3_centroid(tid);
++                item.barrier(access::fence_space::local_space);
++
++                const int tok    = tok_p[tok_idx];
++                const uint8_t ti = tier_p[tok];
++                const int rowsel = row_p[tok];
++                float * out = reinterpret_cast<float *>(dst_p + static_cast<size_t>(tok_idx) * nb_d1);
++
++                for (int j = tid; j < C; j += nth) {
++                    float v;
++                    if (ti == 0) {
++                        const uint8_t * rp = reinterpret_cast<const uint8_t *>(q4_p + static_cast<size_t>(rowsel) * nb_q4_1);
++                        const uint8_t * bp = rp + static_cast<size_t>(j / 128) * 66u;
++                        v = lut4_s[nf4_idx(bp, j & 127)] * half_at(bp);
++                    } else if (ti == 1) {
++                        const uint8_t * rp = reinterpret_cast<const uint8_t *>(q3_p + static_cast<size_t>(rowsel) * nb_q3_1);
++                        const uint8_t * bp = rp + static_cast<size_t>(j / 128) * 50u;
++                        v = lut3_s[nf3_idx(bp, j & 127)] * half_at(bp);
++                    } else if (ti == 2) {
++                        const uint8_t * rp = reinterpret_cast<const uint8_t *>(tp_p + static_cast<size_t>(rowsel) * nb_tp_1);
++                        const int tile = j / 576;
++                        const int rem  = j - tile * 576;
++                        const int t    = rem >> 2;
++                        const int lane = rem & 3;
++                        const uint8_t * tp = rp + static_cast<size_t>(tile) * 126u;
++                        const uint32_t idx = trellis_idx(tp, 7, t, 126);
++                        const f4 c = cb4_scaled(lut_p, idx);
++                        const float al = half_at(ta_p + static_cast<size_t>(rowsel) * nb_ta_0);
++                        const float cv = (lane == 0) ? c.s0 : (lane == 1) ? c.s1 : (lane == 2) ? c.s2 : c.s3;
++                        v = cv * al;
++                    } else {
++                        if (t0_is_f16) {
++                            const uint8_t * tp0 = reinterpret_cast<const uint8_t *>(t0_p + static_cast<size_t>(rowsel) * nb_t0_1);
++                            v = half_at(tp0 + static_cast<size_t>(j) * 2u);
++                        } else {
++                            const float * tp0 = reinterpret_cast<const float *>(t0_p + static_cast<size_t>(rowsel) * nb_t0_1);
++                            v = tp0[j];
++                        }
++                    }
++                    xs[j] = v;
++                }
++                item.barrier(access::fence_space::local_space);
++
++                if (ti >= 3 || nb <= 0) {
++                    for (int j = tid; j < C; j += nth) {
++                        out[j] = xs[j];
++                    }
++                    return;
++                }
++                rot_row_slm(sg_p, Q_p, out, xs, y, qs, nb, C / nb, 1, tid, nth, item);
++            });
++    });
++}
++
++void ggml_sycl_fv51_trellis_mm(ggml_backend_sycl_context & ctx, struct ggml_tensor * dst) {
++    const ggml_tensor * pay   = dst->src[0];
++    const ggml_tensor * alpha = dst->src[1];
++    const ggml_tensor * lut_t = dst->src[2];
++    const ggml_tensor * x_t   = dst->src[3];
++    GGML_ASSERT(pay && alpha && lut_t && x_t && dst);
++
++    const int R      = static_cast<int>(dst->ne[0]);
++    const int N      = static_cast<int>(dst->ne[1]);
++    const int n_cols = static_cast<int>(x_t->ne[0]);
++    const int ntr    = n_cols / 576;
++    const int rate   = ggml_get_op_params_i32(dst, 0);
++    const int ne12   = static_cast<int>(x_t->ne[2]);
++    const int ne13   = static_cast<int>(x_t->ne[3]);
++    if (R <= 0 || N <= 0 || ne12 <= 0 || ne13 <= 0) {
++        return;
++    }
++
++    const uint32_t * cb65k = fv51_get_cb65k(ctx, static_cast<const uint8_t *>(lut_t->data));
++    const char * pay_p     = static_cast<const char *>(pay->data);
++    const uint8_t * al_p   = static_cast<const uint8_t *>(alpha->data);
++    const char * x_p       = static_cast<const char *>(x_t->data);
++    char * dst_p           = static_cast<char *>(dst->data);
++
++    const size_t nb_p1 = pay->nb[1];
++    const size_t nb_x1 = x_t->nb[1], nb_x2 = x_t->nb[2], nb_x3 = x_t->nb[3];
++    const size_t nb_d1 = dst->nb[1], nb_d2 = dst->nb[2], nb_d3 = dst->nb[3];
++    const size_t r_pad = ((static_cast<size_t>(R) + 7u) / 8u) * 8u;
++    const int tile_bytes = 18 * rate;
++
++    queue & q = *ctx.stream();
++
++    if (N == 1) {
++        g_sycl_ftrace_kernel = "sycl_fv51_trellis_mm_n1";
++        const size_t nbatch = static_cast<size_t>(ne12) * static_cast<size_t>(ne13);
++        q.submit([&](handler & cgh) {
++            local_accessor<float, 1>   x_s(range<1>(576), cgh);
++            local_accessor<uint8_t, 1> tile_s(range<1>(8 * 148), cgh);
++            cgh.parallel_for(
++                nd_range<3>(range<3>(nbatch, r_pad, 16), range<3>(1, 8, 16)),
++                [=](nd_item<3> item) [[sycl::reqd_sub_group_size(16)]] {
++                    const sub_group sg = item.get_sub_group();
++                    const int lane = static_cast<int>(sg.get_local_linear_id());
++                    const int ly   = static_cast<int>(item.get_local_id(1));
++                    const int lid  = ly * 16 + lane;
++                    constexpr int lsz = 8 * 16;
++
++                    const int row  = static_cast<int>(item.get_global_id(1));
++                    const int bidx = static_cast<int>(item.get_group(0));
++                    const int i12  = bidx % ne12;
++                    const int i13  = bidx / ne12;
++
++                    const uint8_t * prows = reinterpret_cast<const uint8_t *>(
++                        pay_p + static_cast<size_t>(row < R ? row : 0) * nb_p1);
++                    const float * xp = reinterpret_cast<const float *>(
++                        x_p + static_cast<size_t>(i12) * nb_x2 + static_cast<size_t>(i13) * nb_x3);
++
++                    float acc = 0.0f;
++                    for (int tile = 0; tile < ntr; ++tile) {
++                        const float * xt = xp + static_cast<size_t>(tile) * 576u;
++                        for (int k = lid; k < 576; k += lsz) {
++                            x_s[k] = xt[k];
++                        }
++                        item.barrier(access::fence_space::local_space);
++
++                        if (row < R) {
++                            uint8_t * tb = &tile_s[ly * 148];
++                            load_tile_slm(tb, prows + static_cast<size_t>(tile) * tile_bytes, tile_bytes, lane);
++                            group_barrier(sg);
++
++                            for (int t = lane; t < 144; t += 16) {
++                                const uint32_t idx = trellis_idx_wrapped(tb, rate, t);
++                                const f4 c = cb4_from_u32(cb65k[idx]);
++                                const int k4 = t << 2;
++                                acc = sycl::fma(c.s0, x_s[k4 + 0], acc);
++                                acc = sycl::fma(c.s1, x_s[k4 + 1], acc);
++                                acc = sycl::fma(c.s2, x_s[k4 + 2], acc);
++                                acc = sycl::fma(c.s3, x_s[k4 + 3], acc);
++                            }
++                        }
++                        item.barrier(access::fence_space::local_space);
++                    }
++
++                    if (row < R) {
++                        const float sum = reduce_over_group(sg, acc, sycl::plus<float>());
++                        if (lane == 0) {
++                            const float scale = half_at(al_p + static_cast<size_t>(row) * 2u) * (1.0f / 36.0f);
++                            float * out = reinterpret_cast<float *>(
++                                dst_p + static_cast<size_t>(i12) * nb_d2 + static_cast<size_t>(i13) * nb_d3);
++                            out[row] = sum * scale;
++                        }
++                    }
++                });
++        });
++        return;
++    }
++
++    g_sycl_ftrace_kernel = "sycl_fv51_trellis_mm_bm4";
++    const int n_blk_n  = (N + 3) / 4;
++    const size_t z_tot = static_cast<size_t>(n_blk_n) * static_cast<size_t>(ne12) * static_cast<size_t>(ne13);
++    q.submit([&](handler & cgh) {
++        local_accessor<float, 1>   x_s(range<1>(4 * 576), cgh);
++        local_accessor<uint8_t, 1> tile_s(range<1>(8 * 148), cgh);
++        cgh.parallel_for(
++            nd_range<3>(range<3>(z_tot, r_pad, 16), range<3>(1, 8, 16)),
++            [=](nd_item<3> item) [[sycl::reqd_sub_group_size(16)]] {
++                const sub_group sg = item.get_sub_group();
++                const int lane = static_cast<int>(sg.get_local_linear_id());
++                const int ly   = static_cast<int>(item.get_local_id(1));
++                const int lid  = ly * 16 + lane;
++                constexpr int lsz = 8 * 16;
++
++                const int row = static_cast<int>(item.get_global_id(1));
++                const int z   = static_cast<int>(item.get_group(0));
++                const int nb_i = z % n_blk_n;
++                const int tmp  = z / n_blk_n;
++                const int i12  = tmp % ne12;
++                const int i13  = tmp / ne12;
++                const int n0   = nb_i * 4;
++                const int cnt  = (N - n0) < 4 ? (N - n0) : 4;
++
++                const uint8_t * prows = reinterpret_cast<const uint8_t *>(
++                    pay_p + static_cast<size_t>(row < R ? row : 0) * nb_p1);
++
++                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
++
++                for (int tile = 0; tile < ntr; ++tile) {
++                    for (int m = 0; m < cnt; ++m) {
++                        const float * xm = reinterpret_cast<const float *>(
++                            x_p + static_cast<size_t>(n0 + m) * nb_x1
++                                + static_cast<size_t>(i12) * nb_x2
++                                + static_cast<size_t>(i13) * nb_x3) + static_cast<size_t>(tile) * 576u;
++                        for (int k = lid; k < 576; k += lsz) {
++                            x_s[m * 576 + k] = xm[k];
++                        }
++                    }
++                    item.barrier(access::fence_space::local_space);
++
++                    if (row < R) {
++                        uint8_t * tb = &tile_s[ly * 148];
++                        load_tile_slm(tb, prows + static_cast<size_t>(tile) * tile_bytes, tile_bytes, lane);
++                        group_barrier(sg);
++
++                        for (int t = lane; t < 144; t += 16) {
++                            const uint32_t idx = trellis_idx_wrapped(tb, rate, t);
++                            const f4 c = cb4_from_u32(cb65k[idx]);
++                            const int k4 = t << 2;
++                            a0 = sycl::fma(c.s0, x_s[0 * 576 + k4 + 0], a0);
++                            a0 = sycl::fma(c.s1, x_s[0 * 576 + k4 + 1], a0);
++                            a0 = sycl::fma(c.s2, x_s[0 * 576 + k4 + 2], a0);
++                            a0 = sycl::fma(c.s3, x_s[0 * 576 + k4 + 3], a0);
++                            if (cnt > 1) {
++                                a1 = sycl::fma(c.s0, x_s[1 * 576 + k4 + 0], a1);
++                                a1 = sycl::fma(c.s1, x_s[1 * 576 + k4 + 1], a1);
++                                a1 = sycl::fma(c.s2, x_s[1 * 576 + k4 + 2], a1);
++                                a1 = sycl::fma(c.s3, x_s[1 * 576 + k4 + 3], a1);
++                            }
++                            if (cnt > 2) {
++                                a2 = sycl::fma(c.s0, x_s[2 * 576 + k4 + 0], a2);
++                                a2 = sycl::fma(c.s1, x_s[2 * 576 + k4 + 1], a2);
++                                a2 = sycl::fma(c.s2, x_s[2 * 576 + k4 + 2], a2);
++                                a2 = sycl::fma(c.s3, x_s[2 * 576 + k4 + 3], a2);
++                            }
++                            if (cnt > 3) {
++                                a3 = sycl::fma(c.s0, x_s[3 * 576 + k4 + 0], a3);
++                                a3 = sycl::fma(c.s1, x_s[3 * 576 + k4 + 1], a3);
++                                a3 = sycl::fma(c.s2, x_s[3 * 576 + k4 + 2], a3);
++                                a3 = sycl::fma(c.s3, x_s[3 * 576 + k4 + 3], a3);
++                            }
++                        }
++                    }
++                    item.barrier(access::fence_space::local_space);
++                }
++
++                if (row < R) {
++                    const float sum0 = reduce_over_group(sg, a0, sycl::plus<float>());
++                    const float sum1 = (cnt > 1) ? reduce_over_group(sg, a1, sycl::plus<float>()) : 0.0f;
++                    const float sum2 = (cnt > 2) ? reduce_over_group(sg, a2, sycl::plus<float>()) : 0.0f;
++                    const float sum3 = (cnt > 3) ? reduce_over_group(sg, a3, sycl::plus<float>()) : 0.0f;
++                    if (lane == 0) {
++                        const float scale = half_at(al_p + static_cast<size_t>(row) * 2u) * (1.0f / 36.0f);
++                        const size_t base = static_cast<size_t>(i12) * nb_d2 + static_cast<size_t>(i13) * nb_d3;
++                        reinterpret_cast<float *>(dst_p + base + static_cast<size_t>(n0 + 0) * nb_d1)[row] = sum0 * scale;
++                        if (cnt > 1) reinterpret_cast<float *>(dst_p + base + static_cast<size_t>(n0 + 1) * nb_d1)[row] = sum1 * scale;
++                        if (cnt > 2) reinterpret_cast<float *>(dst_p + base + static_cast<size_t>(n0 + 2) * nb_d1)[row] = sum2 * scale;
++                        if (cnt > 3) reinterpret_cast<float *>(dst_p + base + static_cast<size_t>(n0 + 3) * nb_d1)[row] = sum3 * scale;
++                    }
++                }
++            });
++    });
++}
++
++void ggml_sycl_fv51_trellis_mm_id(ggml_backend_sycl_context & ctx, struct ggml_tensor * dst) {
++    const ggml_tensor * pay   = dst->src[0];
++    const ggml_tensor * alpha = dst->src[1];
++    const ggml_tensor * meta  = dst->src[2];
++    const ggml_tensor * lut_t = dst->src[3];
++    const ggml_tensor * x_t   = dst->src[4];
++    const ggml_tensor * ids   = dst->src[5];
++    GGML_ASSERT(pay && alpha && meta && lut_t && x_t && ids && dst);
++
++    const int R        = static_cast<int>(dst->ne[0]);
++    const int n_used   = static_cast<int>(dst->ne[1]);
++    const int n_tok    = static_cast<int>(dst->ne[2]);
++    const int n_expert = static_cast<int>(alpha->ne[1]);
++    const int ne11     = static_cast<int>(x_t->ne[1]);
++    const int K        = static_cast<int>(x_t->ne[0]);
++    const int ntr      = K / 576;
++    const int is_dn    = ggml_get_op_params_i32(dst, 0);
++    if (R <= 0 || n_used <= 0 || n_tok <= 0) {
++        return;
++    }
++
++    const uint32_t * cb65k = fv51_get_cb65k(ctx, static_cast<const uint8_t *>(lut_t->data));
++    const char * pay_p     = static_cast<const char *>(pay->data);
++    const char * al_p      = static_cast<const char *>(alpha->data);
++    const char * meta_p    = static_cast<const char *>(meta->data);
++    const char * ids_p     = static_cast<const char *>(ids->data);
++    const char * x_p       = static_cast<const char *>(x_t->data);
++    char * dst_p           = static_cast<char *>(dst->data);
++
++    const size_t nb_a1 = alpha->nb[1];
++    const size_t nb_m1 = meta->nb[1];
++    const size_t nbi0  = ids->nb[0], nbi1 = ids->nb[1];
++    const size_t nb_x1 = x_t->nb[1], nb_x2 = x_t->nb[2];
++    const size_t nb_d1 = dst->nb[1], nb_d2 = dst->nb[2];
++    const size_t r_pad = ((static_cast<size_t>(R) + 7u) / 8u) * 8u;
++
++    queue & q = *ctx.stream();
++
++    if (n_tok > 1 && n_expert <= 256) {
++        g_sycl_ftrace_kernel = "sycl_fv51_trellis_mm_id_bm4";
++        const int tot_pairs  = n_used * n_tok;
++        const int max_chunks = tot_pairs; // upper bound: at most 1 chunk per (tok, used) pair
++
++        ggml_sycl_pool_alloc<int32_t> pairs_buf(ctx.pool(), static_cast<size_t>(tot_pairs));
++        ggml_sycl_pool_alloc<int32_t> chunks_buf(ctx.pool(), static_cast<size_t>(max_chunks) * 3u);
++        ggml_sycl_pool_alloc<int32_t> nchunks_buf(ctx.pool(), 1u);
++
++        int32_t * out_pairs   = pairs_buf.get();
++        int32_t * out_chunks  = chunks_buf.get();
++        int32_t * out_nchunks = nchunks_buf.get();
++
++        // 1. Device-side route-pack into expert-grouped BM=4 chunks (zero host sync).
++        q.submit([&](handler & cgh) {
++            local_accessor<int32_t, 1> lcnt(range<1>(257), cgh);
++            local_accessor<int32_t, 1> lcur(range<1>(257), cgh);
++            cgh.parallel_for(
++                nd_range<1>(range<1>(64), range<1>(64)),
++                [=](nd_item<1> item) {
++                    const int tid = static_cast<int>(item.get_local_id(0));
++                    for (int i = tid; i <= n_expert; i += 64) {
++                        lcnt[i] = 0;
++                    }
++                    item.barrier(access::fence_space::local_space);
++
++                    if (tid == 0) {
++                        for (int tok = 0; tok < n_tok; ++tok) {
++                            for (int used = 0; used < n_used; ++used) {
++                                const int ex = *reinterpret_cast<const int32_t *>(
++                                    ids_p + static_cast<size_t>(used) * nbi0 + static_cast<size_t>(tok) * nbi1);
++                                const int b = (ex >= 0 && ex < n_expert) ? ex : n_expert;
++                                lcnt[b] += 1;
++                            }
++                        }
++                        int off = 0;
++                        int nc  = 0;
++                        for (int b = 0; b <= n_expert; ++b) {
++                            int c = lcnt[b];
++                            lcur[b] = off;
++                            const int ex_val = (b < n_expert) ? b : -1;
++                            int pos = off;
++                            while (c > 0) {
++                                const int take = c > 4 ? 4 : c;
++                                out_chunks[nc * 3 + 0] = ex_val;
++                                out_chunks[nc * 3 + 1] = pos;
++                                out_chunks[nc * 3 + 2] = take;
++                                nc  += 1;
++                                pos += take;
++                                c   -= take;
++                            }
++                            off += lcnt[b];
++                        }
++                        out_nchunks[0] = nc;
++
++                        for (int tok = 0; tok < n_tok; ++tok) {
++                            for (int used = 0; used < n_used; ++used) {
++                                const int ex = *reinterpret_cast<const int32_t *>(
++                                    ids_p + static_cast<size_t>(used) * nbi0 + static_cast<size_t>(tok) * nbi1);
++                                const int b = (ex >= 0 && ex < n_expert) ? ex : n_expert;
++                                out_pairs[lcur[b]++] = (tok << 16) | used;
++                            }
++                        }
++                    }
++                });
++        });
++
++        // 2. Route-packed BM=4 MoE trellis product.
++        q.submit([&](handler & cgh) {
++            local_accessor<float, 1>   x_s(range<1>(4 * 576), cgh);
++            local_accessor<uint8_t, 1> tile_s(range<1>(8 * 148), cgh);
++            local_accessor<int32_t, 1> l_tok(range<1>(4), cgh);
++            local_accessor<int32_t, 1> l_used(range<1>(4), cgh);
++            cgh.parallel_for(
++                nd_range<3>(range<3>(static_cast<size_t>(max_chunks), r_pad, 16), range<3>(1, 8, 16)),
++                [=](nd_item<3> item) [[sycl::reqd_sub_group_size(16)]] {
++                    const int chunk_id = static_cast<int>(item.get_group(0));
++                    if (chunk_id >= out_nchunks[0]) {
++                        return;
++                    }
++                    const sub_group sg = item.get_sub_group();
++                    const int lane = static_cast<int>(sg.get_local_linear_id());
++                    const int ly   = static_cast<int>(item.get_local_id(1));
++                    const int lid  = ly * 16 + lane;
++                    constexpr int lsz = 8 * 16;
++                    const int row  = static_cast<int>(item.get_global_id(1));
++
++                    const int ex    = out_chunks[chunk_id * 3 + 0];
++                    const int start = out_chunks[chunk_id * 3 + 1];
++                    const int cnt   = out_chunks[chunk_id * 3 + 2];
++
++                    if (ex < 0) {
++                        if (row < R && lane == 0) {
++                            for (int m = 0; m < cnt; ++m) {
++                                const int pr   = out_pairs[start + m];
++                                const int tok  = pr >> 16;
++                                const int used = pr & 0xFFFF;
++                                float * out = reinterpret_cast<float *>(
++                                    dst_p + static_cast<size_t>(used) * nb_d1 + static_cast<size_t>(tok) * nb_d2);
++                                out[row] = 0.0f;
++                            }
++                        }
++                        return;
++                    }
++
++                    if (lid < cnt) {
++                        const int pr = out_pairs[start + lid];
++                        l_tok[lid]   = pr >> 16;
++                        l_used[lid]  = pr & 0xFFFF;
++                    }
++                    item.barrier(access::fence_space::local_space);
++
++                    const int col_r = is_dn ? 1 : 0;
++                    const int col_o = is_dn ? 3 : 2;
++                    const uint32_t * meta_ex = reinterpret_cast<const uint32_t *>(
++                        meta_p + static_cast<size_t>(ex) * nb_m1);
++                    const int r         = static_cast<int>(meta_ex[col_r]);
++                    const size_t ex_off = static_cast<size_t>(meta_ex[col_o]);
++                    const int tile_bytes = 18 * r;
++
++                    const uint8_t * paid = reinterpret_cast<const uint8_t *>(pay_p) + ex_off;
++                    const size_t row_off = static_cast<size_t>(row < R ? row : 0) * static_cast<size_t>(ntr) * static_cast<size_t>(tile_bytes);
++
++                    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
++
++                    for (int tile = 0; tile < ntr; ++tile) {
++                        for (int m = 0; m < cnt; ++m) {
++                            const int x_slot = (ne11 == 1) ? 0 : l_used[m];
++                            const float * xm = reinterpret_cast<const float *>(
++                                x_p + static_cast<size_t>(x_slot) * nb_x1 + static_cast<size_t>(l_tok[m]) * nb_x2)
++                                + static_cast<size_t>(tile) * 576u;
++                            for (int k = lid; k < 576; k += lsz) {
++                                x_s[m * 576 + k] = xm[k];
++                            }
++                        }
++                        item.barrier(access::fence_space::local_space);
++
++                        if (row < R) {
++                            uint8_t * tb = &tile_s[ly * 148];
++                            load_tile_slm(tb, paid + row_off + static_cast<size_t>(tile) * tile_bytes, tile_bytes, lane);
++                            group_barrier(sg);
++
++                            for (int t = lane; t < 144; t += 16) {
++                                const uint32_t idx = trellis_idx_wrapped(tb, r, t);
++                                const f4 c = cb4_from_u32(cb65k[idx]);
++                                const int k4 = t << 2;
++                                a0 = sycl::fma(c.s0, x_s[0 * 576 + k4 + 0], a0);
++                                a0 = sycl::fma(c.s1, x_s[0 * 576 + k4 + 1], a0);
++                                a0 = sycl::fma(c.s2, x_s[0 * 576 + k4 + 2], a0);
++                                a0 = sycl::fma(c.s3, x_s[0 * 576 + k4 + 3], a0);
++                                if (cnt > 1) {
++                                    a1 = sycl::fma(c.s0, x_s[1 * 576 + k4 + 0], a1);
++                                    a1 = sycl::fma(c.s1, x_s[1 * 576 + k4 + 1], a1);
++                                    a1 = sycl::fma(c.s2, x_s[1 * 576 + k4 + 2], a1);
++                                    a1 = sycl::fma(c.s3, x_s[1 * 576 + k4 + 3], a1);
++                                }
++                                if (cnt > 2) {
++                                    a2 = sycl::fma(c.s0, x_s[2 * 576 + k4 + 0], a2);
++                                    a2 = sycl::fma(c.s1, x_s[2 * 576 + k4 + 1], a2);
++                                    a2 = sycl::fma(c.s2, x_s[2 * 576 + k4 + 2], a2);
++                                    a2 = sycl::fma(c.s3, x_s[2 * 576 + k4 + 3], a2);
++                                }
++                                if (cnt > 3) {
++                                    a3 = sycl::fma(c.s0, x_s[3 * 576 + k4 + 0], a3);
++                                    a3 = sycl::fma(c.s1, x_s[3 * 576 + k4 + 1], a3);
++                                    a3 = sycl::fma(c.s2, x_s[3 * 576 + k4 + 2], a3);
++                                    a3 = sycl::fma(c.s3, x_s[3 * 576 + k4 + 3], a3);
++                                }
++                            }
++                        }
++                        item.barrier(access::fence_space::local_space);
++                    }
++
++                    if (row < R) {
++                        const float sum0 = reduce_over_group(sg, a0, sycl::plus<float>());
++                        const float sum1 = (cnt > 1) ? reduce_over_group(sg, a1, sycl::plus<float>()) : 0.0f;
++                        const float sum2 = (cnt > 2) ? reduce_over_group(sg, a2, sycl::plus<float>()) : 0.0f;
++                        const float sum3 = (cnt > 3) ? reduce_over_group(sg, a3, sycl::plus<float>()) : 0.0f;
++                        if (lane == 0) {
++                            const float scale = half_at(reinterpret_cast<const uint8_t *>(
++                                al_p + static_cast<size_t>(ex) * nb_a1) + static_cast<size_t>(row) * 2u) * (1.0f / 36.0f);
++                            reinterpret_cast<float *>(dst_p + static_cast<size_t>(l_used[0]) * nb_d1 + static_cast<size_t>(l_tok[0]) * nb_d2)[row] = sum0 * scale;
++                            if (cnt > 1) reinterpret_cast<float *>(dst_p + static_cast<size_t>(l_used[1]) * nb_d1 + static_cast<size_t>(l_tok[1]) * nb_d2)[row] = sum1 * scale;
++                            if (cnt > 2) reinterpret_cast<float *>(dst_p + static_cast<size_t>(l_used[2]) * nb_d1 + static_cast<size_t>(l_tok[2]) * nb_d2)[row] = sum2 * scale;
++                            if (cnt > 3) reinterpret_cast<float *>(dst_p + static_cast<size_t>(l_used[3]) * nb_d1 + static_cast<size_t>(l_tok[3]) * nb_d2)[row] = sum3 * scale;
++                        }
++                    }
++                });
++        });
++        return;
++    }
++
++    // Single-token (or n_expert > 256) routed MoE trellis product.
++    g_sycl_ftrace_kernel = "sycl_fv51_trellis_mm_id_single";
++    const size_t n_jobs = static_cast<size_t>(n_used) * static_cast<size_t>(n_tok);
++    q.submit([&](handler & cgh) {
++        local_accessor<float, 1>   x_s(range<1>(576), cgh);
++        local_accessor<uint8_t, 1> tile_s(range<1>(8 * 148), cgh);
++        cgh.parallel_for(
++            nd_range<3>(range<3>(n_jobs, r_pad, 16), range<3>(1, 8, 16)),
++            [=](nd_item<3> item) [[sycl::reqd_sub_group_size(16)]] {
++                const sub_group sg = item.get_sub_group();
++                const int lane = static_cast<int>(sg.get_local_linear_id());
++                const int ly   = static_cast<int>(item.get_local_id(1));
++                const int lid  = ly * 16 + lane;
++                constexpr int lsz = 8 * 16;
++
++                const int row  = static_cast<int>(item.get_global_id(1));
++                const int job  = static_cast<int>(item.get_group(0));
++                const int used = job % n_used;
++                const int tok  = job / n_used;
++
++                const int ex = *reinterpret_cast<const int32_t *>(
++                    ids_p + static_cast<size_t>(used) * nbi0 + static_cast<size_t>(tok) * nbi1);
++                float * out = reinterpret_cast<float *>(
++                    dst_p + static_cast<size_t>(used) * nb_d1 + static_cast<size_t>(tok) * nb_d2);
++
++                if (ex < 0 || ex >= n_expert) {
++                    if (row < R && lane == 0) {
++                        out[row] = 0.0f;
++                    }
++                    return;
++                }
++
++                const int col_r = is_dn ? 1 : 0;
++                const int col_o = is_dn ? 3 : 2;
++                const uint32_t * meta_ex = reinterpret_cast<const uint32_t *>(
++                    meta_p + static_cast<size_t>(ex) * nb_m1);
++                const int r          = static_cast<int>(meta_ex[col_r]);
++                const size_t ex_off  = static_cast<size_t>(meta_ex[col_o]);
++                const int tile_bytes = 18 * r;
++
++                const uint8_t * paid = reinterpret_cast<const uint8_t *>(pay_p) + ex_off;
++                const int x_slot     = (ne11 == 1) ? 0 : used;
++                const float * xp     = reinterpret_cast<const float *>(
++                    x_p + static_cast<size_t>(x_slot) * nb_x1 + static_cast<size_t>(tok) * nb_x2);
++                const size_t row_off = static_cast<size_t>(row < R ? row : 0) * static_cast<size_t>(ntr) * static_cast<size_t>(tile_bytes);
++
++                float acc = 0.0f;
++                for (int tile = 0; tile < ntr; ++tile) {
++                    const float * xt = xp + static_cast<size_t>(tile) * 576u;
++                    for (int k = lid; k < 576; k += lsz) {
++                        x_s[k] = xt[k];
++                    }
++                    item.barrier(access::fence_space::local_space);
++
++                    if (row < R) {
++                        uint8_t * tb = &tile_s[ly * 148];
++                        load_tile_slm(tb, paid + row_off + static_cast<size_t>(tile) * tile_bytes, tile_bytes, lane);
++                        group_barrier(sg);
++
++                        for (int t = lane; t < 144; t += 16) {
++                            const uint32_t idx = trellis_idx_wrapped(tb, r, t);
++                            const f4 c = cb4_from_u32(cb65k[idx]);
++                            const int k4 = t << 2;
++                            acc = sycl::fma(c.s0, x_s[k4 + 0], acc);
++                            acc = sycl::fma(c.s1, x_s[k4 + 1], acc);
++                            acc = sycl::fma(c.s2, x_s[k4 + 2], acc);
++                            acc = sycl::fma(c.s3, x_s[k4 + 3], acc);
++                        }
++                    }
++                    item.barrier(access::fence_space::local_space);
++                }
++
++                if (row < R) {
++                    const float sum = reduce_over_group(sg, acc, sycl::plus<float>());
++                    if (lane == 0) {
++                        const float scale = half_at(reinterpret_cast<const uint8_t *>(
++                            al_p + static_cast<size_t>(ex) * nb_a1) + static_cast<size_t>(row) * 2u) * (1.0f / 36.0f);
++                        out[row] = sum * scale;
++                    }
++                }
++            });
++    });
++}
++
++void ggml_sycl_fv51_mul_mat(ggml_backend_sycl_context & ctx,
++                            const struct ggml_tensor * src0,
++                            const struct ggml_tensor * src1,
++                            struct ggml_tensor * dst) {
++    GGML_ASSERT(src0 && src1 && dst);
++    const int ne00 = static_cast<int>(src0->ne[0]);
++    const int ne01 = static_cast<int>(src0->ne[1]);
++    const int ne02 = static_cast<int>(src0->ne[2]);
++    const int ne03 = static_cast<int>(src0->ne[3]);
++    const int ne11 = static_cast<int>(src1->ne[1]);
++    const int ne12 = static_cast<int>(src1->ne[2]);
++    const int ne13 = static_cast<int>(src1->ne[3]);
++    if (ne01 <= 0 || ne11 <= 0 || ne12 <= 0 || ne13 <= 0) {
++        return;
++    }
++
++    const char * p0 = static_cast<const char *>(src0->data);
++    const char * p1 = static_cast<const char *>(src1->data);
++    char * pd       = static_cast<char *>(dst->data);
++
++    queue & q = *ctx.stream();
++
++    auto dispatch = [&](auto tag) {
++        constexpr int NF_KIND = decltype(tag)::value;
++        if (ne11 == 1) {
++            g_sycl_ftrace_kernel = (NF_KIND == 4) ? "sycl_fv51_mv_nf4_m1"
++                                 : (NF_KIND == 5) ? "sycl_fv51_mv_nf5_m1"
++                                                  : "sycl_fv51_mv_nf3_m1";
++            launch_mul_mv_fv51_m1<NF_KIND>(
++                q, p0, p1, pd,
++                ne00, ne01, ne02, ne03, src0->nb[1], src0->nb[2], src0->nb[3],
++                ne12, ne13, src1->nb[2], src1->nb[3], dst->nb[2], dst->nb[3]);
++        } else if (ne11 < 16) {
++            g_sycl_ftrace_kernel = (NF_KIND == 4) ? "sycl_fv51_mv_nf4_bm4"
++                                 : (NF_KIND == 5) ? "sycl_fv51_mv_nf5_bm4"
++                                                  : "sycl_fv51_mv_nf3_bm4";
++            launch_mul_mv_fv51_bm4<NF_KIND>(
++                q, p0, p1, pd,
++                ne00, ne01, ne02, ne03, src0->nb[1], src0->nb[2], src0->nb[3],
++                ne11, ne12, ne13, src1->nb[1], src1->nb[2], src1->nb[3],
++                dst->nb[1], dst->nb[2], dst->nb[3]);
++        } else {
++            g_sycl_ftrace_kernel = (NF_KIND == 4) ? "sycl_fv51_mm_nf4"
++                                 : (NF_KIND == 5) ? "sycl_fv51_mm_nf5"
++                                                  : "sycl_fv51_mm_nf3";
++            launch_mul_mm_fv51_tiled<NF_KIND>(
++                q, p0, p1, pd,
++                ne00, ne01, ne02, ne03, src0->nb[1], src0->nb[2], src0->nb[3],
++                ne11, ne12, ne13, src1->nb[1], src1->nb[2], src1->nb[3],
++                dst->nb[1], dst->nb[2], dst->nb[3]);
++        }
++    };
++
++    switch (src0->type) {
++        case GGML_TYPE_NF3_FV51: dispatch(std::integral_constant<int, 3>{}); break;
++        case GGML_TYPE_NF4_FV51: dispatch(std::integral_constant<int, 4>{}); break;
++        case GGML_TYPE_NF5_FV51: dispatch(std::integral_constant<int, 5>{}); break;
++        default: GGML_ABORT("ggml_sycl_fv51_mul_mat: unexpected type %s", ggml_type_name(src0->type));
++    }
++}
++
++void ggml_sycl_fv51_free(ggml_backend_sycl_context & ctx) {
++    std::vector<uint32_t *> to_free;
++    {
++        std::lock_guard<std::mutex> lk(g_fv51_cb65k_mu);
++        auto it = g_fv51_cb65k_cache.begin();
++        while (it != g_fv51_cb65k_cache.end()) {
++            if (it->ctx_key == &ctx) {
++                if (it->d_cb65k != nullptr) {
++                    to_free.push_back(it->d_cb65k);
++                }
++                it = g_fv51_cb65k_cache.erase(it);
++            } else {
++                ++it;
++            }
++        }
++    }
++    if (!to_free.empty()) {
++        queue_ptr stream = ctx.stream();
++        for (uint32_t * p : to_free) {
++            sycl::free(p, *stream);
++        }
++    }
++}
+diff --git a/ggml/src/ggml-sycl/fv51.hpp b/ggml/src/ggml-sycl/fv51.hpp
+new file mode 100644
+index 0000000..4b3725e
+--- /dev/null
++++ b/ggml/src/ggml-sycl/fv51.hpp
+@@ -0,0 +1,18 @@
++#pragma once
++
++#include "common.hpp"
++
++// 0788: Neutrino-2 FV51 + EAGLE-3 v2 NF3/NF4/NF5 SYCL backend ops.
++
++bool ggml_sycl_fv51_is_nf_type(enum ggml_type t);
++bool ggml_sycl_fv51_supports_op(const struct ggml_tensor * op);
++
++void ggml_sycl_fv51_rot(ggml_backend_sycl_context & ctx, struct ggml_tensor * dst);
++void ggml_sycl_fv51_embed(ggml_backend_sycl_context & ctx, struct ggml_tensor * dst);
++void ggml_sycl_fv51_trellis_mm(ggml_backend_sycl_context & ctx, struct ggml_tensor * dst);
++void ggml_sycl_fv51_trellis_mm_id(ggml_backend_sycl_context & ctx, struct ggml_tensor * dst);
++void ggml_sycl_fv51_mul_mat(ggml_backend_sycl_context & ctx,
++                            const struct ggml_tensor * src0,
++                            const struct ggml_tensor * src1,
++                            struct ggml_tensor * dst);
++void ggml_sycl_fv51_free(ggml_backend_sycl_context & ctx);
+diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
+index 84d83c2..1bcbfbb 100644
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -95,6 +95,7 @@ thread_local const char * g_sycl_ftrace_kernel = nullptr;
+ #include "ggml-sycl/conv2d-transpose.hpp"
+ #include "ggml-sycl/ssm_conv.hpp"
+ #include "ggml-sycl/dflash2-conv.hpp"
++#include "ggml-sycl/fv51.hpp"
+ #include "ggml-sycl/sycl_hw.hpp"
+ #include "ggml-sycl/ssm_scan.hpp"
+ #include "ggml-sycl/fill.hpp"
+@@ -4001,6 +4002,13 @@ static void ggml_sycl_op_mul_mat(ggml_backend_sycl_context & ctx, const ggml_ten
+     int64_t src1_padded_col_size = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+ 
+     const bool split = ggml_backend_buffer_is_sycl_split(src0->buffer);
++
++    // 0788: Neutrino-2 FV51 + EAGLE-3 v2 NF3/NF4/NF5 matrix multiply.
++    if (!split && ggml_sycl_fv51_is_nf_type(src0->type)) {
++        SYCL_CHECK(ggml_sycl_set_device(ctx.device));
++        ggml_sycl_fv51_mul_mat(ctx, src0, src1, dst);
++        return;
++    }
+     GGML_ASSERT(!(split && ne02 > 1));
+     GGML_ASSERT(!(split && ne03 > 1));
+     GGML_ASSERT(!(split && ne02 < ne12));
+@@ -7348,6 +7356,18 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
+             // 0740: rollback by replay — 8 sources, dispatched directly like GATED_DELTA_NET
+             ggml_sycl_gated_delta_net_replay(ctx, dst);
+             break;
++        case GGML_OP_FV51_ROT:
++            ggml_sycl_fv51_rot(ctx, dst);
++            break;
++        case GGML_OP_FV51_EMBED:
++            ggml_sycl_fv51_embed(ctx, dst);
++            break;
++        case GGML_OP_FV51_TRELLIS_MM:
++            ggml_sycl_fv51_trellis_mm(ctx, dst);
++            break;
++        case GGML_OP_FV51_TRELLIS_MM_ID:
++            ggml_sycl_fv51_trellis_mm_id(ctx, dst);
++            break;
+         case GGML_OP_OPT_STEP_ADAMW:
+             ggml_sycl_opt_step_adamw(ctx, dst);
+             break;
+@@ -7449,6 +7469,7 @@ static const char * ggml_backend_sycl_get_name(ggml_backend_t backend) {
+ static void ggml_backend_sycl_free(ggml_backend_t backend) {
+     if (ggml_ftrace_config_env()->enabled) { ggml_ftrace_close(); }
+     ggml_backend_sycl_context * sycl_ctx = (ggml_backend_sycl_context *)backend->context;
++    ggml_sycl_fv51_free(*sycl_ctx);
+ 
+     delete sycl_ctx;
+     delete backend;
+@@ -10751,6 +10772,10 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+                     return false;
+                 }
+ 
++                if (ggml_sycl_fv51_is_nf_type(src0_type)) {
++                    return op->op == GGML_OP_MUL_MAT && ggml_sycl_fv51_supports_op(op);
++                }
++
+                 // MUL_MAT_ID copies the src1 rows as F32
+                 if (op->op == GGML_OP_MUL_MAT_ID && b->type != GGML_TYPE_F32) {
+                     return false;
+@@ -11112,6 +11137,11 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+         case GGML_OP_OPT_STEP_ADAMW:
+         case GGML_OP_OPT_STEP_SGD:
+             return true;
++        case GGML_OP_FV51_ROT:
++        case GGML_OP_FV51_EMBED:
++        case GGML_OP_FV51_TRELLIS_MM:
++        case GGML_OP_FV51_TRELLIS_MM_ID:
++            return ggml_sycl_fv51_supports_op(op);
+         case GGML_OP_GATED_DELTA_NET:
+             // 0741: the rows form (op_params[1] == GGML_GDN_MODE_ROWS, patch 0081:
+             // the state read from a 2D cache at I32 row ids, src[6] the row ids)
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index b6db3c9..92da1e7 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -1080,6 +1080,11 @@ if (NOT EMSCRIPTEN)
+         QWEN35_LOOP_FIXTURE="${PROJECT_SOURCE_DIR}/tools/qwen35-loop-fixture.py")
+ endif()
+ llama_build_and_test(test-dflash2-conv.cpp)
++add_executable(test-sycl-fv51 test-sycl-fv51.cpp)
++target_include_directories(test-sycl-fv51 PRIVATE
++    ${CMAKE_SOURCE_DIR}/ggml/src)
++target_link_libraries(test-sycl-fv51 PRIVATE ggml)
++add_test(NAME test-sycl-fv51 COMMAND $<TARGET_FILE:test-sycl-fv51>)
+ llama_build(test-export-graph-ops.cpp)
+ if (TARGET gguf-model-data)
+     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
+diff --git a/tests/test-sycl-fv51.cpp b/tests/test-sycl-fv51.cpp
+new file mode 100644
+index 0000000..1db63bf
+--- /dev/null
++++ b/tests/test-sycl-fv51.cpp
+@@ -0,0 +1,521 @@
++// 0788: Device-free math twin + live SYCL vs CPU parity test for Neutrino-2 FV51
++// and EAGLE-3 v2 NF3/NF4/NF5 kernels.
++//
++// Always runs device-free checks (no GPU required) exercising ggml/src/ggml-sycl/fv51-math.hpp
++// directly against ggml-cpu / ggml-quants.c. When a SYCL GPU backend is available at runtime,
++// additionally executes every SYCL FV51 op on device and verifies parity against ggml-cpu:
++//   - GGML_OP_FV51_ROT: hsz=128 (SG16), hsz=256 (SG16), hsz=1024 (4-SG), hsz=64 (generic), fwd & inv
++//   - GGML_OP_FV51_EMBED: all 4 tiers (NF4, NF3, rate-7 trellis, dense F32 & F16 t0)
++//   - GGML_OP_FV51_TRELLIS_MM: rates 4..8, N=1 (n1 kernel) and N=5 (bm4 kernel)
++//   - GGML_OP_FV51_TRELLIS_MM_ID: n_tok=1 (single) and n_tok=5 (route_pack + bm4), is_dn=0/1
++//   - GGML_OP_MUL_MAT: NF3_FV51, NF4_FV51, NF5_FV51 across ne11=1 (m1), ne11=5 (bm4), ne11=20 (tiled GEMM)
++
++#include "ggml.h"
++#include "ggml-backend.h"
++#include "ggml-cpu.h"
++#include "ggml-sycl/fv51-math.hpp"
++
++#include <cmath>
++#include <cstdio>
++#include <cstdint>
++#include <cstring>
++#include <vector>
++
++using namespace ggml_sycl_fv51;
++
++static uint32_t rng_state = 0x12345678u;
++static uint32_t rng_u32() {
++    uint32_t x = rng_state;
++    x ^= x << 13;
++    x ^= x >> 17;
++    x ^= x << 5;
++    rng_state = x;
++    return x;
++}
++static float rng_f32(float lo = -1.0f, float hi = 1.0f) {
++    return lo + (hi - lo) * (static_cast<float>(rng_u32() & 0xFFFFFFu) / static_cast<float>(0x1000000u));
++}
++
++static int g_pass = 0;
++static int g_fail = 0;
++
++static void check(bool ok, const char * name, float max_err = 0.0f) {
++    if (ok) {
++        g_pass++;
++        std::printf("  [PASS] %-52s (max_err=%.3e)\n", name, static_cast<double>(max_err));
++    } else {
++        g_fail++;
++        std::printf("  [FAIL] %-52s (max_err=%.3e)\n", name, static_cast<double>(max_err));
++    }
++    std::fflush(stdout);
++}
++
++// ---------------------------------------------------------------------------
++// Part 1: Device-free math twin checks
++// ---------------------------------------------------------------------------
++
++static void test_math_half_and_nf_dequant() {
++    // 1a. half_at vs ggml_fp16_to_fp32 across all 65536 bit patterns (normals & subnormals)
++    float max_h_err = 0.0f;
++    for (uint32_t h = 0; h < 65536u; ++h) {
++        if (((h >> 10) & 31u) == 31u) continue; // skip inf/nan
++        uint8_t bytes[2] = { static_cast<uint8_t>(h & 0xFFu), static_cast<uint8_t>(h >> 8) };
++        const float got = half_at(bytes);
++        const float ref = ggml_fp16_to_fp32(static_cast<ggml_fp16_t>(h));
++        const float err = std::fabs(got - ref);
++        if (err > max_h_err) max_h_err = err;
++    }
++    check(max_h_err == 0.0f, "math: half_at bit-exact all finite fp16", max_h_err);
++
++    // 1b. NF3 / NF4 / NF5 dequant vs ggml_get_type_traits()->to_float
++    auto verify_nf = [&](ggml_type t, int kind, const char * label) {
++        const int64_t K = 256;
++        const size_t nbytes = ggml_row_size(t, K);
++        std::vector<uint8_t> raw(nbytes);
++        for (size_t i = 0; i < nbytes; ++i) raw[i] = static_cast<uint8_t>(rng_u32() & 0xFFu);
++        const int qk = static_cast<int>(ggml_blck_size(t));
++        const int bs = static_cast<int>(ggml_type_size(t));
++        for (int b = 0; b < K / qk; ++b) {
++            const ggml_fp16_t d = ggml_fp32_to_fp16(rng_f32(0.05f, 1.5f));
++            std::memcpy(raw.data() + b * bs, &d, 2);
++        }
++        std::vector<float> ref(K, 0.0f);
++        ggml_get_type_traits(t)->to_float(raw.data(), ref.data(), K);
++        float max_err = 0.0f;
++        for (int j = 0; j < K; ++j) {
++            const int b = j / qk;
++            const int jj = j % qk;
++            const uint8_t * bp = raw.data() + b * bs;
++            const float d = half_at(bp);
++            float w = 0.0f;
++            if (kind == 4) w = nf4_centroid(nf4_idx(bp, jj));
++            else if (kind == 5) w = nf5_centroid(nf5_idx(bp, jj));
++            else w = nf3_centroid(nf3_idx(bp, jj));
++            const float err = std::fabs(w * d - ref[j]);
++            if (err > max_err) max_err = err;
++        }
++        check(max_err == 0.0f, label, max_err);
++    };
++    verify_nf(GGML_TYPE_NF4_FV51, 4, "math: NF4_FV51 unpack == ggml-quants");
++    verify_nf(GGML_TYPE_NF5_FV51, 5, "math: NF5_FV51 unpack == ggml-quants");
++    verify_nf(GGML_TYPE_NF3_FV51, 3, "math: NF3_FV51 unpack == ggml-quants");
++}
++
++static void test_math_trellis_and_cb65k() {
++    // 2a. trellis_idx vs trellis_idx_wrapped across all rates 4..8 and all 144 steps
++    bool idx_ok = true;
++    for (int r = 4; r <= 8; ++r) {
++        const int tb = 18 * r;
++        std::vector<uint8_t> tile(tb);
++        for (int i = 0; i < tb; ++i) tile[i] = static_cast<uint8_t>(rng_u32() & 0xFFu);
++        std::vector<uint8_t> wrapped(tb + 3, 0);
++        wrapped[0] = tile[tb - 2];
++        wrapped[1] = tile[tb - 1];
++        std::memcpy(wrapped.data() + 2, tile.data(), tb);
++        for (int t = 0; t < 144; ++t) {
++            const uint32_t a = trellis_idx(tile.data(), r, t, tb);
++            const uint32_t b = trellis_idx_wrapped(wrapped.data(), r, t);
++            if (a != b) {
++                idx_ok = false;
++                break;
++            }
++        }
++    }
++    check(idx_ok, "math: trellis_idx_wrapped == trellis_idx (r=4..8)");
++
++    // 2b. cb65k pack/unpack vs cb4_scaled across all 65536 entries
++    std::vector<uint8_t> lut(4096);
++    for (size_t i = 0; i < lut.size(); ++i) {
++        int v = static_cast<int>(rng_u32() % 253u) - 126; // [-126, 126]
++        lut[i] = static_cast<uint8_t>(static_cast<int8_t>(v));
++    }
++    float max_cb_err = 0.0f;
++    for (uint32_t idx = 0; idx < 65536u; ++idx) {
++        const f4 ref = cb4_scaled(lut.data(), idx);
++        const f4 got = cb4_from_u32(pack_cb65k_entry(lut.data(), idx));
++        constexpr float s = 1.0f / 36.0f;
++        max_cb_err = std::fmax(max_cb_err, std::fabs(got.s0 * s - ref.s0));
++        max_cb_err = std::fmax(max_cb_err, std::fabs(got.s1 * s - ref.s1));
++        max_cb_err = std::fmax(max_cb_err, std::fabs(got.s2 * s - ref.s2));
++        max_cb_err = std::fmax(max_cb_err, std::fabs(got.s3 * s - ref.s3));
++    }
++    check(max_cb_err == 0.0f, "math: cb65k pack/unpack == cb4_scaled (65536)", max_cb_err);
++}
++
++static void test_math_sg16_fwht() {
++    // Verify coalesced SG16 H_128 = H_16 (x) H_8 and H_256 = H_16 (x) H_16 butterfly equivalence
++    auto cpu_fwht = [](std::vector<float> & a) {
++        const int n = static_cast<int>(a.size());
++        for (int h = 1; h < n; h <<= 1) {
++            for (int i = 0; i < n; i += h * 2) {
++                for (int j = i; j < i + h; ++j) {
++                    const float x = a[j], y = a[j + h];
++                    a[j] = x + y;
++                    a[j + h] = x - y;
++                }
++            }
++        }
++    };
++
++    auto verify_h = [&](int hsz, const char * label) {
++        std::vector<float> ref(hsz);
++        for (int i = 0; i < hsz; ++i) ref[i] = rng_f32(-2.0f, 2.0f);
++        std::vector<float> sim = ref;
++        cpu_fwht(ref);
++
++        const int T = hsz / 16;
++        // Simulate 16 lanes owning sim[t*16 + lane]
++        // 1) XOR shuffles on bits 0..3 within each t
++        for (int t = 0; t < T; ++t) {
++            for (int bit : {1, 2, 4, 8}) {
++                float nxt[16];
++                for (int lane = 0; lane < 16; ++lane) {
++                    const float x = sim[t * 16 + lane];
++                    const float o = sim[t * 16 + (lane ^ bit)];
++                    nxt[lane] = (lane & bit) ? (o - x) : (x + o);
++                }
++                for (int lane = 0; lane < 16; ++lane) sim[t * 16 + lane] = nxt[lane];
++            }
++        }
++        // 2) In-register butterflies across t = 0..T-1 for each lane
++        for (int lane = 0; lane < 16; ++lane) {
++            for (int h = 1; h < T; h <<= 1) {
++                for (int i = 0; i < T; i += h * 2) {
++                    for (int j = i; j < i + h; ++j) {
++                        const float a = sim[j * 16 + lane];
++                        const float b = sim[(j + h) * 16 + lane];
++                        sim[j * 16 + lane]       = a + b;
++                        sim[(j + h) * 16 + lane] = a - b;
++                    }
++                }
++            }
++        }
++
++        float max_err = 0.0f;
++        for (int i = 0; i < hsz; ++i) max_err = std::fmax(max_err, std::fabs(sim[i] - ref[i]));
++        check(max_err < 1e-4f, label, max_err);
++    };
++    verify_h(128, "math: SG16 coalesced FWHT H_128 == reference");
++    verify_h(256, "math: SG16 coalesced FWHT H_256 == reference");
++}
++
++// ---------------------------------------------------------------------------
++// Part 2: Live GPU (SYCL) vs CPU parity tests (runs automatically if GPU found)
++// ---------------------------------------------------------------------------
++
++static bool run_graph_pair(
++        ggml_backend_t cpu_be,
++        ggml_backend_t gpu_be,
++        const std::vector<std::vector<uint8_t>> & input_data,
++        struct ggml_tensor * (*build_fn)(struct ggml_context *, std::vector<struct ggml_tensor *> &, void *),
++        void * user,
++        const char * label,
++        float tol) {
++    auto eval = [&](ggml_backend_t be, std::vector<float> & out_f32) -> bool {
++        const size_t mem_sz = ggml_tensor_overhead() * 64 + ggml_graph_overhead();
++        std::vector<uint8_t> mem(mem_sz);
++        ggml_init_params p = { mem.size(), mem.data(), true };
++        ggml_context * ctx = ggml_init(p);
++        std::vector<ggml_tensor *> ins;
++        ggml_tensor * dst = build_fn(ctx, ins, user);
++        if (be != cpu_be && !ggml_backend_supports_op(be, dst)) {
++            ggml_free(ctx);
++            return false;
++        }
++        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
++        GGML_ASSERT(buf != nullptr);
++        GGML_ASSERT(ins.size() == input_data.size());
++        for (size_t i = 0; i < ins.size(); ++i) {
++            ggml_backend_tensor_set(ins[i], input_data[i].data(), 0, input_data[i].size());
++        }
++        ggml_cgraph * gf = ggml_new_graph(ctx);
++        ggml_build_forward_expand(gf, dst);
++        ggml_status st = ggml_backend_graph_compute(be, gf);
++        GGML_ASSERT(st == GGML_STATUS_SUCCESS);
++        out_f32.resize(static_cast<size_t>(ggml_nelements(dst)));
++        ggml_backend_tensor_get(dst, out_f32.data(), 0, out_f32.size() * sizeof(float));
++        ggml_backend_buffer_free(buf);
++        ggml_free(ctx);
++        return true;
++    };
++
++    std::vector<float> ref, got;
++    eval(cpu_be, ref);
++    if (!eval(gpu_be, got)) {
++        check(false, label, -1.0f);
++        return false;
++    }
++    float max_err = 0.0f;
++    for (size_t i = 0; i < ref.size(); ++i) {
++        const float e = std::fabs(ref[i] - got[i]);
++        if (std::isnan(got[i]) || std::isnan(ref[i])) { max_err = 1e9f; break; }
++        if (e > max_err) max_err = e;
++    }
++    check(max_err <= tol, label, max_err);
++    return max_err <= tol;
++}
++
++static void run_gpu_tests(ggml_backend_t cpu_be, ggml_backend_t gpu_be) {
++    // 1. GGML_OP_FV51_ROT across hsz=128, 256, 1024, 64 (both fwd & inv)
++    struct rot_cfg { int C, nb, ne1, ne2, inv; };
++    const rot_cfg rots[] = {
++        { 1152, 9, 4, 2, 0 }, // hsz=128 SG16 fwd
++        { 1152, 9, 4, 2, 1 }, // hsz=128 SG16 inv
++        { 2304, 9, 3, 1, 0 }, // hsz=256 SG16 fwd (Neutrino-2 exact C=2304)
++        { 2304, 9, 3, 1, 1 }, // hsz=256 SG16 inv
++        { 3072, 3, 2, 1, 0 }, // hsz=1024 4-SG fwd (Neutrino-2 exact C=3072)
++        { 3072, 3, 2, 1, 1 }, // hsz=1024 4-SG inv
++        {  576, 9, 3, 1, 0 }, // hsz=64 generic fwd
++        {  576, 9, 3, 1, 1 }, // hsz=64 generic inv
++    };
++    for (const auto & rc : rots) {
++        rot_cfg cfg = rc;
++        std::vector<std::vector<uint8_t>> ins(3);
++        ins[0].resize(static_cast<size_t>(cfg.C) * cfg.ne1 * cfg.ne2 * sizeof(float));
++        ins[1].resize(static_cast<size_t>(cfg.C) * sizeof(float));
++        ins[2].resize(static_cast<size_t>(cfg.nb) * cfg.nb * sizeof(float));
++        auto * xp = reinterpret_cast<float *>(ins[0].data());
++        for (size_t i = 0; i < ins[0].size() / 4; ++i) xp[i] = rng_f32(-1.0f, 1.0f);
++        auto * sp = reinterpret_cast<float *>(ins[1].data());
++        for (int i = 0; i < cfg.C; ++i) sp[i] = (rng_u32() & 1u) ? 1.0f : -1.0f;
++        auto * qp = reinterpret_cast<float *>(ins[2].data());
++        for (int i = 0; i < cfg.nb * cfg.nb; ++i) qp[i] = rng_f32(-0.5f, 0.5f);
++
++        char lbl[96];
++        std::snprintf(lbl, sizeof(lbl), "gpu: FV51_ROT C=%d nb=%d hsz=%d inv=%d", cfg.C, cfg.nb, cfg.C / cfg.nb, cfg.inv);
++        run_graph_pair(cpu_be, gpu_be, ins, [](ggml_context * ctx, std::vector<ggml_tensor *> & t, void * u) {
++            auto * c = static_cast<rot_cfg *>(u);
++            auto * x  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, c->C, c->ne1, c->ne2);
++            auto * sg = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, c->C);
++            auto * Q  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, c->nb, c->nb);
++            t = { x, sg, Q };
++            return ggml_fv51_rot(ctx, x, sg, Q, c->inv != 0);
++        }, &cfg, lbl, 1e-4f);
++    }
++
++    // 2. GGML_OP_FV51_EMBED (all 4 tiers, both F32 and F16 t0)
++    for (int f16_t0 : { 0, 1 }) {
++        struct emb_cfg { int C, nb, V, n_tok, f16_t0; } cfg = { 1152, 9, 8, 6, f16_t0 };
++        std::vector<std::vector<uint8_t>> ins(11);
++        ins[0].resize(cfg.n_tok * sizeof(int32_t));
++        int32_t toks[6] = { 0, 1, 2, 3, 4, 5 };
++        std::memcpy(ins[0].data(), toks, sizeof(toks));
++        ins[1].resize(cfg.V);
++        uint8_t tiers[8] = { 0, 1, 2, 3, 0, 2, 1, 3 };
++        std::memcpy(ins[1].data(), tiers, sizeof(tiers));
++        ins[2].resize(cfg.V * sizeof(int32_t));
++        int32_t rows[8] = { 0, 0, 0, 0, 1, 1, 1, 1 };
++        std::memcpy(ins[2].data(), rows, sizeof(rows));
++
++        auto fill_nf = [&](std::vector<uint8_t> & buf, ggml_type t, int nr) {
++            buf.resize(ggml_row_size(t, cfg.C) * nr);
++            for (auto & b : buf) b = static_cast<uint8_t>(rng_u32() & 0xFFu);
++            const int qk = static_cast<int>(ggml_blck_size(t));
++            const int bs = static_cast<int>(ggml_type_size(t));
++            for (int r = 0; r < nr; ++r) {
++                for (int b = 0; b < cfg.C / qk; ++b) {
++                    const ggml_fp16_t d = ggml_fp32_to_fp16(rng_f32(0.05f, 0.5f));
++                    std::memcpy(buf.data() + r * ggml_row_size(t, cfg.C) + b * bs, &d, 2);
++                }
++            }
++        };
++        fill_nf(ins[3], GGML_TYPE_NF4_FV51, 2);
++        fill_nf(ins[4], GGML_TYPE_NF3_FV51, 2);
++        const int tp_row = (cfg.C / 576) * 126;
++        ins[5].resize(static_cast<size_t>(tp_row) * 2);
++        for (auto & b : ins[5]) b = static_cast<uint8_t>(rng_u32() & 0xFFu);
++        ins[6].resize(2 * sizeof(ggml_fp16_t));
++        for (int r = 0; r < 2; ++r) {
++            const ggml_fp16_t a = ggml_fp32_to_fp16(rng_f32(0.1f, 0.8f));
++            std::memcpy(ins[6].data() + r * 2, &a, 2);
++        }
++        ins[7].resize(static_cast<size_t>(cfg.C) * 2 * (f16_t0 ? 2u : 4u));
++        for (int i = 0; i < cfg.C * 2; ++i) {
++            const float v = rng_f32(-1.0f, 1.0f);
++            if (f16_t0) {
++                const ggml_fp16_t h = ggml_fp32_to_fp16(v);
++                std::memcpy(ins[7].data() + i * 2, &h, 2);
++            } else {
++                std::memcpy(ins[7].data() + i * 4, &v, 4);
++            }
++        }
++        ins[8].resize(4096);
++        for (auto & b : ins[8]) b = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int>(rng_u32() % 200u) - 100));
++        ins[9].resize(static_cast<size_t>(cfg.C) * sizeof(float));
++        for (int i = 0; i < cfg.C; ++i) reinterpret_cast<float *>(ins[9].data())[i] = (rng_u32() & 1u) ? 1.0f : -1.0f;
++        ins[10].resize(static_cast<size_t>(cfg.nb) * cfg.nb * sizeof(float));
++        for (int i = 0; i < cfg.nb * cfg.nb; ++i) reinterpret_cast<float *>(ins[10].data())[i] = rng_f32(-0.5f, 0.5f);
++
++        char lbl[96];
++        std::snprintf(lbl, sizeof(lbl), "gpu: FV51_EMBED 4-tiers t0=%s", f16_t0 ? "F16" : "F32");
++        run_graph_pair(cpu_be, gpu_be, ins, [](ggml_context * ctx, std::vector<ggml_tensor *> & t, void * u) {
++            auto * c = static_cast<emb_cfg *>(u);
++            auto * tok = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, c->n_tok);
++            auto * ti  = ggml_new_tensor_1d(ctx, GGML_TYPE_I8,  c->V);
++            auto * ro  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, c->V);
++            auto * q4  = ggml_new_tensor_2d(ctx, GGML_TYPE_NF4_FV51, c->C, 2);
++            auto * q3  = ggml_new_tensor_2d(ctx, GGML_TYPE_NF3_FV51, c->C, 2);
++            auto * tp  = ggml_new_tensor_2d(ctx, GGML_TYPE_I8, (c->C / 576) * 126, 2);
++            auto * ta  = ggml_new_tensor_1d(ctx, GGML_TYPE_F16, 2);
++            auto * t0  = ggml_new_tensor_2d(ctx, c->f16_t0 ? GGML_TYPE_F16 : GGML_TYPE_F32, c->C, 2);
++            auto * lut = ggml_new_tensor_2d(ctx, GGML_TYPE_I8, 4, 1024);
++            auto * sg  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, c->C);
++            auto * Q   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, c->nb, c->nb);
++            t = { tok, ti, ro, q4, q3, tp, ta, t0, lut, sg, Q };
++            return ggml_fv51_embed(ctx, tok, ti, ro, q4, q3, tp, ta, t0, lut, sg, Q);
++        }, &cfg, lbl, 1e-4f);
++    }
++
++    // 3. GGML_OP_FV51_TRELLIS_MM (rates 4..8, N=1 and N=5)
++    for (int rate : { 4, 5, 6, 7, 8 }) {
++        for (int N : { 1, 5 }) {
++            struct tmm_cfg { int R, K, rate, N; } cfg = { 37, 1152, rate, N };
++            const int ntr = cfg.K / 576;
++            const int row_bytes = ntr * 18 * cfg.rate;
++            std::vector<std::vector<uint8_t>> ins(4);
++            ins[0].resize(static_cast<size_t>(row_bytes) * cfg.R);
++            for (auto & b : ins[0]) b = static_cast<uint8_t>(rng_u32() & 0xFFu);
++            ins[1].resize(static_cast<size_t>(cfg.R) * 2);
++            for (int r = 0; r < cfg.R; ++r) {
++                const ggml_fp16_t a = ggml_fp32_to_fp16(rng_f32(0.05f, 0.5f));
++                std::memcpy(ins[1].data() + r * 2, &a, 2);
++            }
++            ins[2].resize(4096);
++            for (size_t i = 0; i < ins[2].size(); ++i) ins[2][i] = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int>((i * 73u + 17u) % 201u) - 100));
++            ins[3].resize(static_cast<size_t>(cfg.K) * cfg.N * sizeof(float));
++            for (int i = 0; i < cfg.K * cfg.N; ++i) reinterpret_cast<float *>(ins[3].data())[i] = rng_f32(-0.5f, 0.5f);
++
++            char lbl[96];
++            std::snprintf(lbl, sizeof(lbl), "gpu: FV51_TRELLIS_MM rate=%d N=%d", rate, N);
++            run_graph_pair(cpu_be, gpu_be, ins, [](ggml_context * ctx, std::vector<ggml_tensor *> & t, void * u) {
++                auto * c = static_cast<tmm_cfg *>(u);
++                auto * pay = ggml_new_tensor_2d(ctx, GGML_TYPE_I8, (c->K / 576) * 18 * c->rate, c->R);
++                auto * al  = ggml_new_tensor_1d(ctx, GGML_TYPE_F16, c->R);
++                auto * lut = ggml_new_tensor_2d(ctx, GGML_TYPE_I8, 4, 1024);
++                auto * x   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, c->K, c->N);
++                t = { pay, al, lut, x };
++                return ggml_fv51_trellis_mm(ctx, pay, al, lut, x, c->rate, c->K);
++            }, &cfg, lbl, 5e-4f);
++        }
++    }
++
++    // 4. GGML_OP_FV51_TRELLIS_MM_ID (n_tok=1 single & n_tok=5 route_pack bm4, is_dn=0 & is_dn=1)
++    for (int is_dn : { 0, 1 }) {
++        for (int n_tok : { 1, 5 }) {
++            struct tid_cfg { int R, K, n_exp, n_used, n_tok, is_dn; } cfg = { 35, 1152, 8, 4, n_tok, is_dn };
++            const int ntr = cfg.K / 576;
++            std::vector<uint32_t> meta(cfg.n_exp * 4, 0);
++            uint32_t off = 0;
++            for (int e = 0; e < cfg.n_exp; ++e) {
++                const uint32_t gr = 4u + static_cast<uint32_t>(e % 5);
++                const uint32_t dr = 4u + static_cast<uint32_t>((e + 2) % 5);
++                meta[e * 4 + 0] = gr;
++                meta[e * 4 + 1] = dr;
++                meta[e * 4 + 2] = off;
++                off += static_cast<uint32_t>(cfg.R * ntr * 18 * gr);
++                meta[e * 4 + 3] = off;
++                off += static_cast<uint32_t>(cfg.R * ntr * 18 * dr);
++            }
++            std::vector<std::vector<uint8_t>> ins(6);
++            ins[0].resize(off);
++            for (auto & b : ins[0]) b = static_cast<uint8_t>(rng_u32() & 0xFFu);
++            ins[1].resize(static_cast<size_t>(cfg.R) * cfg.n_exp * 2);
++            for (int i = 0; i < cfg.R * cfg.n_exp; ++i) {
++                const ggml_fp16_t a = ggml_fp32_to_fp16(rng_f32(0.05f, 0.5f));
++                std::memcpy(ins[1].data() + i * 2, &a, 2);
++            }
++            ins[2].resize(meta.size() * 4);
++            std::memcpy(ins[2].data(), meta.data(), ins[2].size());
++            ins[3].resize(4096);
++            for (size_t i = 0; i < ins[3].size(); ++i) ins[3][i] = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int>((i * 73u + 17u) % 201u) - 100));
++            const int ne11 = is_dn ? cfg.n_used : 1;
++            ins[4].resize(static_cast<size_t>(cfg.K) * ne11 * cfg.n_tok * sizeof(float));
++            for (int i = 0; i < cfg.K * ne11 * cfg.n_tok; ++i) reinterpret_cast<float *>(ins[4].data())[i] = rng_f32(-0.5f, 0.5f);
++            ins[5].resize(static_cast<size_t>(cfg.n_used) * cfg.n_tok * sizeof(int32_t));
++            auto * idp = reinterpret_cast<int32_t *>(ins[5].data());
++            for (int t = 0; t < cfg.n_tok; ++t) {
++                for (int u = 0; u < cfg.n_used; ++u) {
++                    idp[t * cfg.n_used + u] = static_cast<int32_t>((t + u * 2) % cfg.n_exp);
++                }
++            }
++
++            char lbl[96];
++            std::snprintf(lbl, sizeof(lbl), "gpu: FV51_TRELLIS_MM_ID is_dn=%d n_tok=%d", is_dn, n_tok);
++            run_graph_pair(cpu_be, gpu_be, ins, [](ggml_context * ctx, std::vector<ggml_tensor *> & t, void * u) {
++                auto * c = static_cast<tid_cfg *>(u);
++                const int ne11 = c->is_dn ? c->n_used : 1;
++                // Compute total payload bytes from expected size: use exact byte count via 1D I8 tensor
++                // Passed via ins[0] size in caller; compute deterministically here too:
++                const int ntr = c->K / 576;
++                int64_t tot = 0;
++                for (int e = 0; e < c->n_exp; ++e) {
++                    tot += static_cast<int64_t>(c->R) * ntr * 18 * (4 + (e % 5));
++                    tot += static_cast<int64_t>(c->R) * ntr * 18 * (4 + ((e + 2) % 5));
++                }
++                auto * pay  = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, tot);
++                auto * al   = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, c->R, c->n_exp);
++                auto * meta = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, c->n_exp);
++                auto * lut  = ggml_new_tensor_2d(ctx, GGML_TYPE_I8, 4, 1024);
++                auto * x    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, c->K, ne11, c->n_tok);
++                auto * ids  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, c->n_used, c->n_tok);
++                t = { pay, al, meta, lut, x, ids };
++                return ggml_fv51_trellis_mm_id(ctx, pay, al, meta, lut, x, ids, c->is_dn != 0);
++            }, &cfg, lbl, 5e-4f);
++        }
++    }
++
++    // 5. GGML_OP_MUL_MAT for NF3_FV51, NF4_FV51, NF5_FV51 across ne11=1 (m1), 5 (bm4), 20 (tiled GEMM)
++    for (ggml_type nf_t : { GGML_TYPE_NF3_FV51, GGML_TYPE_NF4_FV51, GGML_TYPE_NF5_FV51 }) {
++        for (int ne11 : { 1, 5, 20 }) {
++            struct mm_cfg { ggml_type t; int K, M, N; } cfg = { nf_t, 512, 73, ne11 };
++            std::vector<std::vector<uint8_t>> ins(2);
++            const size_t rsz = ggml_row_size(cfg.t, cfg.K);
++            ins[0].resize(rsz * cfg.M);
++            for (auto & b : ins[0]) b = static_cast<uint8_t>(rng_u32() & 0xFFu);
++            const int qk = static_cast<int>(ggml_blck_size(cfg.t));
++            const int bs = static_cast<int>(ggml_type_size(cfg.t));
++            for (int r = 0; r < cfg.M; ++r) {
++                for (int b = 0; b < cfg.K / qk; ++b) {
++                    const ggml_fp16_t d = ggml_fp32_to_fp16(rng_f32(0.05f, 0.5f));
++                    std::memcpy(ins[0].data() + r * rsz + b * bs, &d, 2);
++                }
++            }
++            ins[1].resize(static_cast<size_t>(cfg.K) * cfg.N * sizeof(float));
++            for (int i = 0; i < cfg.K * cfg.N; ++i) reinterpret_cast<float *>(ins[1].data())[i] = rng_f32(-0.5f, 0.5f);
++
++            char lbl[96];
++            std::snprintf(lbl, sizeof(lbl), "gpu: MUL_MAT %s M=%d K=%d N=%d", ggml_type_name(nf_t), cfg.M, cfg.K, cfg.N);
++            run_graph_pair(cpu_be, gpu_be, ins, [](ggml_context * ctx, std::vector<ggml_tensor *> & t, void * u) {
++                auto * c = static_cast<mm_cfg *>(u);
++                auto * a = ggml_new_tensor_2d(ctx, c->t, c->K, c->M);
++                auto * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, c->K, c->N);
++                t = { a, b };
++                return ggml_mul_mat(ctx, a, b);
++            }, &cfg, lbl, 5e-4f);
++        }
++    }
++}
++
++int main() {
++    std::printf("=== test-sycl-fv51: Neutrino-2 FV51 + EAGLE-3 v2 NF3/NF4/NF5 ===\n");
++    test_math_half_and_nf_dequant();
++    test_math_trellis_and_cb65k();
++    test_math_sg16_fwht();
++
++    ggml_backend_load_all();
++    ggml_backend_dev_t gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
++    if (gpu_dev != nullptr) {
++        std::printf("--- Live GPU backend detected: %s ---\n", ggml_backend_dev_name(gpu_dev));
++        ggml_backend_t cpu_be = ggml_backend_cpu_init();
++        ggml_backend_t gpu_be = ggml_backend_dev_init(gpu_dev, nullptr);
++        GGML_ASSERT(cpu_be != nullptr && gpu_be != nullptr);
++        run_gpu_tests(cpu_be, gpu_be);
++        ggml_backend_free(gpu_be);
++        ggml_backend_free(cpu_be);
++    } else {
++        std::printf("--- No GPU device present; device-free math twin checks complete ---\n");
++    }
++
++    std::printf("=== Summary: %d passed, %d failed ===\n", g_pass, g_fail);
++    return g_fail == 0 ? 0 : 1;
++}

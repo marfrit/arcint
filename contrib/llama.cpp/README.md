@@ -1,6 +1,6 @@
 # Patches Carried Against Pinned `llama.cpp`
 
-`arcint` builds against upstream `llama.cpp` pinned at **`74e7f44650e264c311e777cd894e24f9847dc050`** (`74e7f44`) with the **440** patches in [`patches/`](patches/) applied in byte order:
+`arcint` builds against upstream `llama.cpp` pinned at **`74e7f44650e264c311e777cd894e24f9847dc050`** (`74e7f44`) with the **497** patches in [`patches/`](patches/) applied in byte order:
 
 ```bash
 contrib/llama.cpp/apply-series.sh <llama.cpp>
@@ -41,6 +41,14 @@ Original patches `0001`–`0096` were folded by topic; see [`patches/FOLDED.md`]
 | `0450`–`0517` | 52 | GPT-OSS prompt/decode speedups (`GGML_OPENCL_FA_DPAS_64`), Qwen4-35B-A3B decode (queued logits/argmax on device, Q8 row-split, adjacent product fusions) |
 | `0518`–`0589` | 70 | Laminar decode & prefill fusions (`CVT_FUSE`, `HC_NORM_ROW`, `F32MM_BM`, pooled indexer, grouped GDN glue), per-device OpenCL context lock (`0583`), 0119 paged-slot guard (`0587`), speculative verify top-k (`0588`) |
 | `0590`–`0625` | 31 | Async `get_tensor_async` & sampled-ID reads (`0590`/`0591`), Q4_K int8 expert tile & unrolled matvec (`0592`/`0593`), IQ3_S wide & 2D expert tiles (`0594`/`0595`), F32 K=2560 tile (`0596`), SLM nGPT SLERP (`0597`), HC decode fusions (`0598`), NVFP4 `GET_ROWS`/GEMM/int8-DPAS (`0599`/`0601`/`0602`), on-device DFlash walk (`0600`), MXFP4 GEMM (`0603`), Q4_0 int8 expert GEMM (`0604`), arcwell NVMe→VRAM P2P expert fill (`0605`), on-device greedy verify reduction (`0606`), masked argmax fold (`0612`), fused 16-lane DFlash2 grouped causal conv (`0613`), rectangular GDN states (`0614`), Dory 2.0 arch + dynamic loops (`0615`), Neutrino-2 FV51 quant types & ops (`0616`), Neutrino-2 `inkling2_loop` loader (`0617`), nanbeige looped arch (`0618`), rect-GDN Intel Xe2 kernels & sin/cos unary (`0619`), Neutrino-2 FV51 Intel Xe2 OpenCL kernels (`0620`), Neutrino-2 EAGLE-3 v2 NF4 draft head (`0621`), Dory 2.0 `rs_replay` GDP rollback for self-speculative loop decoding (`0622`), Neutrino-2 OpenCL SLM codebook/tile/activation staging + route-packed `BM=8` multi-token trellis kernels (`0623`), Neutrino-2 FV51 `cb65k` L2 LUT + SG16 XMX INT8 DPAS trellis/repack + `BM=8`/DPAS NF + F16 `LOOP_CONTROL` (`0624`), Neutrino-2 FV51 INT8 DPAS NF + K-split MoE/LM cache + SG16 coalesced rotation + interleaved `moe_combine` fusion + EAGLE-3 v2 GPU tensor placement (`0625`) |
+
+### Incremental Series (`0700` .. `0783`, 54 patches)
+
+| Range | Count | Focus |
+|---|---:|---|
+| `0700`–`0722` | 13 | Intel SYCL backend, opt-in ftrace hooks, oneDNN FA thresholds, XMX/ESIMD dense GEMM arms, sycl downgrade lines, Inkling-2 fusions & ops, TILE FA quantized-KV |
+| `0730`–`0759` | 20 | Fusionator trace & calibration (`0730`/`0731`), GDN replay & decline, DPAS FA wide prefill tile, on-device verify walk (`0751`) & graph counters (`0752`) & broadcast f32 MUL_MAT (`0753`), deterministic GEMM (`0748`), top-k mask & ordered (`0749`/`0750`) |
+| `0760`–`0783` | 21 | B70 prefill XMX (`0758`) & ISA fixes (`0761`), laminar & decode fusions, 0766/0768 unlock (`0776`), im2col KW=4 fast path (`0777`), Qwen4 decode dmmv fusions (`0778`), GDN output norm+gate & router norm+scale (`0779`), SYCL laminar multi-column F32 matvec for 1 <= N <= 8 (MoE router + shared-expert gate) + `dot_sigmoid_mul_add` extension to N=2..8 (`0783`) |
 
 ## Reference Drafts & Attribution
 

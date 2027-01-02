@@ -1,0 +1,484 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Fri, 01 Jan 2027 08:45:00 +0100
+Subject: [PATCH] sycl: 0765 - Inkling Laminar sweep (LOOP_CONTROL small-nt, DEPTH_MIX float4, SITU float4, SUB odd-ne0, CONCAT tiled transpose)
+
+Five default-ON SYCL fast paths targeting the top remaining memory-bound and
+low-occupancy Inkling-2-Mini obstacles on Battlemage (zero new switches,
+zero spills on bmg-g21 AOT):
+
+- inkling2-ops.cpp (LOOP_CONTROL 1 <= nt <= 8): replaces the 3-WG /
+  256B-strided uncoalesced kernel (25.5 ms = 22.5% of DSpark verify) with a
+  64-WG float4 down-projection and ne0/8-WG 16-lane float4 up-projection
+  (rank=64 == 16 * float4), reading down/gain/forget once across all nt
+  tokens.
+- inkling2-ops.cpp (DEPTH_MIX): fuses Pass A (state norm + all nq query dots)
+  into a single float4 pass over each state row instead of (1 + nq) scalar
+  passes, and vectorizes Pass B with float4 loads/stores.
+- element_wise.cpp (situ_sycl<float>): 2D float4 fast path hoisting 1/beta
+  and eliminating per-element 64-bit integer divisions.
+- binbcast.cpp (bin_bcast_sycl): adds a 2D coalesced scalar row-scalar
+  broadcast path (ne10 == 1) so odd ne0 (e.g. SUB [1025, 24, 1024]) no
+  longer falls to the 4D unravel loop.
+- concat.cpp (concat_impl_sycl<float>): adds a 32x32 SLM-tiled dim=0
+  transpose-concat path for transposed src1 (nb11 == sizeof(float)).
+
+Verified on Intel Arc Pro B60 (bmg-g21 AOT, 0 non-KS4 spills):
+- test-backend-ops: SUB 148/148, CONCAT 277/277, SITU 10/10, DEPTH_MIX
+  89/89 (nmse 1.17e-14), LOOP_CONTROL 41/41 (nmse 3.99e-13) -- 565/565 PASS.
+- 3-round interleaved Inkling-2-Mini DSpark A/B vs movetosycl ff25e090
+  (15/15 rounds won):
+    pp693:  966.7 -> 1,021.0 t/s (+5.62%, 0.912x OpenCL)
+    pp4k:  1190.4 -> 1,232.1 t/s (+3.50%, 0.981x OpenCL)
+    pp32k:  969.8 ->   992.1 t/s (+2.30%, 0.929x OpenCL)
+    tg_d0:   23.4 ->    38.5 t/s (+64.53%, 1.016x OpenCL)
+    tg32k:   25.0 ->    37.3 t/s (+49.20%, 1.110x OpenCL)
+
+Co-Authored-By: Antigravity <noreply@example.invalid>
+---
+diff --git a/ggml/src/ggml-sycl/binbcast.cpp b/ggml/src/ggml-sycl/binbcast.cpp
+index 46fa77d..d0cb940 100644
+--- a/ggml/src/ggml-sycl/binbcast.cpp
++++ b/ggml/src/ggml-sycl/binbcast.cpp
+@@ -160,6 +160,24 @@ struct bin_bcast_sycl {
+                         });
+                     return;
+                 }
++                // Row-scalar broadcast (odd/unaligned ne0, e.g. Inkling SUB [1025, 24, 1024] - [1, 24, 1024]):
++                if (ne00 == ne0 && ne01 == ne1 && ne02 == ne2 && ne03 == ne3 &&
++                    ne10 == 1 && ne11 == ne1 && ne12 == ne2 && ne13 == ne3 && total > 0) {
++                    const int64_t nrows = ne1 * ne2 * ne3;
++                    constexpr int64_t WG = 256;
++                    const int64_t g1 = ((ne0 + WG - 1) / WG) * WG;
++                    stream->parallel_for(
++                        sycl::nd_range<2>(sycl::range<2>((size_t) nrows, (size_t) g1), sycl::range<2>(1, (size_t) WG)),
++                        [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
++                            const int64_t row = (int64_t) item.get_global_id(0);
++                            const int64_t col = (int64_t) item.get_global_id(1);
++                            if (col < ne0) {
++                                const int64_t idx = row * ne0 + col;
++                                dst_dd[idx] = bin_op(src0_dd[idx], src1_dd[row]);
++                            }
++                        });
++                    return;
++                }
+                 // Channel/bias broadcast: src0 [ne0, nrows], src1 [ne0, 1, 1, 1]
+                 if (aligned16 && ne00 == ne0 && ne01 == ne1 && ne02 == ne2 && ne03 == ne3 &&
+                     ne10 == ne0 && ne11 == 1 && ne12 == 1 && ne13 == 1 && (ne0 % 4 == 0) && total > 0) {
+diff --git a/ggml/src/ggml-sycl/concat.cpp b/ggml/src/ggml-sycl/concat.cpp
+index 77a1741..91f8175 100644
+--- a/ggml/src/ggml-sycl/concat.cpp
++++ b/ggml/src/ggml-sycl/concat.cpp
+@@ -169,6 +169,83 @@ void concat_impl_sycl(ggml_backend_sycl_context & ctx, ggml_tensor *dst) {
+ 
+     const int32_t dim = ((int32_t *) dst->op_params)[0];
+ 
++    if constexpr (std::is_same_v<T, float>) {
++        // Fast path: dim==0, 2D contiguous dst [ne0, ne1], src0 contiguous along dim 0,
++        // src1 transposed (nb11 == sizeof(float), nb10 >= ne1*sizeof(float)).
++        if (dim == 0 && dst->ne[2] == 1 && dst->ne[3] == 1 &&
++            ggml_is_contiguous(dst) &&
++            src0->nb[0] == sizeof(float) && src1->nb[1] == sizeof(float) &&
++            src1->nb[0] >= (size_t) dst->ne[1] * sizeof(float) &&
++            src0->ne[1] == dst->ne[1] && src1->ne[1] == dst->ne[1] &&
++            src0->ne[0] > 0 && src1->ne[0] > 0) {
++            const int64_t ne00 = src0->ne[0];
++            const int64_t ne10 = src1->ne[0];
++            const int64_t ne0  = dst->ne[0];
++            const int64_t ne1  = dst->ne[1];
++            const int64_t s0_r = (int64_t) (src0->nb[1] / sizeof(float));
++            const int64_t s1_c = (int64_t) (src1->nb[0] / sizeof(float));
++            const float * s0_p = (const float *) src0->data;
++            const float * s1_p = (const float *) src1->data;
++            float *       d_p  = (float *) dst->data;
++
++            // Part A: copy src0 [ne00, ne1] into dst[:, 0..ne00-1]
++            {
++                const int64_t tot0 = ne00 * ne1;
++                constexpr int64_t WG = 256;
++                const int64_t g = ((tot0 + WG - 1) / WG) * WG;
++                stream->parallel_for(
++                    sycl::nd_range<1>(sycl::range<1>((size_t) g), sycl::range<1>((size_t) WG)),
++                    [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
++                        const int64_t idx = (int64_t) item.get_global_id(0);
++                        if (idx < tot0) {
++                            const int64_t i1 = idx / ne00;
++                            const int64_t i0 = idx - i1 * ne00;
++                            d_p[i1 * ne0 + i0] = s0_p[i1 * s0_r + i0];
++                        }
++                    });
++            }
++            // Part B: 32x32 SLM-tiled transpose of src1 [ne10, ne1] (mem layout [ne1, ne10]) into dst[:, ne00..]
++            {
++                constexpr int TILE = 32;
++                constexpr int B_Y  = 8;
++                const int64_t tiles_i0 = (ne10 + TILE - 1) / TILE;
++                const int64_t tiles_i1 = (ne1  + TILE - 1) / TILE;
++                stream->submit([&](sycl::handler & cgh) {
++                    sycl::local_accessor<float, 1> tile(sycl::range<1>(TILE * (TILE + 1)), cgh);
++                    cgh.parallel_for(
++                        sycl::nd_range<2>(sycl::range<2>((size_t) (tiles_i0 * B_Y), (size_t) (tiles_i1 * TILE)),
++                                          sycl::range<2>((size_t) B_Y, (size_t) TILE)),
++                        [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
++                            const int64_t bi0 = (int64_t) item.get_group(0) * TILE;
++                            const int64_t bi1 = (int64_t) item.get_group(1) * TILE;
++                            const int     ly  = (int) item.get_local_id(0);
++                            const int     lx  = (int) item.get_local_id(1);
++                            float *       slm = get_pointer(tile);
++                            // Coalesced load along i1 (contiguous in src1!)
++                            const int64_t gi1_r = bi1 + lx;
++                            for (int dy = 0; dy < TILE; dy += B_Y) {
++                                const int64_t gi0_r = bi0 + ly + dy;
++                                float v = 0.0f;
++                                if (gi0_r < ne10 && gi1_r < ne1) {
++                                    v = s1_p[gi0_r * s1_c + gi1_r];
++                                }
++                                slm[(ly + dy) * (TILE + 1) + lx] = v;
++                            }
++                            item.barrier(sycl::access::fence_space::local_space);
++                            // Coalesced store along i0 (contiguous in dst!)
++                            const int64_t gi0_w = bi0 + lx;
++                            for (int dy = 0; dy < TILE; dy += B_Y) {
++                                const int64_t gi1_w = bi1 + ly + dy;
++                                if (gi1_w < ne1 && gi0_w < ne10) {
++                                    d_p[gi1_w * ne0 + ne00 + gi0_w] = slm[lx * (TILE + 1) + (ly + dy)];
++                                }
++                            }
++                        });
++                });
++            }
++            return;
++        }
++    }
+     if (ggml_is_contiguous(src0) && ggml_is_contiguous(src1)) {
+         const T * src0_d = (const T *) src0->data;
+         const T * src1_d = (const T *) src1->data;
+diff --git a/ggml/src/ggml-sycl/element_wise.cpp b/ggml/src/ggml-sycl/element_wise.cpp
+index c45645f..c1a9fbe 100644
+--- a/ggml/src/ggml-sycl/element_wise.cpp
++++ b/ggml/src/ggml-sycl/element_wise.cpp
+@@ -1337,6 +1337,44 @@ template <typename T>
+ static void situ_sycl(const T * gate, const T * up, T * dst, const int64_t k, const int64_t n,
+                       const int64_t o0, const int64_t o1, float beta, float linear_beta,
+                       dpct::queue_ptr stream) {
++    if constexpr (std::is_same_v<T, float>) {
++        if (k > 0 && n > 0 && (n % 4 == 0) && (o0 % 4 == 0) && (o1 % 4 == 0) &&
++            ((uintptr_t) gate % 16 == 0) && ((uintptr_t) up % 16 == 0) && ((uintptr_t) dst % 16 == 0)) {
++            const int64_t nrows     = k / n;
++            const int64_t n4        = n / 4;
++            const int64_t o0_4      = o0 / 4;
++            const int64_t o1_4      = o1 / 4;
++            const float   inv_beta  = 1.0f / beta;
++            const bool    use_lbeta = linear_beta > 0.0f;
++            const float   inv_lbeta = use_lbeta ? (1.0f / linear_beta) : 0.0f;
++            constexpr int64_t WG    = 256;
++            const int64_t g1        = ((n4 + WG - 1) / WG) * WG;
++            const sycl::float4 * g4 = reinterpret_cast<const sycl::float4 *>(gate);
++            const sycl::float4 * u4 = reinterpret_cast<const sycl::float4 *>(up);
++            sycl::float4 *       d4 = reinterpret_cast<sycl::float4 *>(dst);
++            stream->parallel_for(
++                sycl::nd_range<2>(sycl::range<2>((size_t) nrows, (size_t) g1), sycl::range<2>(1, (size_t) WG)),
++                [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
++                    const int64_t row = (int64_t) item.get_global_id(0);
++                    const int64_t c4  = (int64_t) item.get_global_id(1);
++                    if (c4 >= n4) {
++                        return;
++                    }
++                    const sycl::float4 gv = g4[row * o0_4 + c4];
++                    const sycl::float4 uv = u4[row * o1_4 + c4];
++                    auto eval = [=](float gf, float uf) -> float {
++                        const float a = beta * sycl::tanh(gf * inv_beta);
++                        const float g = a * (1.0f / (1.0f + sycl::exp(-gf)));
++                        const float u = use_lbeta ? linear_beta * sycl::tanh(uf * inv_lbeta) : uf;
++                        return g * u;
++                    };
++                    d4[row * n4 + c4] = sycl::float4(
++                        eval(gv.x(), uv.x()), eval(gv.y(), uv.y()),
++                        eval(gv.z(), uv.z()), eval(gv.w(), uv.w()));
++                });
++            return;
++        }
++    }
+     const int64_t num_blocks = (k + SYCL_GLU_BLOCK_SIZE - 1) / SYCL_GLU_BLOCK_SIZE;
+     stream->parallel_for(
+         sycl::nd_range<1>(sycl::range<1>(num_blocks) * sycl::range<1>(SYCL_GLU_BLOCK_SIZE),
+diff --git a/ggml/src/ggml-sycl/inkling2-ops.cpp b/ggml/src/ggml-sycl/inkling2-ops.cpp
+index 1c88f52..818efb4 100644
+--- a/ggml/src/ggml-sycl/inkling2-ops.cpp
++++ b/ggml/src/ggml-sycl/inkling2-ops.cpp
+@@ -820,6 +820,157 @@ void ggml_sycl_depth_mix(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+     char * dst_d = (char *) dst->data;
+     const int has_nw = norm_w != nullptr;
+ 
++    // Fast coalesced single-pass float4 DEPTH_MIX: reads each state row ONCE in Pass A
++    // (computing sum-of-squares and all nq query dots together) instead of (1 + nq) times,
++    // and uses 128-bit float4 loads/stores in Pass B.
++    const bool dm_aligned = (plan.ne0 % 4 == 0) && (plan.ne0 <= SYCL_DEPTH_MIX_LS * 4 * 4) &&
++                            ((uintptr_t) blk_d % 16 == 0) && ((uintptr_t) cur_d % 16 == 0) &&
++                            ((uintptr_t) qry_d % 16 == 0) && ((uintptr_t) dst_d % 16 == 0) &&
++                            (!has_nw || ((uintptr_t) nw_d % 16 == 0 && (nbn1 % 16 == 0))) &&
++                            (nb1 % 16 == 0) && (nb2 % 16 == 0) && (nbc1 % 16 == 0) &&
++                            (nbq1 % 16 == 0) && (nbd1 % 16 == 0) && (nbd2 % 16 == 0);
++    if (dm_aligned && WARP_SIZE == 16) {
++        const int ne0  = plan.ne0;
++        const int n4   = ne0 / 4;
++        const int kk   = plan.k;
++        const int nq   = plan.nq;
++        const int nt   = plan.nt;
++        const int ns   = kk + 1;
++        const int np   = ns * (1 + nq);
++        stream->submit([&](sycl::handler & cgh) {
++            sycl::local_accessor<float, 1> red_acc(sycl::range<1>(local_floats), cgh);
++            cgh.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) nt) * SYCL_DEPTH_MIX_LS,
++                                               sycl::range<1>(SYCL_DEPTH_MIX_LS)),
++                             [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
++                const int   t    = (int) item.get_group(0);
++                const int   lane = (int) item.get_local_id(0);
++                const auto  sg_g = item.get_sub_group();
++                const int   sg   = lane / 16;
++                const int   sl   = lane % 16;
++                constexpr int NSG = SYCL_DEPTH_MIX_LS / 16;
++                float *     red  = get_pointer(red_acc);
++
++                const sycl::float4 * rows4[SYCL_DEPTH_MIX_STATE];
++                #pragma unroll
++                for (int s_i = 0; s_i < SYCL_DEPTH_MIX_STATE; ++s_i) {
++                    rows4[s_i] = (s_i < kk)
++                        ? reinterpret_cast<const sycl::float4 *>(blk_d + (int64_t) s_i * nb1 + (int64_t) t * nb2)
++                        : reinterpret_cast<const sycl::float4 *>(cur_d + (int64_t) t * nbc1);
++                }
++                const sycl::float4 * qptr[SYCL_DEPTH_MIX_Q];
++                #pragma unroll
++                for (int q = 0; q < SYCL_DEPTH_MIX_Q; ++q) {
++                    qptr[q] = (q < nq) ? reinterpret_cast<const sycl::float4 *>(qry_d + (int64_t) q * nbq1) : nullptr;
++                }
++
++                // Single pass over each state row s_i: sum-of-squares + all nq query dots
++                for (int s_i = 0; s_i < ns; ++s_i) {
++                    const sycl::float4 * src4 = rows4[s_i];
++                    float v = 0.0f;
++                    float dq[SYCL_DEPTH_MIX_Q] = { 0.0f, 0.0f, 0.0f, 0.0f };
++                    for (int idx = lane; idx < n4; idx += SYCL_DEPTH_MIX_LS) {
++                        const sycl::float4 xv = src4[idx];
++                        v += sycl::dot(xv, xv);
++                        #pragma unroll
++                        for (int q = 0; q < SYCL_DEPTH_MIX_Q; ++q) {
++                            if (q < nq) {
++                                dq[q] += sycl::dot(xv, qptr[q][idx]);
++                            }
++                        }
++                    }
++                    v = sycl::reduce_over_group(sg_g, v, sycl::plus<float>());
++                    if (sl == 0) {
++                        red[s_i * NSG + sg] = v;
++                    }
++                    #pragma unroll
++                    for (int q = 0; q < SYCL_DEPTH_MIX_Q; ++q) {
++                        if (q < nq) {
++                            float dv = sycl::reduce_over_group(sg_g, dq[q], sycl::plus<float>());
++                            if (sl == 0) {
++                                red[(ns + q * ns + s_i) * NSG + sg] = dv;
++                            }
++                        }
++                    }
++                }
++                item.barrier(sycl::access::fence_space::local_space);
++
++                float inv[SYCL_DEPTH_MIX_STATE];
++                for (int s_i = 0; s_i < ns; ++s_i) {
++                    float tot = 0.0f;
++                    #pragma unroll
++                    for (int p_i = 0; p_i < NSG; ++p_i) {
++                        tot += red[s_i * NSG + p_i];
++                    }
++                    inv[s_i] = sycl::rsqrt(tot / (float) ne0 + eps_states);
++                }
++
++                for (int q = 0; q < nq; ++q) {
++                    float dotv[SYCL_DEPTH_MIX_STATE];
++                    float mx = -INFINITY;
++                    for (int s_i = 0; s_i < ns; ++s_i) {
++                        float tot = 0.0f;
++                        #pragma unroll
++                        for (int p_i = 0; p_i < NSG; ++p_i) {
++                            tot += red[(ns + q * ns + s_i) * NSG + p_i];
++                        }
++                        dotv[s_i] = tot;
++                        mx = sycl::fmax(mx, scale * inv[s_i] * tot);
++                    }
++                    float pw[SYCL_DEPTH_MIX_STATE];
++                    float tot = 0.0f;
++                    for (int s_i = 0; s_i < ns; ++s_i) {
++                        pw[s_i] = sycl::exp(scale * inv[s_i] * dotv[s_i] - mx);
++                        tot += pw[s_i];
++                    }
++                    const float inv_tot = 1.0f / tot;
++                    for (int s_i = 0; s_i < ns; ++s_i) {
++                        pw[s_i] = pw[s_i] * inv_tot * inv[s_i];
++                    }
++
++                    sycl::float4 out4[4];
++                    int k4 = 0;
++                    for (int idx = lane; idx < n4; idx += SYCL_DEPTH_MIX_LS) {
++                        sycl::float4 o(0.0f);
++                        for (int s_i = 0; s_i < ns; ++s_i) {
++                            o += pw[s_i] * rows4[s_i][idx];
++                        }
++                        out4[k4++] = o;
++                    }
++                    sycl::float4 * o4 = reinterpret_cast<sycl::float4 *>(dst_d + (int64_t) q * nbd2 + (int64_t) t * nbd1);
++                    if (has_nw) {
++                        float vv = 0.0f;
++                        for (int j = 0; j < k4; ++j) {
++                            vv += sycl::dot(out4[j], out4[j]);
++                        }
++                        vv = sycl::reduce_over_group(sg_g, vv, sycl::plus<float>());
++                        if (sl == 0) {
++                            red[(np + q) * NSG + sg] = vv;
++                        }
++                        item.barrier(sycl::access::fence_space::local_space);
++                        float tot2 = 0.0f;
++                        #pragma unroll
++                        for (int p_i = 0; p_i < NSG; ++p_i) {
++                            tot2 += red[(np + q) * NSG + p_i];
++                        }
++                        const float onorm = sycl::rsqrt(tot2 / (float) ne0 + eps_out);
++                        const sycl::float4 * w4 = reinterpret_cast<const sycl::float4 *>(nw_d + (int64_t) q * nbn1);
++                        int j = 0;
++                        for (int idx = lane; idx < n4; idx += SYCL_DEPTH_MIX_LS) {
++                            o4[idx] = out4[j++] * onorm * w4[idx];
++                        }
++                        item.barrier(sycl::access::fence_space::local_space);
++                    } else {
++                        int j = 0;
++                        for (int idx = lane; idx < n4; idx += SYCL_DEPTH_MIX_LS) {
++                            o4[idx] = out4[j++];
++                        }
++                    }
++                }
++            });
++        });
++        return;
++    }
++
+     stream->submit([&](sycl::handler & cgh) {
+         sycl::local_accessor<float, 1> red_acc(sycl::range<1>(local_floats), cgh);
+         cgh.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) plan.nt) * SYCL_DEPTH_MIX_LS,
+@@ -965,6 +1116,118 @@ void ggml_sycl_loop_control(ggml_backend_sycl_context & ctx, ggml_tensor * dst)
+         return;
+     }
+ 
++    // Coalesced high-occupancy small-nt arm (1 <= nt <= 8, covers decode nt=1 & DSpark verify nt=3..4):
++    // Reads down/gain/forget ONCE across all nt tokens with 64 WGs (down) + ne0/8 WGs (up, 16-lane float4 over rank=64).
++    const bool lc_small_ok = (nt >= 1 && nt <= 8) && (rank == 64) && (WARP_SIZE == 16) &&
++                             (ne0 % 4 == 0) &&
++                             ((uintptr_t) cur_d % 16 == 0) && ((uintptr_t) msg_d % 16 == 0) &&
++                             ((uintptr_t) down_d % 16 == 0) && ((uintptr_t) gain_d % 16 == 0) &&
++                             ((uintptr_t) forget_d % 16 == 0) && ((uintptr_t) dst_d % 16 == 0) &&
++                             (nbc1 % 16 == 0) && (nbm1 % 16 == 0) && (nbw1 % 16 == 0) &&
++                             (nbg1 % 16 == 0) && (nbf1 % 16 == 0) && (nbd1 % 16 == 0);
++    if (lc_small_ok) {
++        ggml_sycl_pool_alloc<float> sc_sm_buf(ctx.pool(), (size_t) 2 * nt);
++        ggml_sycl_pool_alloc<float> gst_buf  (ctx.pool(), (size_t) rank * nt);
++        float * const sc_sm_p = sc_sm_buf.get();
++        float * const gst_p   = gst_buf.get();
++        const int n4 = ne0 / 4;
++
++        // Pass 1: RMS scales (exact bit-identical phase 1)
++        stream->submit([&](sycl::handler & cgh) {
++            sycl::local_accessor<float, 1> red_acc(sycl::range<1>(2 * nsg), cgh);
++            cgh.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) nt) * 256, sycl::range<1>(256)),
++                             [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
++                                 loop_control_norm_kernel(cur_d, nbc1, msg_d, nbm1, sc_sm_p,
++                                                          ne0, nt, eps, get_pointer(red_acc), item);
++                             });
++        });
++
++        // Pass 2: 64 WGs (1 WG per rank row r), reads down_a[r] & down_b[r] ONCE for all nt tokens
++        stream->submit([&](sycl::handler & cgh) {
++            constexpr int WG  = 256;
++            constexpr int NSG = WG / 16;
++            sycl::local_accessor<float, 1> red_acc(sycl::range<1>(NSG * 16), cgh);
++            cgh.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) rank) * WG, sycl::range<1>(WG)),
++                             [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
++                const int  r    = (int) item.get_group(0);
++                const int  lane = (int) item.get_local_id(0);
++                const auto sg_g = item.get_sub_group();
++                const int  sg   = lane / 16;
++                const int  sl   = lane % 16;
++                float *    red  = get_pointer(red_acc);
++
++                const sycl::float4 * wa4 = reinterpret_cast<const sycl::float4 *>(down_d + (int64_t) r * nbw1);
++                const sycl::float4 * wb4 = reinterpret_cast<const sycl::float4 *>(down_d + (int64_t) r * nbw1 + (int64_t) ne0 * sizeof(float));
++
++                float a[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
++                float b[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
++                for (int idx = lane; idx < n4; idx += WG) {
++                    const sycl::float4 va = wa4[idx];
++                    const sycl::float4 vb = wb4[idx];
++                    for (int t = 0; t < nt; ++t) {
++                        const sycl::float4 vc = reinterpret_cast<const sycl::float4 *>(cur_d + (int64_t) t * nbc1)[idx];
++                        const sycl::float4 vm = reinterpret_cast<const sycl::float4 *>(msg_d + (int64_t) t * nbm1)[idx];
++                        a[t] += sycl::dot(va, vc);
++                        b[t] += sycl::dot(vb, vm);
++                    }
++                }
++                for (int t = 0; t < nt; ++t) {
++                    const float ra = sycl::reduce_over_group(sg_g, a[t], sycl::plus<float>());
++                    const float rb = sycl::reduce_over_group(sg_g, b[t], sycl::plus<float>());
++                    if (sl == 0) {
++                        red[(2 * t + 0) * NSG + sg] = ra;
++                        red[(2 * t + 1) * NSG + sg] = rb;
++                    }
++                }
++                item.barrier(sycl::access::fence_space::local_space);
++                if (lane < nt) {
++                    const int t = lane;
++                    float sa = 0.0f, sb = 0.0f;
++                    #pragma unroll
++                    for (int p_i = 0; p_i < NSG; ++p_i) {
++                        sa += red[(2 * t + 0) * NSG + p_i];
++                        sb += red[(2 * t + 1) * NSG + p_i];
++                    }
++                    gst_p[t * 64 + r] = sc_sm_p[2 * t + 0] * sa + sc_sm_p[2 * t + 1] * sb;
++                }
++            });
++        });
++
++        // Pass 3: ne0/8 WGs (8 sub-groups of 16 lanes = 8 output channels d per WG).
++        // rank == 64 == 16 lanes * float4: each lane loads 1 coalesced float4 of wg[d] & wf[d] ONCE for all nt tokens!
++        {
++            constexpr int ROWS = 8;
++            constexpr int WG   = ROWS * 16;
++            const int n_wg     = (ne0 + ROWS - 1) / ROWS;
++            stream->parallel_for(
++                sycl::nd_range<1>(sycl::range<1>((size_t) n_wg) * WG, sycl::range<1>(WG)),
++                [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
++                    const auto sg_g = item.get_sub_group();
++                    const int  sg   = (int) sg_g.get_group_linear_id();
++                    const int  sl   = (int) sg_g.get_local_linear_id();
++                    const int  d    = (int) item.get_group(0) * ROWS + sg;
++                    if (d >= ne0) {
++                        return;
++                    }
++                    const sycl::float4 wg4 = reinterpret_cast<const sycl::float4 *>(gain_d   + (int64_t) d * nbg1)[sl];
++                    const sycl::float4 wf4 = reinterpret_cast<const sycl::float4 *>(forget_d + (int64_t) d * nbf1)[sl];
++                    for (int t = 0; t < nt; ++t) {
++                        const sycl::float4 gv4 = reinterpret_cast<const sycl::float4 *>(gst_p + t * 64)[sl];
++                        const float ag = sycl::reduce_over_group(sg_g, sycl::dot(wg4, gv4), sycl::plus<float>());
++                        const float af = sycl::reduce_over_group(sg_g, sycl::dot(wf4, gv4), sycl::plus<float>());
++                        if (sl == 0) {
++                            const float cv = ((const float *) (cur_d + (int64_t) t * nbc1))[d];
++                            const float mv = ((const float *) (msg_d + (int64_t) t * nbm1))[d];
++                            const float tg = sycl::tanh(ag);
++                            const float tf = sycl::tanh(af);
++                            ((float *) (dst_d + (int64_t) t * nbd1))[d] = (cv - tf * cv) + tg * mv;
++                        }
++                    }
++                });
++        }
++        return;
++    }
++
+     stream->submit([&](sycl::handler & cgh) {
+         sycl::local_accessor<float, 1> red_acc(sycl::range<1>(local_floats), cgh);
+         cgh.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) nt) * 256, sycl::range<1>(256)),

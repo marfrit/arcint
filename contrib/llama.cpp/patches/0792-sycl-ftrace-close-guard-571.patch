@@ -1,0 +1,66 @@
+From: Antigravity <noreply@example.invalid>
+Date: Fri, 2 Jan 2027 18:55:00 +0100
+Subject: [PATCH] sycl: guard ggml_ftrace_close() to active traced sycl_ctx (TQ #571)
+
+ggml_backend_sycl_free() called ggml_ftrace_close() unconditionally
+whenever GGML_SYCL_FUSIONATOR_TRACE was set, setting g_ft_stopped = true
+for the entire process when arcint freed a temporary probe/admission SYCL
+backend during model load (e.g. Dory 2.0-4B) before inference started.
+Track the initializing ggml_backend_sycl_context* under
+g_sycl_ftrace_init_mtx and only close the trace when that context is
+freed, nulling the pointer before delete sycl_ctx so address reuse
+cannot false-match.
+
+Co-Authored-By: Antigravity <noreply@example.invalid>
+---
+ ggml/src/ggml-sycl/ggml-sycl.cpp | 19 ++++++++++++++++---
+ 1 file changed, 16 insertions(+), 3 deletions(-)
+
+diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
+index 1111111..2222222 100644
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -7500,9 +7500,11 @@ static const char * ggml_backend_sycl_get_name(ggml_backend_t backend) {
+     return sycl_ctx->name.c_str();
+ }
+ 
++static void ggml_sycl_ftrace_on_free(const ggml_backend_sycl_context * sycl_ctx);
++
+ static void ggml_backend_sycl_free(ggml_backend_t backend) {
+-    if (ggml_ftrace_config_env()->enabled) { ggml_ftrace_close(); }
+     ggml_backend_sycl_context * sycl_ctx = (ggml_backend_sycl_context *)backend->context;
++    if (ggml_ftrace_config_env()->enabled) { ggml_sycl_ftrace_on_free(sycl_ctx); }
+     ggml_sycl_fv51_free(*sycl_ctx);
+ 
+     delete sycl_ctx;
+@@ -9591,9 +9593,19 @@ static void ggml_sycl_ftrace_catalogue(const ggml_backend_sycl_context * sycl_ct
+ }
+ 
+ static std::mutex g_sycl_ftrace_init_mtx;
+-static bool       g_sycl_ftrace_init_done   = false;
+-static bool       g_sycl_ftrace_init_warned = false;
+-static int        g_sycl_ftrace_init_device = -1;
++static bool                              g_sycl_ftrace_init_done   = false;
++static bool                              g_sycl_ftrace_init_warned = false;
++static int                               g_sycl_ftrace_init_device = -1;
++static const ggml_backend_sycl_context * g_sycl_ftrace_init_ctx    = nullptr;
++
++static void ggml_sycl_ftrace_on_free(const ggml_backend_sycl_context * sycl_ctx) {
++    std::lock_guard<std::mutex> lock(g_sycl_ftrace_init_mtx);
++    // Pointer identity is unambiguous because this nulls g_sycl_ftrace_init_ctx before delete sycl_ctx.
++    if (g_sycl_ftrace_init_done && g_sycl_ftrace_init_ctx == sycl_ctx) {
++        ggml_ftrace_close();
++        g_sycl_ftrace_init_ctx = nullptr;
++    }
++}
+ 
+ // 0730: once a process, at the first graph's bracket: the queue's stamps, the catalogue, the
+ // probe and the device row. One traced device per process, as 0278's rule: a second SYCL context
+@@ -9610,6 +9622,7 @@ static void ggml_sycl_ftrace_init(ggml_backend_sycl_context * sycl_ctx) {
+     }
+     g_sycl_ftrace_init_done   = true;
+     g_sycl_ftrace_init_device = sycl_ctx->device;
++    g_sycl_ftrace_init_ctx    = sycl_ctx;
+ 
+     // 0731: explicit calibrated drain mode (strictly opt-in behind GGML_SYCL_FUSIONATOR_TRACE)
+     g_sycl_ftrace_drain_mode = ggml_sycl_ftrace_drain_requested(

@@ -1,0 +1,411 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Subject: [PATCH] sycl: DFlash2 grouped causal conv kernel + supports_op (GGML_OP_DFLASH2_CONV on SYCL, TQ #519)
+
+Origin: arcint
+Author: Markus Fritsche
+
+0780 ports 0613's fused DFlash2 grouped causal convolution to the SYCL
+backend - the #1 DFlash2 bottleneck on SYCL today: without it the drafter's
+20 conv sites (4 sites x 5 layers) run as the unfused 12-op chain
+(cont -> repeat_4d -> add -> pad_ext -> mul -> add), ~180-240 kernel
+launches and VRAM round-trips per draft round; 0613 measured 240 -> 20
+launches/round on OpenCL (8/8 shape/side cases bit-exact on B60).
+
+ggml/src/ggml-sycl/dflash2-conv.cpp is a line-faithful port of 0613's
+dflash2_conv.cl: the Xe2 fast path (group_size == 16, one 16-lane
+sub-group per group, reqd_sub_group_size(16), lws0 64 when the channels
+fill it exactly and 16 otherwise) and the generic path (any group_size,
+lws0 64). Zero SLM, zero barriers, zero non-constant-indexed local arrays;
+one work-item per (channel, token); USM pointers straight from t->data
+(SYCL t->data already includes view_offs - no offset juggling), byte
+strides from nb[].
+
+Bit-exactness: every rounded result (w = d + b, term = w * v, acc + term)
+passes a bit_cast XOR barrier against a runtime `opaque` kernel argument
+(= 0) - the SYCL twin of 0613's as_float(as_uint(x) ^ opaque) and of the
+CPU reference's volatile floats - so no FP32 add contracts into an FMA and
+no intermediate is held in extended precision. One deliberate deviation
+from 0613: the scalar dynamic[g] is read by every lane of the sub-group
+from the same address (one broadcast load transaction on Xe2) instead of
+lane-0 + sub_group_broadcast, because this tree carries no
+sub-group-broadcast precedent; the value each lane reads is identical.
+
+Gate: GGML_SYCL_DFLASH2_CONV, default ON - settled by the B70 card window
+#1c (TQ #550, child of #519): test-dflash2-conv 8/8 bit-exact on the B70
+GPU (max_err=0, diff_bits=0), 100 sycl_dflash2_conv fires / 0 downgrades
+across 16 legs, exactness-walkcheck 0 mismatches, 4/4 short T=0 pairs
+byte-identical (sha256 e8ac1d6fc0967c23), tg +5.3..+9.2 % at T=0 (K=3/5/7
+and ref-q4km, the last above the plain base 92.4 t/s) and +13.3 % at
+K=5 T=0.7. supports_op repeats 0613's shared rule
+(ggml_dflash2_conv_refuse + f32 + contiguous dst) and adds the switch, with
+named downgrade lines (switch-off / <refuse reason> / dst-layout). The
+graph builder (src/models/dflash2.cpp) reads GGML_SYCL_DFLASH2_CONV and
+emits the fused node by default in a SYCL build (GGML_USE_SYCL reaches
+src/models through ggml's PUBLIC definition in ggml_add_backend; an
+explicit 0 keeps the unfused chain on builder and backend together), keeps
+0613's GGML_OPENCL_DFLASH2_CONV=1 opt-in for OpenCL builds and
+LLAMA_DFLASH2_CONV_FUSED for the CPU tests; a node emitted for one backend
+downgrades, named, to the CPU reference on another.
+
+Observability: the arm stamps g_sycl_ftrace_kernel = "sycl_dflash2_conv"
+(fattn.cpp's extern-thread_local pattern) so the Fusionator trace names the
+20 conv launches of a live draft round. The fusion catalogue is unchanged
+(27 entries): GGML_OP_DFLASH2_CONV is a dedicated single-node op without a
+fused group, which the catalogue's own header excludes (as it excludes
+DYN_CONV and the mmid GEMM arms).
+
+Verification (evidence class): `measured-here` - B70 (bmg-g31) card window
+#1c (TQ #550): test-dflash2-conv 8/8 PASS on the B70 GPU; unitrace:
+kernel_dflash2_conv_f32_sg16 AOT SIMD16, 16 GRF, 0 spill, 0 SLM,
+1.71 us/call (dflash_walk_sycl 11 GRF, 0 spill, 2.40 us); fires-trace 100
+fires / 0 downgrades over 16 legs, exactness-walkcheck 0 mismatches; short
+T=0 4/4 pairs byte-identical: K=3 70.0 -> 73.8 t/s (+5.4 %), K=5 73.1 ->
+77.8 (+6.4 %), K=7 71.8 -> 75.6 (+5.3 %), ref-q4km K=3 88.1 -> 96.2
+(+9.2 %), K=5 T=0.7 62.2 -> 70.5 (+13.3 %), propose -26..-29 %. halzen:
+g31 + g21 AOT static libs clean; the exec-link ocloc spill lines are all
+the pre-existing grouped_gemm_esimd_kernel, none naming dflash2. `code` -
+the port mirrors 0613's kernels and gate line for line; the CPU twin parity
+test (tests/test-dflash2-conv.cpp, 0613) is untouched and still covers the
+fused op against the unfused chain device-free (8/8 on halzen).
+
+Co-Authored-By: Antigravity <noreply@example.invalid>
+
+---
+diff --git a/ggml/src/ggml-sycl/common.hpp b/ggml/src/ggml-sycl/common.hpp
+index e1f20be..d7fd30d 100644
+--- a/ggml/src/ggml-sycl/common.hpp
++++ b/ggml/src/ggml-sycl/common.hpp
+@@ -104,6 +104,7 @@ extern int g_ggml_sycl_enable_xmx_esimd;
+ extern int g_ggml_sycl_xmx_max_cols;
+ extern int g_ggml_sycl_xmx_glu_max_cols;
+ extern int g_ggml_sycl_prioritize_dmmv;
++extern int g_ggml_sycl_dflash2_conv;   // 0780: GGML_SYCL_DFLASH2_CONV (default on, the TQ #550 B70 settlement)
+ 
+ // Which quantized weight formats may take the XMX dequant-GEMM paths. A bitmask rather than one
+ // flag per path, so a format can be enabled or measured on its own and adding a format is one bit.
+diff --git a/ggml/src/ggml-sycl/dflash2-conv.cpp b/ggml/src/ggml-sycl/dflash2-conv.cpp
+new file mode 100644
+index 0000000..6aa9c54
+--- /dev/null
++++ b/ggml/src/ggml-sycl/dflash2-conv.cpp
+@@ -0,0 +1,187 @@
++// 0780: the SYCL port of 0613's dflash2_conv.cl - DFlash2's grouped causal convolution
++// (GGML_OP_DFLASH2_CONV) as one launch per conv site (240 -> 20 launches per draft round:
++// 4 sites x 5 layers). Bit-exact FP32 with the CPU reference ggml_compute_forward_dflash2_conv
++// and with 0613's OpenCL kernels (8/8 shape/side cases bit-exact on B60).
++//
++// Laminar shape (SOP): one work-item per (channel, token); zero SLM, zero barriers, zero
++// non-constant-indexed local arrays; the Xe2 fast path runs one 16-lane sub-group per 16
++// contiguous channels (group_size == 16: one exact 64 B cacheline, one group). The scalar
++// dynamic[g] is read by every lane of the sub-group from the same address - one broadcast load
++// transaction on Xe2; 0613's lane-0 + sub_group_broadcast form is deliberately not replicated
++// because this tree carries no sub-group-broadcast precedent and the load is equivalent.
++//
++// Rounding: every rounded result (w = d + b, term = w * v, acc + term) passes a bit_cast XOR
++// barrier against a runtime `opaque` argument (= 0), so the compiler cannot contract an FP32
++// add into an FMA nor hold an intermediate in extended precision - the SYCL twin of 0613's
++// as_float(as_uint(x) ^ opaque) and of the CPU reference's volatile floats. opaque is a kernel
++// argument, so the barrier is opaque to the optimizer.
++//
++// The gate is 0613's: ggml_dflash2_conv_refuse (types, contiguity, side, params, divisibility,
++// dyn/base shapes) plus GGML_SYCL_DFLASH2_CONV=1 in supports_op; the model emits the op only
++// when the graph builder saw the same switch (src/models/dflash2.cpp, 0613 + 0780).
++
++#include "dflash2-conv.hpp"
++#include "common.hpp"
++
++#include <cstdio>
++
++using namespace sycl;
++
++extern thread_local const char * g_sycl_ftrace_kernel;
++
++// the rounding barrier: opaque == 0 is the identity, but the runtime value makes the compiler
++// materialize the rounded float before the next operation (no FMA contraction across it).
++static __dpct_inline__ float dflash2_conv_round(float x, uint32_t opaque) {
++    return bit_cast<float>(bit_cast<uint32_t>(x) ^ opaque);
++}
++
++// The Xe2 fast path, 0613's kernel_dflash2_conv_f32_sg16: group_size == 16, g = c >> 4, one
++// 16-lane sub-group per group, reqd_sub_group_size(16).
++static void kernel_dflash2_conv_f32_sg16(
++        queue & q,
++        const float * hidden,  size_t nb_h1,
++        const float * dynamic, size_t nb_d1,
++        const char  * base,    size_t nb_b1, size_t nb_b2,
++        float       * dst,     size_t nb_o1,
++        int hidden_size, int n_tokens, int block_size, int kernel_size,
++        int n_groups, int side, uint32_t opaque,
++        size_t lws0, size_t gws0) {
++    q.submit([&](handler & h) {
++        h.parallel_for(
++            nd_range<2>(range<2>(gws0, (size_t) n_tokens), range<2>(lws0, 1)),
++            [=](nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
++                const int c = (int) item.get_global_id(0);
++                const int t = (int) item.get_global_id(1);
++                if (c >= hidden_size || t >= n_tokens) {
++                    return;
++                }
++
++                const int blk    = t / block_size;
++                const int pos    = t - blk * block_size;
++                const int g      = c >> 4;   // group_size == 16
++                const int n_taps = kernel_size < block_size ? kernel_size : block_size;
++
++                const float * dyn_t  = (const float *) ((const char *) dynamic + (size_t) t * nb_d1);
++                const char  * b_side = base + (size_t) side * nb_b2;
++
++                float acc = 0.0f;
++                for (int tap = 0; tap < n_taps; ++tap) {
++                    if (pos >= tap) {
++                        const float d  = dyn_t[(size_t) (side * kernel_size + tap) * n_groups + g];
++                        const float b  = ((const float *) (b_side + (size_t) tap * nb_b1))[c];
++                        const float w  = dflash2_conv_round(d + b, opaque);
++                        const int   tp = blk * block_size + (pos - tap);
++                        const float v  = ((const float *) ((const char *) hidden + (size_t) tp * nb_h1))[c];
++                        const float pr = dflash2_conv_round(w * v, opaque);
++                        acc = (tap == 0) ? pr : dflash2_conv_round(acc + pr, opaque);
++                    }
++                }
++
++                ((float *) ((char *) dst + (size_t) t * nb_o1))[c] = acc;
++            });
++    });
++}
++
++// The generic path, 0613's kernel_dflash2_conv_f32: any group_size, one dynamic load per thread.
++static void kernel_dflash2_conv_f32(
++        queue & q,
++        const float * hidden,  size_t nb_h1,
++        const float * dynamic, size_t nb_d1,
++        const char  * base,    size_t nb_b1, size_t nb_b2,
++        float       * dst,     size_t nb_o1,
++        int hidden_size, int n_tokens, int block_size, int kernel_size,
++        int group_size, int n_groups, int side, uint32_t opaque,
++        size_t lws0, size_t gws0) {
++    q.submit([&](handler & h) {
++        h.parallel_for(
++            nd_range<2>(range<2>(gws0, (size_t) n_tokens), range<2>(lws0, 1)),
++            [=](nd_item<2> item) {
++                const int c = (int) item.get_global_id(0);
++                const int t = (int) item.get_global_id(1);
++                if (c >= hidden_size || t >= n_tokens) {
++                    return;
++                }
++
++                const int blk    = t / block_size;
++                const int pos    = t - blk * block_size;
++                const int g      = c / group_size;
++                const int n_taps = kernel_size < block_size ? kernel_size : block_size;
++
++                const float * dyn_t  = (const float *) ((const char *) dynamic + (size_t) t * nb_d1);
++                const char  * b_side = base + (size_t) side * nb_b2;
++
++                float acc = 0.0f;
++                for (int tap = 0; tap < n_taps; ++tap) {
++                    if (pos >= tap) {
++                        const float d  = dyn_t[(size_t) (side * kernel_size + tap) * n_groups + g];
++                        const float b  = ((const float *) (b_side + (size_t) tap * nb_b1))[c];
++                        const float w  = dflash2_conv_round(d + b, opaque);
++                        const int   tp = blk * block_size + (pos - tap);
++                        const float v  = ((const float *) ((const char *) hidden + (size_t) tp * nb_h1))[c];
++                        const float pr = dflash2_conv_round(w * v, opaque);
++                        acc = (tap == 0) ? pr : dflash2_conv_round(acc + pr, opaque);
++                    }
++                }
++
++                ((float *) ((char *) dst + (size_t) t * nb_o1))[c] = acc;
++            });
++    });
++}
++
++void ggml_sycl_dflash2_conv(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
++    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/3);
++
++    const ggml_tensor * hidden  = dst->src[0];
++    const ggml_tensor * dynamic = dst->src[1];
++    const ggml_tensor * base    = dst->src[2];
++
++    GGML_ASSERT(hidden && dynamic && base);
++    GGML_ASSERT(hidden->type == GGML_TYPE_F32 && dynamic->type == GGML_TYPE_F32 &&
++                base->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
++
++    const int32_t side        = ggml_get_op_params_i32(dst, 0);
++    const int32_t kernel_size = ggml_get_op_params_i32(dst, 1);
++    const int32_t group_size  = ggml_get_op_params_i32(dst, 2);
++    const int32_t block_size  = ggml_get_op_params_i32(dst, 3);
++
++    const int hidden_size = (int) hidden->ne[0];
++    const int n_tokens    = (int) hidden->ne[1];
++    const int n_groups    = hidden_size / group_size;
++
++    // 0613's geometry: the Xe2 fast path takes four sub-groups a work-group when the channels
++    // fill it exactly, one sub-group otherwise; the generic path takes 64 threads.
++    const bool   use_sg16 = (group_size == 16);
++    const size_t lws0     = use_sg16 ? ((hidden_size % 64 == 0) ? 64 : 16) : 64;
++    const size_t gws0     = ((size_t) hidden_size + lws0 - 1) / lws0 * lws0;
++
++    const float * hidden_p  = (const float *) hidden->data;
++    const float * dynamic_p = (const float *) dynamic->data;
++    const char  * base_p    = (const char *)  base->data;
++    float       * dst_p     = (float *)       dst->data;
++    GGML_ASSERT(hidden_p && dynamic_p && base_p && dst_p);
++
++    const size_t nb_h1 = hidden->nb[1];
++    const size_t nb_d1 = dynamic->nb[1];
++    const size_t nb_b1 = base->nb[1];
++    const size_t nb_b2 = base->nb[2];
++    const size_t nb_o1 = dst->nb[1];
++
++    uint32_t opaque = 0u;
++
++    try {
++        queue * q = ctx.stream();
++        if (use_sg16) {
++            kernel_dflash2_conv_f32_sg16(*q, hidden_p, nb_h1, dynamic_p, nb_d1, base_p, nb_b1, nb_b2,
++                                         dst_p, nb_o1, hidden_size, n_tokens, block_size, kernel_size,
++                                         n_groups, side, opaque, lws0, gws0);
++        } else {
++            kernel_dflash2_conv_f32(*q, hidden_p, nb_h1, dynamic_p, nb_d1, base_p, nb_b1, nb_b2,
++                                    dst_p, nb_o1, hidden_size, n_tokens, block_size, kernel_size,
++                                    group_size, n_groups, side, opaque, lws0, gws0);
++        }
++        g_sycl_ftrace_kernel = "sycl_dflash2_conv";
++    } catch (const std::exception & e) {
++        std::fprintf(stderr, "[SYCL-DFLASH2_CONV] ERROR: %s\n", e.what());
++        throw;
++    }
++}
+\ No newline at end of file
+diff --git a/ggml/src/ggml-sycl/dflash2-conv.hpp b/ggml/src/ggml-sycl/dflash2-conv.hpp
+new file mode 100644
+index 0000000..e3287b5
+--- /dev/null
++++ b/ggml/src/ggml-sycl/dflash2-conv.hpp
+@@ -0,0 +1,10 @@
++#pragma once
++
++#include "common.hpp"
++
++// 0780: the SYCL arm of GGML_OP_DFLASH2_CONV (0613): DFlash2's grouped causal convolutions as one
++// launch per conv site (240 -> 20 launches per draft round, 4 sites x 5 layers). The rule the model
++// and the OpenCL backend share (ggml_dflash2_conv_refuse) plus GGML_SYCL_DFLASH2_CONV decide the
++// shapes in supports_op; this file is the kernel and its dispatch. The bit-exact FP32 reference is
++// ggml_compute_forward_dflash2_conv (ggml-cpu/ops.cpp, 0613).
++void ggml_sycl_dflash2_conv(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
+\ No newline at end of file
+diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
+index c1f086c..15bd693 100644
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -94,6 +94,7 @@ thread_local const char * g_sycl_ftrace_kernel = nullptr;
+ #include "ggml-sycl/conv2d-dw.hpp"
+ #include "ggml-sycl/conv2d-transpose.hpp"
+ #include "ggml-sycl/ssm_conv.hpp"
++#include "ggml-sycl/dflash2-conv.hpp"
+ #include "ggml-sycl/sycl_hw.hpp"
+ #include "ggml-sycl/ssm_scan.hpp"
+ #include "ggml-sycl/fill.hpp"
+@@ -203,6 +204,9 @@ int g_ggml_sycl_enable_xmx_esimd = 1;
+ int g_ggml_sycl_xmx_max_cols = GGML_SYCL_XMX_MAX_COLS_DEFAULT;
+ int g_ggml_sycl_xmx_glu_max_cols = GGML_SYCL_XMX_GLU_MAX_COLS;
+ int g_ggml_sycl_prioritize_dmmv = 0;
++// 0780: GGML_SYCL_DFLASH2_CONV, default ON: the B70 card window settled it (TQ #550) - 8/8 bit-exact,
++// 100 fires / 0 downgrades, tg +5.3..+9.2 % at T=0. GGML_SYCL_DFLASH2_CONV=0 turns it off.
++int g_ggml_sycl_dflash2_conv = 1;
+ int g_ggml_sycl_xmx_gather_types = GGML_SYCL_XMX_GATHER_TYPES_DEFAULT;
+ int g_ggml_sycl_xmx_gather_shapes = GGML_SYCL_XMX_GATHER_SHAPES_DEFAULT;
+ int g_ggml_sycl_xmx_emulated_hw = 0;
+@@ -572,6 +576,7 @@ static void ggml_check_sycl() try {
+         g_ggml_sycl_xmx_glu_max_cols =
+             std::clamp(ggml_sycl_get_env("GGML_SYCL_XMX_GLU_MAX_COLS", GGML_SYCL_XMX_GLU_MAX_COLS), 0, GGML_SYCL_XMX_GLU_MAX_COLS);
+         g_ggml_sycl_prioritize_dmmv = ggml_sycl_get_env("GGML_SYCL_PRIORITIZE_DMMV", 0);
++        g_ggml_sycl_dflash2_conv = ggml_sycl_get_env("GGML_SYCL_DFLASH2_CONV", 1);
+         g_ggml_sycl_graph_eviction_timeout = ggml_sycl_get_env("GGML_SYCL_GRAPH_EVICTION_TIMEOUT", 10);
+         g_ggml_sycl_graph_log = ggml_sycl_get_env("GGML_SYCL_GRAPH_LOG", 0);
+         g_ggml_sycl_xmx_gather_types = ggml_sycl_get_env("GGML_SYCL_XMX_GATHER_TYPES", GGML_SYCL_XMX_GATHER_TYPES_DEFAULT);
+@@ -775,6 +780,8 @@ static void ggml_check_sycl() try {
+ 
+         GGML_LOG_INFO("  GGML_SYCL_PRIORITIZE_DMMV: %d\n", g_ggml_sycl_prioritize_dmmv);
+ 
++        GGML_LOG_INFO("  GGML_SYCL_DFLASH2_CONV: %d\n", g_ggml_sycl_dflash2_conv);
++
+         g_ggml_sycl_use_async_mem_op_requested = ggml_sycl_get_env("GGML_SYCL_USE_ASYNC_MEM_OP", 1);
+         GGML_LOG_INFO("  GGML_SYCL_USE_ASYNC_MEM_OP: %d\n", g_ggml_sycl_use_async_mem_op_requested);
+ 
+@@ -6931,6 +6938,9 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
+         case GGML_OP_DYN_CONV:
+             ggml_sycl_dyn_conv(ctx, dst);
+             break;
++        case GGML_OP_DFLASH2_CONV:
++            ggml_sycl_dflash2_conv(ctx, dst);
++            break;
+         case GGML_OP_CONV_STATE_STORE:
+             ggml_sycl_conv_state_store(ctx, dst);
+             break;
+@@ -10388,6 +10398,30 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+             }
+             return true;
+         }
++        case GGML_OP_DFLASH2_CONV: {
++            // 0780: 0613's rule and switch: the model emits the op when the builder saw one of the
++            // conv switches = 1, or - in a SYCL build - GGML_SYCL_DFLASH2_CONV unset (default on,
++            // the TQ #550 settlement); this gate repeats the shared refuse rule and adds this
++            // backend's switch, so a node emitted for another backend downgrades, named, to CPU.
++            if (!g_ggml_sycl_dflash2_conv) {
++                ggml_sycl_downgrade("op=DFLASH2_CONV path=cpu reason=switch-off");
++                return false;
++            }
++            const char * why = ggml_dflash2_conv_refuse(op->src[0], op->src[1], op->src[2],
++                                                        ggml_get_op_params_i32(op, 0),
++                                                        ggml_get_op_params_i32(op, 1),
++                                                        ggml_get_op_params_i32(op, 2),
++                                                        ggml_get_op_params_i32(op, 3));
++            if (why != nullptr) {
++                ggml_sycl_downgrade("op=DFLASH2_CONV path=cpu reason=%s", why);
++                return false;
++            }
++            if (op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op)) {
++                ggml_sycl_downgrade("op=DFLASH2_CONV path=cpu reason=dst-layout");
++                return false;
++            }
++            return true;
++        }
+         case GGML_OP_MUL_MAT:
+         case GGML_OP_MUL_MAT_ID:
+             {
+diff --git a/src/models/dflash2.cpp b/src/models/dflash2.cpp
+index 51da41f..4cca82b 100644
+--- a/src/models/dflash2.cpp
++++ b/src/models/dflash2.cpp
+@@ -94,11 +94,28 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
+     }
+ 
+     // 0613: fused single-launch DFlash2 grouped causal conv (240 -> 20 launches/round).
+-    // Opt-in via GGML_OPENCL_DFLASH2_CONV=1 (or LLAMA_DFLASH2_CONV_FUSED=1 for CPU tests).
++    // Opt-in via GGML_OPENCL_DFLASH2_CONV=1 or LLAMA_DFLASH2_CONV_FUSED=1 (CPU tests); a SYCL
++    // build emits the node by default (0780's settlement, TQ #550: the SYCL backend runs the op
++    // with GGML_SYCL_DFLASH2_CONV default 1), and GGML_SYCL_DFLASH2_CONV=0 turns builder and
++    // backend off together; each backend re-checks its own switch in supports_op, so a node
++    // emitted for one backend downgrades, named, on another.
+     static const bool use_fused = [] {
+         const char * e1 = std::getenv("GGML_OPENCL_DFLASH2_CONV");
+         const char * e2 = std::getenv("LLAMA_DFLASH2_CONV_FUSED");
+-        return (e1 && std::string(e1) == "1") || (e2 && std::string(e2) == "1");
++        const char * e3 = std::getenv("GGML_SYCL_DFLASH2_CONV");
++        if ((e1 && std::string(e1) == "1") || (e2 && std::string(e2) == "1") ||
++                (e3 && std::string(e3) == "1")) {
++            return true;
++        }
++
++#ifdef GGML_USE_SYCL
++        // default ON in a SYCL build (the backend's default too); an explicit 0 keeps the chain.
++        // GGML_USE_SYCL reaches src/models through ggml's PUBLIC definition in ggml_add_backend;
++        // in a backend-dlopen build the define is absent and the opt-in switches stay the gate.
++        return !(e3 && std::string(e3) == "0");
++#else
++        return false;
++#endif
+     }();
+     if (use_fused &&
+             ggml_dflash2_conv_refuse(hidden, dynamic, base, side, (int32_t) kernel_size,

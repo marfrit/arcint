@@ -1,0 +1,555 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Tue, 29 Dec 2026 04:50:00 +0100
+Subject: [PATCH] sycl: 0720 - TILE FA reads q8_0 / q4_0 K/V in-kernel (no F16 staging copy)
+
+The SYCL FLASH_ATTN_EXT node reserved a full F16 copy of the K and V cache
+per node: ggml_sycl_fattn_get_extra set need_K / need_V to ggml_nelements(K)
+and ggml_nelements(V) for any non-F16 type (tile_needs_K/V = type != F16),
+and the TILE launcher always called launch_fattn(..., need_f16_K=true,
+need_f16_V=true), which dequantized the whole cache into those halves.
+
+At the served 262144-context config (ub1024, q8_0 K / q4_0 V) that is
+1024 MiB per global-layer node (K 512 MiB + V 512 MiB), and the graph
+allocator's per-node reservation is what sets the compute buffer: SYCL
+compute 2901 MiB vs the OpenCL reference's 1868 MiB (+1033 MiB), which left
+no room for DSpark's 1024 MiB draft K/V at 262144.
+
+The TILE kernel now dequantizes q8_0 / q4_0 rows into its shared-memory
+tile as it loads them (flash_attn_tile_load_tile_quant), so the cache is
+read in place. The type is passed as a runtime scalar (type_K / type_V on
+fattn_kernel_t), uniform across the work-group, so no new template
+instantiations are generated; the launcher computes need_f16_K/V from the
+same predicate ggml_sycl_fattn_tile_direct_kv_t that ggml_sycl_fattn_get_extra
+uses, so the reservation and the launch cannot disagree. A type or layout
+the loader does not handle keeps the staging copy (predicate: q8_0 or q4_0
+with d % 32 == 0 and the permuted FA strides nb[1] = row of all KV heads,
+nb[2] = one head's row).
+
+Measured on the B60 (8086:e211), SYCL0, same config:
+  compute buffer 2901 MiB -> 1874 MiB (OpenCL reference 1868 MiB)
+  DSpark@262144: refused (cannot allocate 1024 MiB: 23614 allocated,
+  818 usable) -> boots, loaded after 10 s, spill guard 24254 MiB of 24480
+  (99.1 %), peak drm-resident 21828 MiB, GTT peak 1911 MiB, 0 eviction
+  test-backend-ops -o FLASH_ATTN_EXT: 5108/5111 passed (3 FAILs are the
+  pre-existing kv=245760 q8_0:q4_0 ERR 0.00051 vs bound 0.0005 and FA_DEC27
+  cases, identical to the 0709 baseline 5107/5111)
+
+Co-Authored-By: pi ds41-flash <noreply@example.invalid>
+---
+diff --git a/ggml/src/ggml-sycl/fattn-common.hpp b/ggml/src/ggml-sycl/fattn-common.hpp
+index 1733ddd..ddcfc4e 100644
+--- a/ggml/src/ggml-sycl/fattn-common.hpp
++++ b/ggml/src/ggml-sycl/fattn-common.hpp
+@@ -72,7 +72,11 @@ typedef void (*fattn_kernel_t)(
+     const int32_t ne33,
+     const int32_t nb31,
+     const int32_t nb32,
+-    const int64_t nb33);
++    const int64_t nb33,
++    // the KV element types, passed as runtime scalars (uniform across the work-group);
++    // the TILE kernel reads q8_0 / q4_0 K/V straight from the cache when it can.
++    const int type_K,
++    const int type_V);
+ 
+ typedef float (*vec_dot_KQ_t)(
+     const char * __restrict__ K_c, const void * __restrict__ Q_v, const int * __restrict__ Q_q8 , const void * __restrict__ Q_ds);
+@@ -919,7 +923,9 @@ static void lauch_kernel(
+     const int32_t ne33,
+     const int32_t nb31,
+     const int32_t nb32,
+-    const int64_t nb33) {
++    const int64_t nb33,
++    const int type_K,
++    const int type_V) {
+     GGML_UNUSED(local_mem_size);
+ 
+     const auto rng = sycl::nd_range<3>(
+@@ -933,7 +939,7 @@ static void lauch_kernel(
+                      max_bias, m0, m1, n_head_log2, logit_softcap, ne00,
+                      ne01, ne02, ne03, nb01, nb02, nb03, ne10, ne11,
+                      ne12, ne13, nb11, nb12, nb13, nb21, nb22, nb23,
+-                     ne31, ne32, ne33, nb31, nb32, nb33);
++                     ne31, ne32, ne33, nb31, nb32, nb33, type_K, type_V);
+     };
+ 
+     q->submit([&](sycl::handler &cgh) {
+@@ -1004,6 +1010,19 @@ void launch_fattn(
+     size_t nb22 = V->nb[2];
+     size_t nb23 = V->nb[3];
+ 
++    // a q8_0 / q4_0 cache read in-kernel must have the block layout the loader assumes:
++    // the FA op's K/V are [d, n_kv, n_head_kv, 1] — nb11 is the cell stride (all KV heads),
++    // nb12 the head stride (one head's d elements, contiguous blocks)
++    if (!need_f16_K && K->type != GGML_TYPE_F16) {
++        GGML_ASSERT(K->nb[0] == ggml_type_size(K->type));
++        GGML_ASSERT((int64_t) nb12 == ggml_row_size(K->type, K->ne[0]));
++        GGML_ASSERT((int64_t) nb11 == ggml_row_size(K->type, K->ne[0] * K->ne[2]));
++    }
++    if (!need_f16_V && V->type != GGML_TYPE_F16 && !V_is_K_view) {
++        GGML_ASSERT(V->nb[0] == ggml_type_size(V->type));
++        GGML_ASSERT((int64_t) nb22 == ggml_row_size(V->type, V->ne[0]));
++        GGML_ASSERT((int64_t) nb21 == ggml_row_size(V->type, V->ne[0] * V->ne[2]));
++    }
+     if (need_f16_K && K->type != GGML_TYPE_F16) {
+         const size_t bs = ggml_blck_size(K->type);
+         const size_t ts = ggml_type_size(K->type);
+@@ -1201,6 +1220,11 @@ void launch_fattn(
+ 
+     GGML_ASSERT(block_dim.x % warp_size == 0);
+ 
++    // the KV type the kernel reads — the cache's own q8_0 / q4_0 when the caller did not
++    // stage an F16 copy (direct in-kernel dequant), GGML_TYPE_F16 otherwise
++    const int rt_K = (!need_f16_K && K->type != GGML_TYPE_F16) ? (int) K->type : (int) GGML_TYPE_F16;
++    const int rt_V = (!need_f16_V && V->type != GGML_TYPE_F16) ? (int) V->type : (int) GGML_TYPE_F16;
++
+     lauch_kernel<fattn_kernel, warp_size, use_large_grf>(
+         blocks_num, block_dim, main_stream, (unsigned int) nbytes_shared, (const char *) Q->data, K_data, V_data,
+         mask ? ((const char *) mask->data) : nullptr, sinks ? ((const char *) sinks->data) : nullptr, KV_max.ptr,
+@@ -1215,7 +1239,7 @@ void launch_fattn(
+         n_head_log2, logit_softcap, Q->ne[0], ne01, Q->ne[2], Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3], K->ne[0],
+         n_kv, K->ne[2], K->ne[3], nb11, nb12, nb13, nb21, nb22, nb23, mask ? mask->ne[1] : 0,
+         mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0, mask ? mask->nb[1] : 0, mask ? mask->nb[2] : 0,
+-        mask ? mask->nb[3] : 0);
++        mask ? mask->nb[3] : 0, rt_K, rt_V);
+     SYCL_CHECK(0);
+ 
+     if (stream_k) {
+diff --git a/ggml/src/ggml-sycl/fattn-tile.hpp b/ggml/src/ggml-sycl/fattn-tile.hpp
+index 2161c96..4b3b961 100644
+--- a/ggml/src/ggml-sycl/fattn-tile.hpp
++++ b/ggml/src/ggml-sycl/fattn-tile.hpp
+@@ -190,6 +190,85 @@ static constexpr int ggml_sycl_fattn_tile_get_nbatch_K(const int DKQ, const int
+     return (ggml_sycl_fattn_tile_get_config(DKQ, DV, ncols) >> 23) & ((1 << 9) - 1);
+ }
+ 
++// direct quantized K/V read: the TILE kernel reads q8_0 / q4_0 rows straight from the cache
++// instead of converting the whole cache to an F16 staging copy (the 1,024 MiB
++// reservation). type_K / type_V are runtime scalars (uniform across the work-group), so no
++// new template instantiations are generated.
++static inline bool ggml_sycl_fattn_tile_direct_kv(ggml_type t, int64_t d) {
++#ifdef SYCL_FAST_FP16
++    return (t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_0) && (d % QK4_0 == 0);
++#else
++    GGML_UNUSED(t);
++    GGML_UNUSED(d);
++    return false;
++#endif
++}
++
++// the tensor-level condition: the type can be read in-kernel AND the layout is the one the loader
++// assumes — the FA op's K/V are permuted to [d, n_kv, n_head_kv, 1]: nb[1] is the cell stride
++// (one row of all KV heads), nb[2] the head stride (one head's d elements, contiguous blocks)
++static inline bool ggml_sycl_fattn_tile_direct_kv_t(const ggml_tensor * t) {
++    return ggml_sycl_fattn_tile_direct_kv(t->type, t->ne[0]) &&
++           t->nb[0] == ggml_type_size(t->type) &&
++           t->nb[2] == ggml_row_size(t->type, t->ne[0]) &&
++           t->nb[1] == ggml_row_size(t->type, t->ne[0] * t->ne[2]);
++}
++
++// Dequantize I rows x J columns of q8_0 / q4_0 KV into tile_KV (half2, row stride J/2 + J_padding).
++// KV is the row-0 byte pointer of the tile (already advanced by the tile's row offset); k0 is the
++// element offset inside the row. q4_0: element e of a block is the low nibble of qs[e] for
++// e < 16, the high nibble of qs[e - 16] otherwise; the value is (nibble - 8) * d.
++template <int warp_size, int nwarps, int I, int J, int J_padding, bool oob_check, bool use_rows>
++static __dpct_inline__ void flash_attn_tile_load_tile_quant(const char * const __restrict__ KV,
++                                                            const int stride_KV,
++                                                            sycl::half2 * const __restrict__ tile_KV,
++                                                            const int i_sup,
++                                                            const int32_t * const __restrict__ rows_tile,
++                                                            const int k0,
++                                                            const int type) {
++    auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
++    constexpr int nhalf2 = J / 2;
++    const int tid  = item_ct1.get_local_id(1) * warp_size + item_ct1.get_local_id(2);
++    const int nthr = nwarps * warp_size;
++    const bool q4  = type == GGML_TYPE_Q4_0;
++
++    for (int e = tid; e < I * nhalf2; e += nthr) {
++        const int i = e / nhalf2;
++        const int j = e - i * nhalf2;
++
++        int row_i = -1;
++        if constexpr (use_rows) {
++            row_i = !oob_check || i < i_sup ? rows_tile[i] : -1;
++        } else {
++            GGML_UNUSED(rows_tile);
++            row_i = !oob_check || i < i_sup ? i : -1;
++        }
++
++        sycl::half2 v = sycl::half2(0.0f, 0.0f);
++        if (row_i >= 0) {
++            const int elem = k0 + 2 * j;
++            const char * row = KV + int64_t(row_i) * stride_KV;
++            if (q4) {
++                const block_q4_0 * x = (const block_q4_0 *) row + elem / QK4_0;
++                const int iqs = elem % QK4_0;
++                const float d = (float) x->d;
++                auto val = [&](int q) -> float {
++                    const int nib = q < QK4_0 / 2 ? (x->qs[q] & 0xF) : (x->qs[q - QK4_0 / 2] >> 4);
++                    return ((float) nib - 8.0f) * d;
++                };
++                v = sycl::half2((sycl::half) val(iqs), (sycl::half) val(iqs + 1));
++            } else {
++                const block_q8_0 * x = (const block_q8_0 *) row + elem / QK8_0;
++                const int iqs = elem % QK8_0;
++                const float d = (float) x->d;
++                v = sycl::half2((sycl::half) (d * (float) x->qs[iqs]),
++                                (sycl::half) (d * (float) x->qs[iqs + 1]));
++            }
++        }
++        tile_KV[i * (J / 2 + J_padding) + j] = v;
++    }
++}
++
+ // use_rows: tile row i is K/V row rows_tile[i] of KV; padding (-1) and rows past i_sup read zeros.
+ // Without it tile row i is row i of KV. A template parameter, so that the kernels without kv_rows
+ // keep the compile-time bounds checks and 32-bit offsets of the plain path.
+@@ -352,14 +431,15 @@ template <int  warp_size,
+           bool use_rows,
+           typename T_vec_dot>
+ static __dpct_inline__ void flash_attn_tile_iter_KQ(T_vec_dot * const Q_tmp,
+-                                                    const sycl::half2 * const __restrict__ K_h2,
++                                                    const char * const __restrict__ K_base,
+                                                     T_vec_dot * const KV_tmp,
+-                                                    const int         stride_K2,
++                                                    const int         stride_K,
+                                                     const int         k_VKQ_0,
+                                                     const int         k_VKQ_sup,
+                                                     const int         k_KQ_0,
+                                                     float *           KQ_acc,
+-                                                    const int32_t * const __restrict__ rows) {
++                                                    const int32_t * const __restrict__ rows,
++                                                    const int         type_K) {
+     auto          item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+     constexpr int cpy_nb   = ggml_sycl_get_max_cpy_bytes();
+     constexpr int cpy_ne = cpy_nb / 4;
+@@ -368,13 +448,30 @@ static __dpct_inline__ void flash_attn_tile_iter_KQ(T_vec_dot * const Q_tmp,
+     constexpr int cpw   = ncols > nwarps ? ncols/nwarps : 1; // Q columns per warp
+     constexpr int np    = nwarps > ncols ? nwarps/ncols : 1; // number of parallel warps per Q column
+ 
+-    if constexpr (use_rows) {
++#ifdef SYCL_FAST_FP16
++    const bool direct_q = type_K == GGML_TYPE_Q8_0 || type_K == GGML_TYPE_Q4_0;
++#else
++    const bool direct_q = false;
++#endif
++    if (direct_q) {
++        if constexpr (use_rows) {
++            flash_attn_tile_load_tile_quant<warp_size, nwarps, nbatch_fa, nbatch_K, cpy_ne, oob_check, true>(
++                K_base, stride_K, (sycl::half2 *) KV_tmp, k_VKQ_sup, rows + k_VKQ_0, k_KQ_0, type_K);
++        } else {
++            GGML_UNUSED(rows);
++            flash_attn_tile_load_tile_quant<warp_size, nwarps, nbatch_fa, nbatch_K, cpy_ne, oob_check, false>(
++                K_base + int64_t(k_VKQ_0) * stride_K, stride_K, (sycl::half2 *) KV_tmp, k_VKQ_sup, nullptr,
++                k_KQ_0, type_K);
++        }
++    } else if constexpr (use_rows) {
+         flash_attn_tile_load_tile<warp_size, nwarps, nbatch_fa, nbatch_K, cpy_ne, oob_check, true>(
+-            K_h2 + k_KQ_0/2, KV_tmp, stride_K2, k_VKQ_sup, rows + k_VKQ_0);
++            (const sycl::half2 *) K_base + k_KQ_0/2, KV_tmp, stride_K / (int) sizeof(sycl::half2), k_VKQ_sup,
++            rows + k_VKQ_0);
+     } else {
+         GGML_UNUSED(rows);
+         flash_attn_tile_load_tile<warp_size, nwarps, nbatch_fa, nbatch_K, cpy_ne, oob_check, false>(
+-            K_h2 + int64_t(k_VKQ_0)*stride_K2 + k_KQ_0/2, KV_tmp, stride_K2, k_VKQ_sup, nullptr);
++            (const sycl::half2 *) K_base + int64_t(k_VKQ_0) * (stride_K / (int) sizeof(sycl::half2)) + k_KQ_0/2,
++            KV_tmp, stride_K / (int) sizeof(sycl::half2), k_VKQ_sup, nullptr);
+     }
+     item_ct1.barrier(sycl::access::fence_space::local_space);
+ 
+@@ -449,16 +546,16 @@ template <int  warp_size,
+ The total declared local variable size in device function flash_attn_tile_iter exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure.
+ */
+ static __dpct_inline__ void flash_attn_tile_iter(T_vec_dot * const Q_tmp,
+-                                                 const sycl::half2 * const __restrict__ K_h2,
+-                                                 const sycl::half2 * const __restrict__ V_h2,
++                                                 const char * const __restrict__ K_base,
++                                                 const char * const __restrict__ V_base,
+                                                  const sycl::half * const __restrict__ mask,
+                                                  const sycl::uint3 ne01,
+                                                  const float       logit_softcap,
+                                                  const float       slope,
+                                                  T_KQ * const      KQ,
+                                                  T_vec_dot * const KV_tmp,
+-                                                 const int         stride_K2,
+-                                                 const int         stride_V2,
++                                                 const int         stride_K,
++                                                 const int         stride_V,
+                                                  const int         stride_mask,
+                                                  float * const     KQ_max,
+                                                  float * const     KQ_sum,
+@@ -474,7 +571,9 @@ static __dpct_inline__ void flash_attn_tile_iter(T_vec_dot * const Q_tmp,
+                                                  const int           n_bins,
+                                                  const int64_t       nb_bias1,
+                                                  const int64_t       nb_bias2,
+-                                                 const int64_t       nb_bix1) {
++                                                 const int64_t       nb_bix1,
++                                                 const int           type_K,
++                                                 const int           type_V) {
+     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+     constexpr int cpy_nb   = ggml_sycl_get_max_cpy_bytes();
+     constexpr int cpy_ne = cpy_nb / 4;
+@@ -506,12 +605,12 @@ static __dpct_inline__ void flash_attn_tile_iter(T_vec_dot * const Q_tmp,
+ #pragma unroll
+     for (int k_KQ_0 = 0; k_KQ_0 < DKQ - nbatch_K_last; k_KQ_0 += nbatch_K) {
+         flash_attn_tile_iter_KQ<warp_size, nwarps, ncols1, ncols2, DKQ, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, use_rows>(
+-            Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc, rows);
++            Q_tmp, K_base, KV_tmp, stride_K, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc, rows, type_K);
+     }
+     if (nbatch_K_last > 0) {
+         constexpr int k_KQ_0 = DKQ - nbatch_K_last;
+         flash_attn_tile_iter_KQ<warp_size, nwarps, ncols1, ncols2, DKQ, nbatch_fa, nbatch_K_last, use_logit_softcap, oob_check, use_rows>(
+-            Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc, rows);
++            Q_tmp, K_base, KV_tmp, stride_K, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc, rows, type_K);
+     }
+ 
+     // Apply logit softcap + mask, update KQ_max:
+@@ -639,12 +738,28 @@ static __dpct_inline__ void flash_attn_tile_iter(T_vec_dot * const Q_tmp,
+     static_assert(nbatch_V % np == 0, "bad nbatch_V");
+ #pragma unroll
+     for (int k0 = 0; k0 < nbatch_fa; k0 += nbatch_V) {
+-        if constexpr (use_rows) {
++#ifdef SYCL_FAST_FP16
++        const bool direct_v = type_V == GGML_TYPE_Q8_0 || type_V == GGML_TYPE_Q4_0;
++#else
++        const bool direct_v = false;
++#endif
++        if (direct_v) {
++            if constexpr (use_rows) {
++                flash_attn_tile_load_tile_quant<warp_size, nwarps, nbatch_V, DV, 0, oob_check, true>(
++                    V_base, stride_V, (sycl::half2 *) KV_tmp, k_VKQ_sup - k0, rows + k_VKQ_0 + k0, 0, type_V);
++            } else {
++                flash_attn_tile_load_tile_quant<warp_size, nwarps, nbatch_V, DV, 0, oob_check, false>(
++                    V_base + int64_t(k_VKQ_0 + k0) * stride_V, stride_V, (sycl::half2 *) KV_tmp, k_VKQ_sup - k0,
++                    nullptr, 0, type_V);
++            }
++        } else if constexpr (use_rows) {
+             flash_attn_tile_load_tile<warp_size, nwarps, nbatch_V, DV, 0, oob_check, true>(
+-                V_h2, KV_tmp, stride_V2, k_VKQ_sup - k0, rows + k_VKQ_0 + k0);
++                (const sycl::half2 *) V_base, KV_tmp, stride_V / (int) sizeof(sycl::half2), k_VKQ_sup - k0,
++                rows + k_VKQ_0 + k0);
+         } else {
+             flash_attn_tile_load_tile<warp_size, nwarps, nbatch_V, DV, 0, oob_check, false>(
+-                V_h2 + int64_t(k_VKQ_0 + k0)*stride_V2, KV_tmp, stride_V2, k_VKQ_sup - k0, nullptr);
++                (const sycl::half2 *) V_base + int64_t(k_VKQ_0 + k0) * (stride_V / (int) sizeof(sycl::half2)),
++                KV_tmp, stride_V / (int) sizeof(sycl::half2), k_VKQ_sup - k0, nullptr);
+         }
+         item_ct1.barrier(sycl::access::fence_space::local_space);
+ 
+@@ -766,7 +881,9 @@ static void flash_attn_tile(const char *  Q,
+                             const int32_t        ne33,
+                             const int32_t        nb31,
+                             const int32_t        nb32,
+-                            const int64_t        nb33) {
++                            const int64_t        nb33,
++                            const int            type_K,
++                            const int            type_V) {
+ #ifdef SYCL_FLASH_ATTN
+     // Skip unused kernel variants for faster compilation:
+     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+@@ -780,7 +897,8 @@ static void flash_attn_tile(const char *  Q,
+                   nb11, nb12, nb13,
+                   nb21, nb22, nb23,
+                   ne31, ne32, ne33,
+-                  nb31, nb32, nb33);
++                  nb31, nb32, nb33,
++            type_K, type_V);
+         return;
+     }
+ 
+@@ -800,14 +918,13 @@ static void flash_attn_tile(const char *  Q,
+     const int           head0     = item_ct1.get_group(0) * ncols2 - sequence * ne02;  // == item_ct1.get_group(0) % (ne02/ncols2)
+     const int gqa_ratio = ne02 / ne12; // With grouped query attention there are > 1 Q matrices per K, V matrix.
+     const float * Q_f  = (const float *) (Q + nb03*sequence + nb02* head0);
+-    const sycl::half2 * K_h2      = (const sycl::half2 *) (K + nb13 * sequence + nb12 * (head0 / gqa_ratio));
+-    const sycl::half2 * V_h2 =
+-        (const sycl::half2 *) (V + nb23 * sequence + nb22 * (head0 / gqa_ratio));  // K and V have same shape
++    const char * K_base = K + nb13 * sequence + nb12 * (head0 / gqa_ratio);
++    const char * V_base = V + nb23 * sequence + nb22 * (head0 / gqa_ratio);  // K and V have same shape
+ 
+     const sycl::half * maskh = mask ? (const sycl::half *) (mask + nb33 * (sequence % ne33)) : nullptr;
+ 
+-    const int stride_K2   = nb11 / sizeof(sycl::half2);
+-    const int stride_V2   = nb21 / sizeof(sycl::half2);
++    const int stride_K   = (int) nb11;   // bytes per K row
++    const int stride_V   = (int) nb21;   // bytes per V row
+     const int stride_mask = nb31 / sizeof(sycl::half);
+ 
+     const float slope = ncols2 == 1 ? get_alibi_slope(max_bias, head0, n_head_log2, m0, m1) : 1.0f;
+@@ -946,17 +1063,17 @@ static void flash_attn_tile(const char *  Q,
+         while (k_VKQ_0 < k_VKQ_max - nbatch_fa) {
+             constexpr bool oob_check = false;
+             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap,
+-                                 oob_check, use_kv_rows>(Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp, stride_K2,
+-                                            stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0,
+-                                            KQ_max_new_shared, rows, bias_seq, bix_seq, head0, n_bins, nb_bias1, nb_bias2, nb_bix1);
++                                 oob_check, use_kv_rows>(Q_tmp, K_base, V_base, maskh, ne01, logit_softcap, slope, KQ, KV_tmp, stride_K,
++                                            stride_V, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0,
++                                            KQ_max_new_shared, rows, bias_seq, bix_seq, head0, n_bins, nb_bias1, nb_bias2, nb_bix1, type_K, type_V);
+             k_VKQ_0 += item_ct1.get_group_range(1) * nbatch_fa;
+         }
+         if (k_VKQ_0 < k_VKQ_max) {
+             constexpr bool oob_check = true;
+             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap,
+-                                 oob_check, use_kv_rows>(Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp, stride_K2,
+-                                            stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0,
+-                                            KQ_max_new_shared, rows, bias_seq, bix_seq, head0, n_bins, nb_bias1, nb_bias2, nb_bix1);
++                                 oob_check, use_kv_rows>(Q_tmp, K_base, V_base, maskh, ne01, logit_softcap, slope, KQ, KV_tmp, stride_K,
++                                            stride_V, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0,
++                                            KQ_max_new_shared, rows, bias_seq, bix_seq, head0, n_bins, nb_bias1, nb_bias2, nb_bix1, type_K, type_V);
+         }
+     } else {
+         // Branch without out-of-bounds checks for full chunks; the trailing partial
+@@ -966,17 +1083,17 @@ static void flash_attn_tile(const char *  Q,
+         while (k_VKQ_0 < k_VKQ_max - nbatch_fa) {
+             constexpr bool oob_check = false;
+             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap,
+-                                 oob_check, use_kv_rows>(Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp, stride_K2,
+-                                            stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0,
+-                                            KQ_max_new_shared, rows, bias_seq, bix_seq, head0, n_bins, nb_bias1, nb_bias2, nb_bix1);
++                                 oob_check, use_kv_rows>(Q_tmp, K_base, V_base, maskh, ne01, logit_softcap, slope, KQ, KV_tmp, stride_K,
++                                            stride_V, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0,
++                                            KQ_max_new_shared, rows, bias_seq, bix_seq, head0, n_bins, nb_bias1, nb_bias2, nb_bix1, type_K, type_V);
+             k_VKQ_0 += item_ct1.get_group_range(1) * nbatch_fa;
+         }
+         if (k_VKQ_0 < k_VKQ_max) {
+             constexpr bool oob_check = true;
+             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap,
+-                                 oob_check, use_kv_rows>(Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp, stride_K2,
+-                                            stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0,
+-                                            KQ_max_new_shared, rows, bias_seq, bix_seq, head0, n_bins, nb_bias1, nb_bias2, nb_bix1);
++                                 oob_check, use_kv_rows>(Q_tmp, K_base, V_base, maskh, ne01, logit_softcap, slope, KQ, KV_tmp, stride_K,
++                                            stride_V, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0,
++                                            KQ_max_new_shared, rows, bias_seq, bix_seq, head0, n_bins, nb_bias1, nb_bias2, nb_bix1, type_K, type_V);
+         }
+     }
+ 
+@@ -1153,13 +1270,19 @@ static void flash_attn_tile(const char *  Q,
+               nb11, nb12, nb13,
+               nb21, nb22, nb23,
+               ne31, ne32, ne33,
+-              nb31, nb32, nb33);
++              nb31, nb32, nb33,
++        type_K, type_V);
+ #endif // SYCL_FLASH_ATTN
+ }
+ 
+ template <int DKQ, int DV, int ncols2, bool use_logit_softcap, bool use_kv_rows>
+ static void launch_fattn_tile_switch_ncols1(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+     const ggml_tensor * Q = dst->src[0];
++    const ggml_tensor * K = dst->src[1];
++    const ggml_tensor * V = dst->src[2];
++    // q8_0 / q4_0 K/V are read in-kernel, no F16 staging copy of the whole cache
++    const bool need_f16_K = !ggml_sycl_fattn_tile_direct_kv_t(K);
++    const bool need_f16_V = !ggml_sycl_fattn_tile_direct_kv_t(V);
+ 
+     const int id        = ggml_sycl_get_device();
+     const int cc        = ggml_sycl_info().devices[id].cc;
+@@ -1175,7 +1298,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_sycl_context & ctx, ggm
+                 const int nbatch_fa = ggml_sycl_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
+                 launch_fattn<DV, cols_per_block/ncols2, ncols2,
+                     flash_attn_tile<DKQ, DV, cols_per_block / ncols2, ncols2, use_logit_softcap, warp_size, use_kv_rows>, warp_size>
+-                    (ctx, dst, nwarps, nbytes_shared, nbatch_fa, true, true, false);
++                    (ctx, dst, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false);
+                 return;
+             }
+         }
+@@ -1186,7 +1309,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_sycl_context & ctx, ggm
+                 const int nbatch_fa = ggml_sycl_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
+                 launch_fattn<DV, cols_per_block/ncols2, ncols2,
+                     flash_attn_tile<DKQ, DV, cols_per_block / ncols2, ncols2, use_logit_softcap, warp_size, use_kv_rows>, warp_size>
+-                    (ctx, dst, nwarps, nbytes_shared, nbatch_fa, true, true, false);
++                    (ctx, dst, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false);
+                 return;
+             }
+         }
+@@ -1197,7 +1320,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_sycl_context & ctx, ggm
+                 const int nbatch_fa = ggml_sycl_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
+                 launch_fattn<DV, cols_per_block/ncols2, ncols2,
+                     flash_attn_tile<DKQ, DV, cols_per_block / ncols2, ncols2, use_logit_softcap, warp_size, use_kv_rows>, warp_size>
+-                    (ctx, dst, nwarps, nbytes_shared, nbatch_fa, true, true, false);
++                    (ctx, dst, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false);
+                 return;
+             }
+         }
+@@ -1210,7 +1333,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_sycl_context & ctx, ggm
+             const int nbatch_fa = ggml_sycl_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
+             launch_fattn<DV, cols_per_block/ncols2, ncols2,
+                 flash_attn_tile<DKQ, DV, cols_per_block / ncols2, ncols2, use_logit_softcap, warp_size, use_kv_rows>, warp_size>
+-                (ctx, dst, nwarps, nbytes_shared, nbatch_fa, true, true, false);
++                (ctx, dst, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false);
+             return;
+         }
+     }
+@@ -1221,7 +1344,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_sycl_context & ctx, ggm
+         const int nbatch_fa = ggml_sycl_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
+         launch_fattn<DV, cols_per_block/ncols2, ncols2,
+             flash_attn_tile<DKQ, DV, cols_per_block / ncols2, ncols2, use_logit_softcap, warp_size, use_kv_rows>, warp_size>
+-            (ctx, dst, nwarps, nbytes_shared, nbatch_fa, true, true, false);
++            (ctx, dst, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false);
+         return;
+     }
+ 
+@@ -1231,7 +1354,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_sycl_context & ctx, ggm
+         const int nbatch_fa = ggml_sycl_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
+         launch_fattn<DV, cols_per_block/ncols2, ncols2,
+             flash_attn_tile<DKQ, DV, cols_per_block / ncols2, ncols2, use_logit_softcap, warp_size, use_kv_rows>, warp_size>
+-            (ctx, dst, nwarps, nbytes_shared, nbatch_fa, true, true, false);
++            (ctx, dst, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false);
+         return;
+     }
+ 
+diff --git a/ggml/src/ggml-sycl/fattn-vec.hpp b/ggml/src/ggml-sycl/fattn-vec.hpp
+index c9d711e..c9e92cd 100644
+--- a/ggml/src/ggml-sycl/fattn-vec.hpp
++++ b/ggml/src/ggml-sycl/fattn-vec.hpp
+@@ -81,7 +81,9 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
+                         const int32_t ne33,
+                         const int32_t nb31,
+                         const int32_t nb32,
+-                        const int64_t nb33) {
++                        const int64_t nb33,
++                        const int kv_type_K,
++                        const int kv_type_V) {
+ 
+ #ifdef SYCL_FLASH_ATTN
+     // Skip unused kernel variants for faster compilation:
+@@ -97,7 +99,8 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
+                   nb11, nb12, nb13,
+                   nb21, nb22, nb23,
+                   ne31, ne32, ne33,
+-                  nb31, nb32, nb33);
++                  nb31, nb32, nb33,
++            kv_type_K, kv_type_V);
+         return;
+     }
+ 
+@@ -617,7 +620,8 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
+               nb11, nb12, nb13,
+               nb21, nb22, nb23,
+               ne31, ne32, ne33,
+-              nb31, nb32, nb33);
++              nb31, nb32, nb33,
++              kv_type_K, kv_type_V);
+ 
+ #endif // SYCL_FLASH_ATTN
+ }
+diff --git a/ggml/src/ggml-sycl/fattn.cpp b/ggml/src/ggml-sycl/fattn.cpp
+index 0f6f765..79e16dd 100644
+--- a/ggml/src/ggml-sycl/fattn.cpp
++++ b/ggml/src/ggml-sycl/fattn.cpp
+@@ -592,8 +592,12 @@ ggml_sycl_fattn_extra ggml_sycl_fattn_get_extra(const ggml_tensor * dst) {
+     const bool onednn_supported = (!dst->src[5] || ggml_sycl_fattn_can_gather_kv(K, V)) &&
+         ggml_sycl_flash_attn_ext_onednn_supported(dst, /* use_shape_limit */ false);
+ 
+-    const bool tile_needs_K = K->type != GGML_TYPE_F16;
+-    const bool tile_needs_V = V->type != GGML_TYPE_F16;
++    // the TILE kernel reads q8_0 / q4_0 K/V straight from the cache (no F16 staging
++    // copy); a type it cannot read directly still needs the staging halves. ggml_sycl_fattn_tile_direct_kv_t
++    // is the same predicate the TILE launcher uses to decide need_f16_K / need_f16_V, so the
++    // reservation and the launch cannot disagree.
++    const bool tile_needs_K = K->type != GGML_TYPE_F16 && !ggml_sycl_fattn_tile_direct_kv_t(K);
++    const bool tile_needs_V = V->type != GGML_TYPE_F16 && !ggml_sycl_fattn_tile_direct_kv_t(V);
+ 
+     const bool V_is_K_view = V->view_src &&
+         (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));

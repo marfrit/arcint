@@ -1,0 +1,1162 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Thu, 31 Dec 2026 23:20:00 +0100
+Subject: [PATCH] sycl: 0761 - Xe2 ISA micro-op fixes (#530/#531) + Laminar memory-bound prefill/decode fast paths
+
+Targets the top disassembly micro-op bottlenecks and memory-bound Laminar
+obstacles identified on Intel Arc Pro B70 (Xe2 BMG-G31):
+
+1. grouped-gemm-core.hpp + fused-gemm-esimd.cpp (Xe2 ISA #1/#2):
+   - Vectorize slice::rows<W> [W][NR] -> [NR][W] transpose with SIMD16/uint64
+     butterfly moves (eliminates 256/512/128 scalar mov(1) per K-step in
+     Q4_K/Q5_K/IQ4_XS, 0 spills on bmg-g31 AOT).
+   - Split MR=32 gathers into concurrent 16-row destination vectors to avoid
+     dist=1 UGM serialization stalls.
+   - Pair-interleave h=0 across (nt0, nt1) before h=1 in A_FIRST to remove
+     back-to-back DPAS accumulator RAW stalls at zero extra B-tile GRFs.
+   - Coalesce AoS Q4_K/Q5_K load_sb metadata (4x d32 -> 1x d32x4).
+
+2. dense-gemm-q8-0-i8-xe2.cpp (TQ #530 / Xe2 ISA #3):
+   - Double-buffer dh (+1 GRF) and xvall (+4 GRFs) alongside qn across K=32
+     steps, move acur=load_a ahead of the 64-op FPU scale-acc loop, and
+     replace emulated 64-bit (size_t)ib*Npad with xd_ptr+=Npad (mach: 1->0,
+     0 spills).
+
+3. gated_delta_net.cpp (TQ #531 / Xe2 ISA #4):
+   - Upgrade gdn_esimd_slm2_kernel to 4 adjacent V-cols/thread (WG=32 covers
+     all 128 V-cols -> 1 WG/head, 2x fewer DRAM/SLM q/k loads), share OFF_VA
+     for V-in/ATTN-out (preserving 24.7 KB SLM), run 4-col parallel dot
+     reductions, hoist the slot<K state-store branch out of the fast TC=16
+     loop (eliminating per-token sync.allrd), and replace 6x 64-bit chunk
+     multiplies with pointer increments (0 spills, 117/117 GATED_DELTA_NET
+     TBO PASS).
+
+4. Laminar memory-bound fast paths (im2col.cpp, norm.cpp, binbcast.cpp, dsv4-hc.cpp):
+   - im2col.cpp: coalesced WG=256 1D KW=4 float4 fast path (fixes 16.7M
+     4-thread work-groups on (4, 2044, 8192) that ran at 19.8 GB/s; 113/113
+     TBO PASS).
+   - norm.cpp: single-pass register-cached WG=256 float4 rms_norm_mul for
+     contiguous ncols<=4096 (fixes 50% idle WG=1024 and 2x x reads; 61/61
+     TBO PASS).
+   - binbcast.cpp: float4 flat-contiguous, row-scalar broadcast (ne10==1 MoE
+     MUL), and channel-broadcast fast paths for binary ops and add_add_fused
+     (188/188 ADD, 149/149 MUL TBO PASS).
+   - dsv4-hc.cpp: aligned 128-bit sycl::float4 loads/stores +
+     reqd_sub_group_size(16) (19/19 PRE, 11/11 standalone POST TBO PASS).
+
+Measured on B70 bmg-g31 AOT Qwen4-35B-A3B (3-round interleaved vs 0758):
+  pp693: 1,923.6 -> 1,998.1 t/s (+3.87%, 3/3 won; warm 2,172.4)
+  pp4k:  2,836.1 -> 2,933.3 t/s (+3.43%, 3/3 won; warm 3,017.8 = 97.2% OpenCL)
+  pp32k: 2,190.1 -> 2,246.8 t/s (+2.59%, 3/3 won)
+  tg_d0:    86.0 ->    88.9 t/s (+3.37%, 3/3 won)
+  tg32k:    73.1 ->    74.9 t/s (+2.46%, 3/3 won)
+Greedy T=0 exact match vs base-512aot: True (len=336). Zero new switches.
+
+Co-Authored-By: Antigravity <noreply@example.invalid>
+---
+diff --git a/ggml/src/ggml-sycl/binbcast.cpp b/ggml/src/ggml-sycl/binbcast.cpp
+index 5fcc9f6..46fa77d 100644
+--- a/ggml/src/ggml-sycl/binbcast.cpp
++++ b/ggml/src/ggml-sycl/binbcast.cpp
+@@ -105,6 +105,89 @@ struct bin_bcast_sycl {
+                     const size_t nb1, const size_t nb2, const size_t nb3, const bool src0_is_contiguous,
+                     const bool src1_is_contiguous, const bool src0_is_permuted, const bool src1_is_permuted,
+                     queue_ptr stream) {
++        if constexpr (std::is_same_v<src0_t, float> && std::is_same_v<src1_t, float> && std::is_same_v<dst_t, float>) {
++            const bool aligned16 = ((uintptr_t) src0_dd % 16 == 0) && ((uintptr_t) src1_dd % 16 == 0) &&
++                                   ((uintptr_t) dst_dd % 16 == 0);
++            const bool dst_contig = (nb0 == sizeof(float)) && (nb1 == (size_t) ne0 * sizeof(float)) &&
++                                    (nb2 == (size_t) ne1 * nb1) && (nb3 == (size_t) ne2 * nb2);
++            if (src0_dd != nullptr && src0_is_contiguous && src1_is_contiguous && dst_contig &&
++                !src0_is_permuted && !src1_is_permuted) {
++                const int64_t total = ne0 * ne1 * ne2 * ne3;
++                if (aligned16 && ne00 == ne0 && ne01 == ne1 && ne02 == ne2 && ne03 == ne3 &&
++                    ne10 == ne0 && ne11 == ne1 && ne12 == ne2 && ne13 == ne3 && (total % 4 == 0) && total > 0) {
++                    const int64_t n4 = total / 4;
++                    constexpr int64_t WG = 256;
++                    const int64_t g = ((n4 + WG - 1) / WG) * WG;
++                    const sycl::float4 * a4 = reinterpret_cast<const sycl::float4 *>(src0_dd);
++                    const sycl::float4 * b4 = reinterpret_cast<const sycl::float4 *>(src1_dd);
++                    sycl::float4 *       d4 = reinterpret_cast<sycl::float4 *>(dst_dd);
++                    stream->parallel_for(
++                        sycl::nd_range<1>(sycl::range<1>((size_t) g), sycl::range<1>((size_t) WG)),
++                        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
++                            const int64_t i = (int64_t) item.get_global_id(0);
++                            if (i < n4) {
++                                const sycl::float4 a = a4[i];
++                                const sycl::float4 b = b4[i];
++                                d4[i] = sycl::float4(bin_op(a.x(), b.x()), bin_op(a.y(), b.y()),
++                                                     bin_op(a.z(), b.z()), bin_op(a.w(), b.w()));
++                            }
++                        });
++                    return;
++                }
++                // Row-scalar broadcast: src0 [ne0, nrows], src1 [1, nrows] (e.g. MoE MUL (2048, 8, 2044) * (1, 8, 2044)).
++                // Only ne10 == 1 (one scalar a row) is fast-pathed; a per-row src1 (ne10 == ne0) takes the general path below
++                if (((uintptr_t) src0_dd % 16 == 0) && ((uintptr_t) dst_dd % 16 == 0) &&
++                    ne00 == ne0 && ne01 == ne1 && ne02 == ne2 && ne03 == ne3 &&
++                    ne10 == 1 && ne11 == ne1 && ne12 == ne2 && ne13 == ne3 && (ne0 % 4 == 0) && total > 0) {
++                    const int64_t n4    = ne0 / 4;
++                    const int64_t nrows = ne1 * ne2 * ne3;
++                    const int64_t tot4  = n4 * nrows;
++                    constexpr int64_t WG = 256;
++                    const int64_t g = ((tot4 + WG - 1) / WG) * WG;
++                    const sycl::float4 * a4 = reinterpret_cast<const sycl::float4 *>(src0_dd);
++                    sycl::float4 *       d4 = reinterpret_cast<sycl::float4 *>(dst_dd);
++                    stream->parallel_for(
++                        sycl::nd_range<1>(sycl::range<1>((size_t) g), sycl::range<1>((size_t) WG)),
++                        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
++                            const int64_t i = (int64_t) item.get_global_id(0);
++                            if (i < tot4) {
++                                const int64_t row = i / n4;
++                                const sycl::float4 a = a4[i];
++                                const float        b = src1_dd[row];
++                                d4[i] = sycl::float4(bin_op(a.x(), b), bin_op(a.y(), b),
++                                                     bin_op(a.z(), b), bin_op(a.w(), b));
++                            }
++                        });
++                    return;
++                }
++                // Channel/bias broadcast: src0 [ne0, nrows], src1 [ne0, 1, 1, 1]
++                if (aligned16 && ne00 == ne0 && ne01 == ne1 && ne02 == ne2 && ne03 == ne3 &&
++                    ne10 == ne0 && ne11 == 1 && ne12 == 1 && ne13 == 1 && (ne0 % 4 == 0) && total > 0) {
++                    const int64_t n4    = ne0 / 4;
++                    const int64_t nrows = ne1 * ne2 * ne3;
++                    const int64_t tot4  = n4 * nrows;
++                    constexpr int64_t WG = 256;
++                    const int64_t g = ((tot4 + WG - 1) / WG) * WG;
++                    const sycl::float4 * a4 = reinterpret_cast<const sycl::float4 *>(src0_dd);
++                    const sycl::float4 * b4 = reinterpret_cast<const sycl::float4 *>(src1_dd);
++                    sycl::float4 *       d4 = reinterpret_cast<sycl::float4 *>(dst_dd);
++                    stream->parallel_for(
++                        sycl::nd_range<1>(sycl::range<1>((size_t) g), sycl::range<1>((size_t) WG)),
++                        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
++                            const int64_t i = (int64_t) item.get_global_id(0);
++                            if (i < tot4) {
++                                const int64_t col = i % n4;
++                                const sycl::float4 a = a4[i];
++                                const sycl::float4 b = b4[col];
++                                d4[i] = sycl::float4(bin_op(a.x(), b.x()), bin_op(a.y(), b.y()),
++                                                     bin_op(a.z(), b.z()), bin_op(a.w(), b.w()));
++                            }
++                        });
++                    return;
++                }
++            }
++        }
++
+         int nr0 = ne10 / ne0;
+         int nr1 = ne11/ne1;
+         int nr2 = ne12/ne2;
+@@ -486,6 +569,44 @@ static void launch_bin_bcast3(ggml_backend_sycl_context & ctx, const ggml_tensor
+ 
+     GGML_TENSOR_TERNARY_OP_LOCALS
+ 
++    if constexpr (std::is_same_v<src0_t, float> && std::is_same_v<src1_t, float> &&
++                  std::is_same_v<src2_t, float> && std::is_same_v<dst_t, float>) {
++        const bool same_shape =
++            ne00 == ne0 && ne01 == ne1 && ne02 == ne2 && ne03 == ne3 &&
++            ne10 == ne0 && ne11 == ne1 && ne12 == ne2 && ne13 == ne3 &&
++            ne20 == ne0 && ne21 == ne1 && ne22 == ne2 && ne23 == ne3;
++        const bool all_contig =
++            ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(src2) &&
++            ggml_is_contiguous(dst) && !ggml_is_permuted(src0) && !ggml_is_permuted(src1) && !ggml_is_permuted(src2);
++        const int64_t total = ne0 * ne1 * ne2 * ne3;
++        if (same_shape && all_contig && (total % 4 == 0) && total > 0 &&
++            ((uintptr_t) src0->data % 16 == 0) && ((uintptr_t) src1->data % 16 == 0) &&
++            ((uintptr_t) src2->data % 16 == 0) && ((uintptr_t) dst->data % 16 == 0)) {
++            const int64_t n4 = total / 4;
++            constexpr int64_t WG = 256;
++            const int64_t g = ((n4 + WG - 1) / WG) * WG;
++            const sycl::float4 * a4 = reinterpret_cast<const sycl::float4 *>(src0->data);
++            const sycl::float4 * b4 = reinterpret_cast<const sycl::float4 *>(src1->data);
++            const sycl::float4 * c4 = reinterpret_cast<const sycl::float4 *>(src2->data);
++            sycl::float4 *       d4 = reinterpret_cast<sycl::float4 *>(dst->data);
++            stream->parallel_for(
++                sycl::nd_range<1>(sycl::range<1>((size_t) g), sycl::range<1>((size_t) WG)),
++                [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
++                    const int64_t i = (int64_t) item.get_global_id(0);
++                    if (i < n4) {
++                        const sycl::float4 a = a4[i];
++                        const sycl::float4 b = b4[i];
++                        const sycl::float4 c = c4[i];
++                        const sycl::float4 t(bin_op(a.x(), b.x()), bin_op(a.y(), b.y()),
++                                             bin_op(a.z(), b.z()), bin_op(a.w(), b.w()));
++                        d4[i] = sycl::float4(bin_op(t.x(), c.x()), bin_op(t.y(), c.y()),
++                                             bin_op(t.z(), c.z()), bin_op(t.w(), c.w()));
++                    }
++                });
++            return;
++        }
++    }
++
+     int nr1[4] = { (int) (ne10 / ne0), (int) (ne11 / ne1), (int) (ne12 / ne2), (int) (ne13 / ne3) };
+     int nr2[4] = { (int) (ne20 / ne0), (int) (ne21 / ne1), (int) (ne22 / ne2), (int) (ne23 / ne3) };
+ 
+diff --git a/ggml/src/ggml-sycl/dense-gemm-q8-0-i8-xe2.cpp b/ggml/src/ggml-sycl/dense-gemm-q8-0-i8-xe2.cpp
+index 2d48060..678eb4b 100644
+--- a/ggml/src/ggml-sycl/dense-gemm-q8-0-i8-xe2.cpp
++++ b/ggml/src/ggml-sycl/dense-gemm-q8-0-i8-xe2.cpp
+@@ -208,22 +208,26 @@ struct dense_gemm_q8_0_i8_xe2_kernel {
+             acc[g] = 0.0f;
+         }
+ 
+-        simd<uint32_t, TMM * 8> acur = load_a(xq, xq_pitch, Npad, 0, t0);
+-        simd<uint32_t, 8 * Q8_NW> qn = load_qs(qs_soa, 0, r0_safe);
++        const float * xd_ptr = xd + t0;
++        simd<uint32_t, TMM * 8>   acur = load_a(xq, xq_pitch, Npad, 0, t0);
++        simd<uint32_t, 8 * Q8_NW> qn   = load_qs(qs_soa, 0, r0_safe);
++        simd<uint16_t, Q8_NW>     dhn  = gather<uint16_t, Q8_NW>((const uint16_t *) weights, sl.at(D, 0, 0), row_ok);
++        simd<float, TMM>          xvn  = block_load<float, TMM>(xd_ptr);
+ 
+         for (int ib = 0; ib < nb; ++ib) {
+-            const int kn = (ib + 1 < nb) ? (ib + 1) : (nb - 1);
+-            simd<uint32_t, 8 * Q8_NW> qw = qn;
+-            qn = load_qs(qs_soa, kn, r0_safe);
++            const int     kn      = (ib + 1 < nb) ? (ib + 1) : (nb - 1);
++            const float * xd_next = (ib + 1 < nb) ? (xd_ptr + Npad) : xd_ptr;
+ 
+-            // the block's f16 scale of each of the 16 rows (masked for M % 16 != 0 tail)
+-            simd<uint16_t, Q8_NW> dh = gather<uint16_t, Q8_NW>((const uint16_t *) weights, sl.at(D, ib, 0), row_ok);
+-            const simd<float, Q8_NW> d = simd<sycl::half, Q8_NW>(dh.template bit_cast_view<sycl::half>());
++            simd<uint32_t, 8 * Q8_NW> qw    = qn;
++            simd<uint16_t, Q8_NW>     dh    = dhn;
++            simd<float, TMM>          xvall = xvn;
+ 
+-            // the tile's per-32 scales, [K/32][Npad] as the quantizer wrote them: TMM contiguous floats
+-            const simd<float, TMM> xvall = block_load<float, TMM>(xd + (size_t) ib * Npad + t0);
++            qn     = load_qs(qs_soa, kn, r0_safe);
++            dhn    = gather<uint16_t, Q8_NW>((const uint16_t *) weights, sl.at(D, kn, 0), row_ok);
++            xvn    = block_load<float, TMM>(xd_next);
++            xd_ptr = xd_next;
+ 
+-            // the 16 rows x 32 codes as int8 in the VNNI-4 order of B: dword j holds k = 4j..4j+3
++            const simd<float, Q8_NW>       d    = simd<sycl::half, Q8_NW>(dh.template bit_cast_view<sycl::half>());
+             const simd<int8_t, 32 * Q8_NW> b_s8 = qw.template bit_cast_view<int8_t>();
+ 
+             simd<int32_t, Q8_RC * Q8_NW> ir[NGM_];
+@@ -233,6 +237,11 @@ struct dense_gemm_q8_0_i8_xe2_kernel {
+                     acur.template select<Q8_RC * 8, 1>(u * Q8_RC * 8).template bit_cast_view<int8_t>();
+                 ir[u] = xmx::dpas<8, Q8_RC, int32_t>(b_s8, a_s8);
+             }
++
++            // Issue next block's activations right after DPAS consumes acur so its latency hides
++            // behind the 64 SIMD16 FPU scale-acc ops below (zero extra GRFs).
++            acur = load_a(xq, xq_pitch, Npad, kn * 8, t0);
++
+ #pragma unroll
+             for (int u = 0; u < NGM_; ++u) {
+ #pragma unroll
+@@ -243,9 +252,6 @@ struct dense_gemm_q8_0_i8_xe2_kernel {
+                     acc[u].template select<Q8_NW, 1>(rr * Q8_NW) += fai * dxv;
+                 }
+             }
+-
+-            // the next block's activations, issued while this block's DPAS runs
+-            acur = load_a(xq, xq_pitch, Npad, kn * 8, t0);
+         }
+ 
+         if (!active) {
+diff --git a/ggml/src/ggml-sycl/dsv4-hc.cpp b/ggml/src/ggml-sycl/dsv4-hc.cpp
+index 002400d..67b887d 100644
+--- a/ggml/src/ggml-sycl/dsv4-hc.cpp
++++ b/ggml/src/ggml-sycl/dsv4-hc.cpp
+@@ -20,13 +20,17 @@ static void dsv4_hc_pre_f32_sycl(
+         int64_t sd0, int64_t sd1,
+         float scale,
+         queue_ptr stream) {
+-    if (hc == DSV4_HC && sx0 == 1 && sd0 == 1 && (!gated || sw0 == 1) && (n_embd % 4 == 0)) {
++    // the float4 fast path: every operand is a device pointer (x, weights, dst) aligned to 16 bytes
++    if (hc == DSV4_HC && sx0 == 1 && sd0 == 1 && (!gated || sw0 == 1) && (n_embd % 4 == 0) &&
++        ((uintptr_t) x % 16 == 0) && ((uintptr_t) dst % 16 == 0) &&
++        (sx1 % 4 == 0) && (sx2 % 4 == 0) && (sd1 % 4 == 0) &&
++        (!gated || (((uintptr_t) weights % 16 == 0) && (sw1 % 4 == 0) && (sw2 % 4 == 0)))) {
+         const int64_t n4 = n_embd / 4;
+         const int64_t wg = 256;
+         const int64_t g1 = ((n4 + wg - 1) / wg) * wg;
+         stream->parallel_for(
+             sycl::nd_range<2>(sycl::range<2>((size_t) n_tokens, (size_t) g1), sycl::range<2>(1, (size_t) wg)),
+-            [=](sycl::nd_item<2> item) {
++            [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
+                 const int64_t it = item.get_global_id(0);
+                 const int64_t i4 = item.get_global_id(1);
+                 if (i4 >= n4) {
+@@ -39,31 +43,24 @@ static void dsv4_hc_pre_f32_sycl(
+                     const float * wb = weights + it * sw1;
+ #pragma unroll
+                     for (int ih = 0; ih < DSV4_HC; ++ih) {
+-                        const float * xp = xb + ih * sx1;
+-                        sycl::float4 xv(xp[0], xp[1], xp[2], xp[3]);
++                        const sycl::float4 xv = *reinterpret_cast<const sycl::float4 *>(xb + ih * sx1);
+                         sum += xv * wb[ih * sw0];
+                     }
+                 } else {
+                     const float * wb = weights + it * sw2 + i0;
+ #pragma unroll
+                     for (int ih = 0; ih < DSV4_HC; ++ih) {
+-                        const float * xp = xb + ih * sx1;
+-                        const float * wp = wb + ih * sw1;
+-                        sycl::float4 xv(xp[0], xp[1], xp[2], xp[3]);
+-                        sycl::float4 gv(wp[0], wp[1], wp[2], wp[3]);
+-                        sycl::float4 wv(1.0f / (1.0f + sycl::exp(-gv.x())),
+-                                        1.0f / (1.0f + sycl::exp(-gv.y())),
+-                                        1.0f / (1.0f + sycl::exp(-gv.z())),
+-                                        1.0f / (1.0f + sycl::exp(-gv.w())));
++                        const sycl::float4 xv = *reinterpret_cast<const sycl::float4 *>(xb + ih * sx1);
++                        const sycl::float4 gv = *reinterpret_cast<const sycl::float4 *>(wb + ih * sw1);
++                        const sycl::float4 wv(1.0f / (1.0f + sycl::exp(-gv.x())),
++                                              1.0f / (1.0f + sycl::exp(-gv.y())),
++                                              1.0f / (1.0f + sycl::exp(-gv.z())),
++                                              1.0f / (1.0f + sycl::exp(-gv.w())));
+                         sum += xv * wv;
+                     }
+                 }
+                 sum *= scale;
+-                float * dp = dst + it * sd1 + i0;
+-                dp[0] = sum.x();
+-                dp[1] = sum.y();
+-                dp[2] = sum.z();
+-                dp[3] = sum.w();
++                *reinterpret_cast<sycl::float4 *>(dst + it * sd1 + i0) = sum;
+             });
+         return;
+     }
+@@ -215,27 +212,28 @@ static void dsv4_hc_post_f32_sycl(
+         int64_t sc0, int64_t sc1, int64_t sc2,
+         int64_t sd0, int64_t sd1, int64_t sd2,
+         queue_ptr stream) {
+-    if (hc == DSV4_HC && sx0 == 1 && sr0 == 1 && sd0 == 1 && (n_embd % 4 == 0)) {
++    // the float4 fast path: every operand is a device pointer (x, residual, weights, comb, dst) aligned to 16 bytes
++    if (hc == DSV4_HC && sx0 == 1 && sr0 == 1 && sd0 == 1 && (n_embd % 4 == 0) &&
++        ((uintptr_t) x % 16 == 0) && ((uintptr_t) residual % 16 == 0) && ((uintptr_t) dst % 16 == 0) &&
++        (sx1 % 4 == 0) && (sr1 % 4 == 0) && (sr2 % 4 == 0) && (sd1 % 4 == 0) && (sd2 % 4 == 0)) {
+         const int64_t n4 = n_embd / 4;
+         const int64_t wg = 256;
+         const int64_t g1 = ((n4 + wg - 1) / wg) * wg;
+         stream->parallel_for(
+             sycl::nd_range<2>(sycl::range<2>((size_t) n_tokens, (size_t) g1), sycl::range<2>(1, (size_t) wg)),
+-            [=](sycl::nd_item<2> item) {
++            [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
+                 const int64_t it = item.get_global_id(0);
+                 const int64_t i4 = item.get_global_id(1);
+                 if (i4 >= n4) {
+                     return;
+                 }
+                 const int64_t i0 = i4 * 4;
+-                const float * xp = x + it * sx1 + i0;
+-                const sycl::float4 xv(xp[0], xp[1], xp[2], xp[3]);
++                const sycl::float4 xv = *reinterpret_cast<const sycl::float4 *>(x + it * sx1 + i0);
+                 const float * rb = residual + it * sr2 + i0;
+                 sycl::float4 rv[DSV4_HC];
+ #pragma unroll
+                 for (int isrc = 0; isrc < DSV4_HC; ++isrc) {
+-                    const float * rp = rb + isrc * sr1;
+-                    rv[isrc] = sycl::float4(rp[0], rp[1], rp[2], rp[3]);
++                    rv[isrc] = *reinterpret_cast<const sycl::float4 *>(rb + isrc * sr1);
+                 }
+                 const float * pb = post + it * sp1;
+                 const float * cb = has_comb ? (comb + it * sc2) : nullptr;
+@@ -251,11 +249,7 @@ static void dsv4_hc_post_f32_sycl(
+                     } else {
+                         sum += rv[idst];
+                     }
+-                    float * dp = db + idst * sd1;
+-                    dp[0] = sum.x();
+-                    dp[1] = sum.y();
+-                    dp[2] = sum.z();
+-                    dp[3] = sum.w();
++                    *reinterpret_cast<sycl::float4 *>(db + idst * sd1) = sum;
+                 }
+             });
+         return;
+diff --git a/ggml/src/ggml-sycl/fused-gemm-esimd.cpp b/ggml/src/ggml-sycl/fused-gemm-esimd.cpp
+index 00c2c5e..4333e28 100644
+--- a/ggml/src/ggml-sycl/fused-gemm-esimd.cpp
++++ b/ggml/src/ggml-sycl/fused-gemm-esimd.cpp
+@@ -489,11 +489,20 @@ template <int MR> struct grouped_gemm_esimd_a<block_q4_K, MR> : grouped_gemm_esi
+                                      const grouped_gemm_esimd::field & sc  = SC,
+                                      const grouped_gemm_esimd::field & dmf = DM) {
+         using namespace grouped_gemm_esimd;
++        simd<uint32_t, MR> dm;
++        if (s.aos && dmf.aos == 0 && sc.aos == 4 && s.dword_aligned(dmf, 0)) {
++            simd<uint32_t, MR * 4> hdr = s.template gather_runs<4>(s.at(dmf, ib, 0));
++            dm       = hdr.template select<MR, 1>(0);
++            sb.sc[0] = hdr.template select<MR, 1>(MR);
++            sb.sc[1] = hdr.template select<MR, 1>(2 * MR);
++            sb.sc[2] = hdr.template select<MR, 1>(3 * MR);
++        } else {
+ #pragma unroll
+-        for (int w = 0; w < 3; ++w) {
+-            sb.sc[w] = s.u32(sc, ib, 4 * w);
++            for (int w = 0; w < 3; ++w) {
++                sb.sc[w] = s.u32(sc, ib, 4 * w);
++            }
++            dm = s.u32(dmf, ib, 0);
+         }
+-        simd<uint32_t, MR> dm = s.u32(dmf, ib, 0);
+         auto                  dh = dm.template bit_cast_view<sycl::half>();
+         sb.dall                  = simd<sycl::half, MR>(dh.template select<MR, 2>(0));
+         sb.dmin                  = simd<sycl::half, MR>(dh.template select<MR, 2>(1));
+@@ -551,11 +560,20 @@ template <int MR> struct grouped_gemm_esimd_a<block_q5_K, MR> : grouped_gemm_esi
+     }
+     template <typename Sl> static ESIMD_INLINE void load_sb(sb_t & sb, const Sl & s, const int ib) {
+         using namespace grouped_gemm_esimd;
++        simd<uint32_t, MR> dm;
++        if (s.aos && DM.aos == 0 && SC.aos == 4 && s.dword_aligned(DM, 0)) {
++            simd<uint32_t, MR * 4> hdr = s.template gather_runs<4>(s.at(DM, ib, 0));
++            dm       = hdr.template select<MR, 1>(0);
++            sb.sc[0] = hdr.template select<MR, 1>(MR);
++            sb.sc[1] = hdr.template select<MR, 1>(2 * MR);
++            sb.sc[2] = hdr.template select<MR, 1>(3 * MR);
++        } else {
+ #pragma unroll
+-        for (int w = 0; w < 3; ++w) {
+-            sb.sc[w] = s.u32(SC, ib, 4 * w);
++            for (int w = 0; w < 3; ++w) {
++                sb.sc[w] = s.u32(SC, ib, 4 * w);
++            }
++            dm = s.u32(DM, ib, 0);
+         }
+-        simd<uint32_t, MR> dm = s.u32(DM, ib, 0);
+         auto                  dh = dm.template bit_cast_view<sycl::half>();
+         sb.dall                  = simd<sycl::half, MR>(dh.template select<MR, 2>(0));
+         sb.dmin                  = simd<sycl::half, MR>(dh.template select<MR, 2>(1));
+diff --git a/ggml/src/ggml-sycl/gated_delta_net.cpp b/ggml/src/ggml-sycl/gated_delta_net.cpp
+index cfe4b22..8e9cedf 100644
+--- a/ggml/src/ggml-sycl/gated_delta_net.cpp
++++ b/ggml/src/ggml-sycl/gated_delta_net.cpp
+@@ -9,7 +9,9 @@
+ #    include <sycl/ext/intel/esimd.hpp>
+ #    include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+ 
+-// 2 columns per thread (WG=32 covers 64 columns -> 2 WGs/head, 64x fewer global q/k loads, 2x fewer SLM loads)
++// TQ #531 (Xe2 ISA #4): 4 adjacent columns per thread (WG=32 covers all 128 V-cols -> 1 WG/head,
++// 2x fewer DRAM & SLM q/k loads, coalesced d32x4 SLM v/attn via shared OFF_VA buffer, parallel
++// 4-col dot reductions, hoisted state-store branch eliminating per-token sync.allrd, ptr increments).
+ struct gdn_esimd_slm2_kernel {
+     const float * q;
+     const float * k;
+@@ -31,100 +33,188 @@ struct gdn_esimd_slm2_kernel {
+     int64_t       state_slot_stride;
+     int           K;
+ 
++    static ESIMD_INLINE sycl::ext::intel::esimd::simd<float, 4> reduce4_128(
++        sycl::ext::intel::esimd::simd<float, 128> p0,
++        sycl::ext::intel::esimd::simd<float, 128> p1,
++        sycl::ext::intel::esimd::simd<float, 128> p2,
++        sycl::ext::intel::esimd::simd<float, 128> p3) {
++        using namespace sycl::ext::intel::esimd;
++        simd<float, 64> a0 = p0.select<64, 1>(0) + p0.select<64, 1>(64);
++        simd<float, 64> a1 = p1.select<64, 1>(0) + p1.select<64, 1>(64);
++        simd<float, 64> a2 = p2.select<64, 1>(0) + p2.select<64, 1>(64);
++        simd<float, 64> a3 = p3.select<64, 1>(0) + p3.select<64, 1>(64);
++
++        simd<float, 32> b0 = a0.select<32, 1>(0) + a0.select<32, 1>(32);
++        simd<float, 32> b1 = a1.select<32, 1>(0) + a1.select<32, 1>(32);
++        simd<float, 32> b2 = a2.select<32, 1>(0) + a2.select<32, 1>(32);
++        simd<float, 32> b3 = a3.select<32, 1>(0) + a3.select<32, 1>(32);
++
++        simd<float, 16> c0 = b0.select<16, 1>(0) + b0.select<16, 1>(16);
++        simd<float, 16> c1 = b1.select<16, 1>(0) + b1.select<16, 1>(16);
++        simd<float, 16> c2 = b2.select<16, 1>(0) + b2.select<16, 1>(16);
++        simd<float, 16> c3 = b3.select<16, 1>(0) + b3.select<16, 1>(16);
++
++        // Pack all 4 columns into one SIMD32 -> SIMD16 -> SIMD8 -> SIMD4 parallel fold
++        simd<float, 32> d01, d23;
++        d01.select<16, 1>(0)  = c0;
++        d01.select<16, 1>(16) = c1;
++        d23.select<16, 1>(0)  = c2;
++        d23.select<16, 1>(16) = c3;
++
++        simd<float, 32> e;
++        e.select<8, 1>(0)  = d01.select<8, 1>(0)  + d01.select<8, 1>(8);
++        e.select<8, 1>(8)  = d01.select<8, 1>(16) + d01.select<8, 1>(24);
++        e.select<8, 1>(16) = d23.select<8, 1>(0)  + d23.select<8, 1>(8);
++        e.select<8, 1>(24) = d23.select<8, 1>(16) + d23.select<8, 1>(24);
++
++        simd<float, 16> f;
++        f.select<4, 1>(0)  = e.select<4, 1>(0)  + e.select<4, 1>(4);
++        f.select<4, 1>(4)  = e.select<4, 1>(8)  + e.select<4, 1>(12);
++        f.select<4, 1>(8)  = e.select<4, 1>(16) + e.select<4, 1>(20);
++        f.select<4, 1>(12) = e.select<4, 1>(24) + e.select<4, 1>(28);
++
++        simd<float, 8> g;
++        g.select<2, 1>(0) = f.select<2, 1>(0)  + f.select<2, 1>(2);
++        g.select<2, 1>(2) = f.select<2, 1>(4)  + f.select<2, 1>(6);
++        g.select<2, 1>(4) = f.select<2, 1>(8)  + f.select<2, 1>(10);
++        g.select<2, 1>(6) = f.select<2, 1>(12) + f.select<2, 1>(14);
++
++        simd<float, 4> res;
++        res[0] = g[0] + g[1];
++        res[1] = g[2] + g[3];
++        res[2] = g[4] + g[5];
++        res[3] = g[6] + g[7];
++        return res;
++    }
++
+     void operator()(sycl::nd_item<3> it) const SYCL_ESIMD_KERNEL {
+         using namespace sycl::ext::intel::esimd;
+-        constexpr int S_v        = 128;
+-        constexpr int WG         = 32;
+-        constexpr int COLS_WG    = 64; // 2 columns per thread
+-        constexpr int TC         = 16;
+-        constexpr int OFF_Q      = 0;
+-        constexpr int OFF_K      = OFF_Q + TC * S_v * 4;           // 8192
+-        constexpr int OFF_V      = OFF_K + TC * S_v * 4;           // 16384
+-        constexpr int OFF_ATTN   = OFF_V + TC * COLS_WG * 4;       // 20480
+-        constexpr int OFF_GB     = OFF_ATTN + TC * COLS_WG * 4;    // 24576
+-        constexpr int SLM_BYTES  = OFF_GB + TC * 2 * 4;            // 24704
++        constexpr int S_v       = 128;
++        constexpr int COLS_WG   = 128; // 4 adjacent cols/thread x 32 threads = full head in 1 WG
++        constexpr int TC        = 16;
++        constexpr int OFF_Q     = 0;
++        constexpr int OFF_K     = OFF_Q + TC * S_v * 4;       // 8192
++        constexpr int OFF_VA    = OFF_K + TC * S_v * 4;       // 16384 (shared V in -> ATTN out)
++        constexpr int OFF_GB    = OFF_VA + TC * COLS_WG * 4;  // 24576
++        constexpr int SLM_BYTES = OFF_GB + TC * 2 * 4;        // 24704 (same 24.7 KB footprint!)
+ 
+         slm_init<SLM_BYTES>();
+ 
+-        const int lid         = it.get_local_id(2);
+-        const int wg_col_base = it.get_group(2) * COLS_WG;
+-        const int col0        = wg_col_base + lid;
+-        const int col1        = wg_col_base + lid + WG;
+-        const int h_idx       = it.get_group(1);
+-        const int sequence    = it.get_group(0);
+-        const int iq1         = h_idx % (int) neqk1;
+-        const int iq3         = sequence / (int) rq3;
+-
+-        const int64_t    head       = sequence * H + h_idx;
+-        simd<float, S_v> s0         = block_load<float, S_v>(curr_state + head * S_v * S_v + col0 * S_v);
+-        simd<float, S_v> s1         = block_load<float, S_v>(curr_state + head * S_v * S_v + col1 * S_v);
+-        float *          state_col0 = state + head * S_v * S_v + col0 * S_v;
+-        float *          state_col1 = state + head * S_v * S_v + col1 * S_v;
+-        const float *    q_head     = q + iq3 * sq3 + iq1 * sq1;
+-        const float *    k_head     = k + iq3 * sk3 + iq1 * sk1;
+-        const float *    v_head     = v + sequence * sv3 + h_idx * sv1 + wg_col_base;
+-        const float *    g_head     = g + sequence * sb3 + h_idx * sb1;
+-        const float *    b_head     = beta + sequence * sb3 + h_idx * sb1;
+-        float *          attn_head  = dst + (sequence * n_tokens * H + h_idx) * S_v + wg_col_base;
++        const int lid      = it.get_local_id(2);
++        const int cbase    = lid * 4;
++        const int h_idx    = it.get_group(1);
++        const int sequence = it.get_group(0);
++        const int iq1      = h_idx % (int) neqk1;
++        const int iq3      = sequence / (int) rq3;
++
++        const int64_t    head      = sequence * H + h_idx;
++        const float *    cs_base   = curr_state + head * S_v * S_v + cbase * S_v;
++        simd<float, S_v> s0        = block_load<float, S_v>(cs_base + 0 * S_v);
++        simd<float, S_v> s1        = block_load<float, S_v>(cs_base + 1 * S_v);
++        simd<float, S_v> s2        = block_load<float, S_v>(cs_base + 2 * S_v);
++        simd<float, S_v> s3        = block_load<float, S_v>(cs_base + 3 * S_v);
++        float *          st_base   = state + head * S_v * S_v + cbase * S_v;
++
++        const int64_t attn_tok_stride = S_v * H;
++        const float * q_ptr           = q + iq3 * sq3 + iq1 * sq1 + (int64_t) lid * sq2;
++        const float * v_ptr           = v + sequence * sv3 + h_idx * sv1 + (int64_t) lid * sv2;
++        const float * g_ptr           = g + sequence * sb3 + h_idx * sb1 + (int64_t) lid * sb2;
++        const float * b_ptr           = beta + sequence * sb3 + h_idx * sb1 + (int64_t) lid * sb2;
++        const float * k_ptr           = k + iq3 * sk3 + iq1 * sk1 + (int64_t) (lid - 16) * sk2;
++        float *       attn_ptr        = dst + (sequence * n_tokens * H + h_idx) * S_v + (int64_t) lid * attn_tok_stride;
++
++        const int64_t q_step    = (int64_t) TC * sq2;
++        const int64_t k_step    = (int64_t) TC * sk2;
++        const int64_t v_step    = (int64_t) TC * sv2;
++        const int64_t gb_step   = (int64_t) TC * sb2;
++        const int64_t attn_step = (int64_t) TC * attn_tok_stride;
++        const int     save_from = (int) n_tokens - K;
+ 
+         for (int t0 = 0; t0 < n_tokens; t0 += TC) {
+             const int tc = (int) (n_tokens - t0 < TC ? n_tokens - t0 : TC);
+ 
+             if (lid < tc) {
+-                const int t = t0 + lid;
+-                simd<float, S_v> qv = block_load<float, S_v>(q_head + (int64_t) t * sq2, element_aligned_tag{});
++                simd<float, S_v> qv = block_load<float, S_v>(q_ptr, element_aligned_tag{});
+                 slm_block_store<float, S_v>(OFF_Q + lid * S_v * 4, qv);
+-                simd<float, COLS_WG> vv = block_load<float, COLS_WG>(v_head + (int64_t) t * sv2, element_aligned_tag{});
+-                slm_block_store<float, COLS_WG>(OFF_V + lid * COLS_WG * 4, vv);
++                simd<float, COLS_WG> vv = block_load<float, COLS_WG>(v_ptr, element_aligned_tag{});
++                slm_block_store<float, COLS_WG>(OFF_VA + lid * COLS_WG * 4, vv);
+                 simd<float, 2> gb_val;
+-                gb_val[0] = exp(g_head[(int64_t) t * sb2]);
+-                gb_val[1] = b_head[(int64_t) t * sb2];
++                gb_val[0] = exp(*g_ptr);
++                gb_val[1] = *b_ptr;
+                 slm_block_store<float, 2>(OFF_GB + lid * 8, gb_val);
+             } else if (lid >= 16 && (lid - 16) < tc) {
+                 const int dt = lid - 16;
+-                const int t  = t0 + dt;
+-                simd<float, S_v> kv = block_load<float, S_v>(k_head + (int64_t) t * sk2, element_aligned_tag{});
++                simd<float, S_v> kv = block_load<float, S_v>(k_ptr, element_aligned_tag{});
+                 slm_block_store<float, S_v>(OFF_K + dt * S_v * 4, kv);
+             }
+ 
+             barrier();
+ 
+-            for (int dt = 0; dt < tc; ++dt) {
+-                const simd<float, S_v> q_t      = slm_block_load<float, S_v>(OFF_Q + dt * S_v * 4);
+-                const simd<float, S_v> k_t      = slm_block_load<float, S_v>(OFF_K + dt * S_v * 4);
+-                const float            v_val0   = slm_scalar_load<float>(OFF_V + (dt * COLS_WG + lid) * 4);
+-                const float            v_val1   = slm_scalar_load<float>(OFF_V + (dt * COLS_WG + lid + WG) * 4);
+-                const simd<float, 2>   gb_val   = slm_block_load<float, 2>(OFF_GB + dt * 8);
+-                const float            g_val    = gb_val[0];
+-                const float            beta_val = gb_val[1];
+-
+-                const float kv0    = reduce<float>(s0 * k_t, std::plus<>());
+-                const float delta0 = (v_val0 - g_val * kv0) * beta_val;
+-                s0                 = g_val * s0 + k_t * delta0;
+-                const float a_val0 = reduce<float>(s0 * q_t, std::plus<>()) * scale;
+-                slm_scalar_store<float>(OFF_ATTN + (dt * COLS_WG + lid) * 4, a_val0);
+-
+-                const float kv1    = reduce<float>(s1 * k_t, std::plus<>());
+-                const float delta1 = (v_val1 - g_val * kv1) * beta_val;
+-                s1                 = g_val * s1 + k_t * delta1;
+-                const float a_val1 = reduce<float>(s1 * q_t, std::plus<>()) * scale;
+-                slm_scalar_store<float>(OFF_ATTN + (dt * COLS_WG + lid + WG) * 4, a_val1);
+-
+-                const int t    = t0 + dt;
+-                const int slot = (int) n_tokens - 1 - t;
+-                if (slot < K) {
+-                    block_store<float, S_v>(state_col0 + slot * state_slot_stride, s0);
+-                    block_store<float, S_v>(state_col1 + slot * state_slot_stride, s1);
++            if (t0 + tc <= save_from) {
++                // Fast path: zero state stores in this chunk (eliminates per-token sync.allrd)
++                for (int dt = 0; dt < tc; ++dt) {
++                    const simd<float, S_v> q_t      = slm_block_load<float, S_v>(OFF_Q + dt * S_v * 4);
++                    const simd<float, S_v> k_t      = slm_block_load<float, S_v>(OFF_K + dt * S_v * 4);
++                    const int              va_off   = OFF_VA + (dt * COLS_WG + cbase) * 4;
++                    const simd<float, 4>   v4       = slm_block_load<float, 4>(va_off);
++                    const simd<float, 2>   gb_val   = slm_block_load<float, 2>(OFF_GB + dt * 8);
++                    const float            g_val    = gb_val[0];
++                    const float            beta_val = gb_val[1];
++
++                    const simd<float, 4> kv = reduce4_128(s0 * k_t, s1 * k_t, s2 * k_t, s3 * k_t);
++                    const simd<float, 4> d4 = (v4 - g_val * kv) * beta_val;
++                    s0 = g_val * s0 + k_t * (float) d4[0];
++                    s1 = g_val * s1 + k_t * (float) d4[1];
++                    s2 = g_val * s2 + k_t * (float) d4[2];
++                    s3 = g_val * s3 + k_t * (float) d4[3];
++
++                    const simd<float, 4> a4 = reduce4_128(s0 * q_t, s1 * q_t, s2 * q_t, s3 * q_t) * scale;
++                    slm_block_store<float, 4>(va_off, a4);
++                }
++            } else {
++                for (int dt = 0; dt < tc; ++dt) {
++                    const simd<float, S_v> q_t      = slm_block_load<float, S_v>(OFF_Q + dt * S_v * 4);
++                    const simd<float, S_v> k_t      = slm_block_load<float, S_v>(OFF_K + dt * S_v * 4);
++                    const int              va_off   = OFF_VA + (dt * COLS_WG + cbase) * 4;
++                    const simd<float, 4>   v4       = slm_block_load<float, 4>(va_off);
++                    const simd<float, 2>   gb_val   = slm_block_load<float, 2>(OFF_GB + dt * 8);
++                    const float            g_val    = gb_val[0];
++                    const float            beta_val = gb_val[1];
++
++                    const simd<float, 4> kv = reduce4_128(s0 * k_t, s1 * k_t, s2 * k_t, s3 * k_t);
++                    const simd<float, 4> d4 = (v4 - g_val * kv) * beta_val;
++                    s0 = g_val * s0 + k_t * (float) d4[0];
++                    s1 = g_val * s1 + k_t * (float) d4[1];
++                    s2 = g_val * s2 + k_t * (float) d4[2];
++                    s3 = g_val * s3 + k_t * (float) d4[3];
++
++                    const simd<float, 4> a4 = reduce4_128(s0 * q_t, s1 * q_t, s2 * q_t, s3 * q_t) * scale;
++                    slm_block_store<float, 4>(va_off, a4);
++
++                    const int slot = (int) n_tokens - 1 - (t0 + dt);
++                    if (slot < K) {
++                        float * sb = st_base + (int64_t) slot * state_slot_stride;
++                        block_store<float, S_v>(sb + 0 * S_v, s0);
++                        block_store<float, S_v>(sb + 1 * S_v, s1);
++                        block_store<float, S_v>(sb + 2 * S_v, s2);
++                        block_store<float, S_v>(sb + 3 * S_v, s3);
++                    }
+                 }
+             }
+ 
+             barrier();
+ 
+             if (lid < tc) {
+-                const int t = t0 + lid;
+-                simd<float, COLS_WG> av = slm_block_load<float, COLS_WG>(OFF_ATTN + lid * COLS_WG * 4);
+-                block_store<float, COLS_WG>(attn_head + (int64_t) t * S_v * H, av, element_aligned_tag{});
++                simd<float, COLS_WG> av = slm_block_load<float, COLS_WG>(OFF_VA + lid * COLS_WG * 4);
++                block_store<float, COLS_WG>(attn_ptr, av, element_aligned_tag{});
+             }
++
++            q_ptr    += q_step;
++            k_ptr    += k_step;
++            v_ptr    += v_step;
++            g_ptr    += gb_step;
++            b_ptr    += gb_step;
++            attn_ptr += attn_step;
+         }
+     }
+ 
+@@ -1146,7 +1236,7 @@ static void ggml_sycl_op_gated_delta_net_impl(ggml_backend_sycl_context & ctx, g
+     if (src_pk == nullptr && !kda && S_v == 128 && g_ggml_sycl_enable_esimd && state_slot_stride % 4 == 0 && (uintptr_t) state_d % 16 == 0) {
+         if (n_tokens >= 16) {
+             stream->parallel_for(
+-                sycl::nd_range<3>(sycl::range<3>((size_t) n_seqs, (size_t) H, 64), sycl::range<3>(1, 1, 32)),
++                sycl::nd_range<3>(sycl::range<3>((size_t) n_seqs, (size_t) H, 32), sycl::range<3>(1, 1, 32)),
+                 gdn_esimd_slm2_kernel{ q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens,
+                                        sq1, sq2, sq3, sk1, sk2, sk3, sv1, sv2, sv3, sb1, sb2, sb3,
+                                        neqk1, rq3, scale, state_slot_stride, K });
+diff --git a/ggml/src/ggml-sycl/grouped-gemm-core.hpp b/ggml/src/ggml-sycl/grouped-gemm-core.hpp
+index b9eee0d..f7bf20c 100644
+--- a/ggml/src/ggml-sycl/grouped-gemm-core.hpp
++++ b/ggml/src/ggml-sycl/grouped-gemm-core.hpp
+@@ -119,28 +119,108 @@ template <int MR, typename HW> struct slice {
+         return rows<1>(f, ib, inner);
+     }
+ 
+-    // W dwords of each row from its byte offset o, as [W][row]: one gather per run of at most 8, the
+-    // most dwords an LSC gather takes per address
+-    template <int W> ESIMD_INLINE simd<uint32_t, MR * W> gather_runs(const simd<uint32_t, MR> o) const {
++    // W dwords of each of NR rows from byte offset o, as [W][NR]: one gather per run of at most 8
++    template <int NR, int W> ESIMD_INLINE simd<uint32_t, NR * W> gather_runs_n(const simd<uint32_t, NR> o) const {
+         if constexpr (W <= 8) {
+-            return gather<uint32_t, MR * W, W>((const uint32_t *) x, o);
++            return gather<uint32_t, NR * W, W>((const uint32_t *) x, o);
+         } else {
+             static_assert(W % 8 == 0, "runs of 8 dwords");
+-            simd<uint32_t, MR * W> g;
++            simd<uint32_t, NR * W> g;
+             auto run = [&](auto cc) SYCL_ESIMD_FUNCTION {
+                 constexpr int c = decltype(cc)::value;
+-                g.template select<MR * 8, 1>(c * MR * 8) = gather<uint32_t, MR * 8, 8>((const uint32_t *) x, o + 32u * c);
++                g.template select<NR * 8, 1>(c * NR * 8) = gather<uint32_t, NR * 8, 8>((const uint32_t *) x, o + 32u * c);
+             };
+             static_for<0, W / 8>::run(run);
+             return g;
+         }
+     }
+ 
++    template <int W> ESIMD_INLINE simd<uint32_t, MR * W> gather_runs(simd<uint32_t, MR> o) const {
++        if constexpr (MR == 32 && W <= 8 && W > 1) {
++            simd<uint32_t, 16> o0 = o.template select<16, 1>(0);
++            simd<uint32_t, 16> o1 = o.template select<16, 1>(16);
++            simd<uint32_t, 16 * W>   g0 = gather_runs_n<16, W>(o0);
++            simd<uint32_t, 16 * W>   g1 = gather_runs_n<16, W>(o1);
++            simd<uint32_t, MR * W>   g;
++            auto merge = [&](auto wc) SYCL_ESIMD_FUNCTION {
++                constexpr int w = decltype(wc)::value;
++                g.template select<16, 1>(w * MR)      = g0.template select<16, 1>(w * 16);
++                g.template select<16, 1>(w * MR + 16) = g1.template select<16, 1>(w * 16);
++            };
++            static_for<0, W>::run(merge);
++            return g;
++        } else {
++            return gather_runs_n<MR, W>(o);
++        }
++    }
++
++    // Vectorized [W][NR] -> [NR][W] transpose avoiding stride > 4 scalar mov(1) on Xe2.
++    template <int NR, int W>
++    static ESIMD_INLINE simd<uint32_t, NR * W> transpose_wxn(simd<uint32_t, NR * W> g) {
++        if constexpr (W == 1) {
++            return g;
++        } else if constexpr (W == 2) {
++            simd<uint32_t, NR * 2> t;
++            t.template select<NR, 2>(0) = g.template select<NR, 1>(0);
++            t.template select<NR, 2>(1) = g.template select<NR, 1>(NR);
++            return t;
++        } else if constexpr (W == 4) {
++            simd<uint32_t, NR * 2> p0, p1;
++            p0.template select<NR, 2>(0) = g.template select<NR, 1>(0);
++            p0.template select<NR, 2>(1) = g.template select<NR, 1>(NR);
++            p1.template select<NR, 2>(0) = g.template select<NR, 1>(2 * NR);
++            p1.template select<NR, 2>(1) = g.template select<NR, 1>(3 * NR);
++            simd<uint64_t, NR * 2> t64;
++            t64.template select<NR, 2>(0) = p0.template bit_cast_view<uint64_t>();
++            t64.template select<NR, 2>(1) = p1.template bit_cast_view<uint64_t>();
++            return t64.template bit_cast_view<uint32_t>();
++        } else if constexpr (W == 8) {
++            simd<uint32_t, NR * 4> q0 = transpose_wxn<NR, 4>(g.template select<NR * 4, 1>(0));
++            simd<uint32_t, NR * 4> q1 = transpose_wxn<NR, 4>(g.template select<NR * 4, 1>(NR * 4));
++            simd<uint64_t, NR * 4> t64;
++            auto                   tm  = t64.template bit_cast_view<uint64_t, NR, 4>();
++            auto                   q0m = q0.template bit_cast_view<uint64_t, NR, 2>();
++            auto                   q1m = q1.template bit_cast_view<uint64_t, NR, 2>();
++            tm.template select<NR, 1, 2, 1>(0, 0) = q0m;
++            tm.template select<NR, 1, 2, 1>(0, 2) = q1m;
++            return t64.template bit_cast_view<uint32_t>();
++        } else {
++            simd<uint32_t, NR * W> t;
++            auto row = [&](auto rc) SYCL_ESIMD_FUNCTION {
++                constexpr int r = decltype(rc)::value;
++                t.template select<W, 1>(r * W) = g.template select<W, NR>(r);
++            };
++            static_for<0, NR>::run(row);
++            return t;
++        }
++    }
++
++    template <int NR, int W>
++    ESIMD_INLINE simd<uint32_t, NR * W> gather_unaligned_n(simd<uint32_t, NR> o) const {
++        const simd<uint32_t, NR> oa = o & ~3u;
++        const simd<uint32_t, NR> sh = (o & 2u) << 3;
++        const simd<uint32_t, NR> hm = 0u - (sh >> 4);
++        simd<uint32_t, NR * W>   lo = gather_runs_n<NR, W>(oa);
++        const simd<uint32_t, NR> tail = gather<uint32_t, NR>((const uint32_t *) x, oa + ((4u * W) & hm));
++        simd<uint32_t, NR * W>   g;
++        auto shift = [&](auto vc) SYCL_ESIMD_FUNCTION {
++            constexpr int         v = decltype(vc)::value;
++            simd<uint32_t, NR> a = lo.template select<NR, 1>(v * NR);
++            simd<uint32_t, NR> b;
++            if constexpr (v + 1 < W) {
++                b = lo.template select<NR, 1>((v + 1) * NR);
++            } else {
++                b = tail;
++            }
++            g.template select<NR, 1>(v * NR) = (a >> sh) | ((b << 16) & hm);
++        };
++        static_for<0, W>::run(shift);
++        return g;
++    }
++
+     // W dwords of each of the MR rows from byte `inner` (a multiple of 4) of field f of block ib, as
+     // [row][W]. SoA with 2D block loads (HW::block_2d): one message over the stream. Otherwise the rows' dwords
+-    // are gathered, as [W][row], at offsets rounded down to a dword (every field starts on an even
+-    // byte; the SoA streams are dword aligned), shifted by 16 bits where an AoS row's block starts on
+-    // 2 mod 4, and transposed with strided reads.
++    // are gathered in concurrent 16-row halves (for MR == 32), shifted if unaligned, and butterfly-transposed.
+     template <int W> ESIMD_INLINE simd<uint32_t, MR * W> rows(const field & f, const int ib, const int inner) const {
+         if constexpr (HW::block_2d) {
+             if (!aos) {
+@@ -149,43 +229,31 @@ template <int MR, typename HW> struct slice {
+                                                          M - 1, pitch - 1, (ib * f.size + f.off + inner) / 4, m0);
+             }
+         }
+-        const simd<uint32_t, MR> o = at(f, ib, inner);
+-        simd<uint32_t, MR * W>   g;
+-        if (dword_aligned(f, inner)) {
+-            g = gather_runs<W>(o);
+-        } else {
+-            // per row: sh is 16 where the run starts on 2 mod 4, else 0; hm keeps the next dword's low
+-            // half only where it is needed
+-            const simd<uint32_t, MR> oa = o & ~3u;
+-            const simd<uint32_t, MR> sh = (o & 2u) << 3;
+-            const simd<uint32_t, MR> hm = 0u - (sh >> 4);
+-            simd<uint32_t, MR * W>   lo = gather_runs<W>(oa);
+-            // the dword after the run holds its last 2 bytes where a row needs it; a row that does not
+-            // reads its first dword again rather than past the field
+-            const simd<uint32_t, MR> tail = gather<uint32_t, MR>((const uint32_t *) x, oa + ((4u * W) & hm));
+-            auto shift = [&](auto vc) SYCL_ESIMD_FUNCTION {
+-                constexpr int         v = decltype(vc)::value;
+-                simd<uint32_t, MR> a = lo.template select<MR, 1>(v * MR);
+-                simd<uint32_t, MR> b;
+-                if constexpr (v + 1 < W) {
+-                    b = lo.template select<MR, 1>((v + 1) * MR);
+-                } else {
+-                    b = tail;
+-                }
+-                g.template select<MR, 1>(v * MR) = (a >> sh) | ((b << 16) & hm);
+-            };
+-            static_for<0, W>::run(shift);
+-        }
+-        if constexpr (W == 1) {
+-            return g;
+-        } else {
++        simd<uint32_t, MR> o = at(f, ib, inner);
++        if constexpr (MR == 32 && W > 1) {
++            simd<uint32_t, 16> o0 = o.template select<16, 1>(0);
++            simd<uint32_t, 16> o1 = o.template select<16, 1>(16);
++            simd<uint32_t, 16 * W>   g0, g1;
++            if (dword_aligned(f, inner)) {
++                // Issue both 16-row gathers into distinct vectors so both UGM messages fly concurrently
++                g0 = gather_runs_n<16, W>(o0);
++                g1 = gather_runs_n<16, W>(o1);
++            } else {
++                g0 = gather_unaligned_n<16, W>(o0);
++                g1 = gather_unaligned_n<16, W>(o1);
++            }
+             simd<uint32_t, MR * W> t;
+-            auto row = [&](auto rc) SYCL_ESIMD_FUNCTION {
+-                constexpr int r = decltype(rc)::value;
+-                t.template select<W, 1>(r * W) = g.template select<W, MR>(r);
+-            };
+-            static_for<0, MR>::run(row);
++            t.template select<16 * W, 1>(0)      = transpose_wxn<16, W>(g0);
++            t.template select<16 * W, 1>(16 * W) = transpose_wxn<16, W>(g1);
+             return t;
++        } else {
++            simd<uint32_t, MR * W> g;
++            if (dword_aligned(f, inner)) {
++                g = gather_runs_n<MR, W>(o);
++            } else {
++                g = gather_unaligned_n<MR, W>(o);
++            }
++            return transpose_wxn<MR, W>(g);
+         }
+     }
+ };
+@@ -311,27 +379,79 @@ template <typename F, typename T, typename A, int NT, int KS, bool A_FIRST> stru
+                 av[g]           = decoded<g>(r, all);
+             };
+             grouped_gemm_esimd::static_for<0, RG>::run(dec);
+-            auto col_tile = [&](auto ntc) SYCL_ESIMD_FUNCTION {
+-                constexpr int           nt = decltype(ntc)::value;
+-                simd<uint32_t, 16 * NW> bn;
+-                if constexpr (nt + 1 < NT) {
+-                    bn = load_b(bp, bw, K, b0, kb, nt + 1);
+-                }
++            if constexpr (NT >= 2 && NT % 2 == 0) {
++                simd<uint32_t, 16 * NW> b0_tile = b;
++                simd<uint32_t, 16 * NW> b1_tile = load_b(bp, bw, K, b0, kb, 1);
++                auto col_pair = [&](auto pc) SYCL_ESIMD_FUNCTION {
++                    constexpr int nt0 = 2 * decltype(pc)::value;
++                    constexpr int nt1 = nt0 + 1;
++                    // Run h=0 across both tiles (2*RG independent DPAS), then h=1 across both tiles
++                    // to eliminate back-to-back accumulator RAW stalls at zero extra B-tile registers.
++                    {
++                        simd<uint32_t, 8 * NW> bh0_32 = b0_tile.template select<8 * NW, 1>(0);
++                        simd<T, 16 * NW>       bh0    = bh0_32.template bit_cast_view<T>();
++                        auto                   rg0    = [&](auto gc) SYCL_ESIMD_FUNCTION {
++                            constexpr int g = decltype(gc)::value;
++                            acc[g][nt0] = xmx::dpas<8, RC, float, float>(acc[g][nt0], bh0, operand<g>(0, av[g], plain_a));
++                        };
++                        grouped_gemm_esimd::static_for<0, RG>::run(rg0);
++
++                        simd<uint32_t, 8 * NW> bh1_32 = b1_tile.template select<8 * NW, 1>(0);
++                        simd<T, 16 * NW>       bh1    = bh1_32.template bit_cast_view<T>();
++                        auto                   rg1    = [&](auto gc) SYCL_ESIMD_FUNCTION {
++                            constexpr int g = decltype(gc)::value;
++                            acc[g][nt1] = xmx::dpas<8, RC, float, float>(acc[g][nt1], bh1, operand<g>(0, av[g], plain_a));
++                        };
++                        grouped_gemm_esimd::static_for<0, RG>::run(rg1);
++                    }
++                    {
++                        simd<uint32_t, 8 * NW> bh0_32 = b0_tile.template select<8 * NW, 1>(8 * NW);
++                        simd<T, 16 * NW>       bh0    = bh0_32.template bit_cast_view<T>();
++                        auto                   rg0    = [&](auto gc) SYCL_ESIMD_FUNCTION {
++                            constexpr int g = decltype(gc)::value;
++                            acc[g][nt0] = xmx::dpas<8, RC, float, float>(acc[g][nt0], bh0, operand<g>(1, av[g], plain_a));
++                        };
++                        grouped_gemm_esimd::static_for<0, RG>::run(rg0);
++                        if constexpr (nt0 + 2 < NT) {
++                            b0_tile = load_b(bp, bw, K, b0, kb, nt0 + 2);
++                        }
++
++                        simd<uint32_t, 8 * NW> bh1_32 = b1_tile.template select<8 * NW, 1>(8 * NW);
++                        simd<T, 16 * NW>       bh1    = bh1_32.template bit_cast_view<T>();
++                        auto                   rg1    = [&](auto gc) SYCL_ESIMD_FUNCTION {
++                            constexpr int g = decltype(gc)::value;
++                            acc[g][nt1] = xmx::dpas<8, RC, float, float>(acc[g][nt1], bh1, operand<g>(1, av[g], plain_a));
++                        };
++                        grouped_gemm_esimd::static_for<0, RG>::run(rg1);
++                        if constexpr (nt1 + 2 < NT) {
++                            b1_tile = load_b(bp, bw, K, b0, kb, nt1 + 2);
++                        }
++                    }
++                };
++                grouped_gemm_esimd::static_for<0, NT / 2>::run(col_pair);
++            } else {
++                auto col_tile = [&](auto ntc) SYCL_ESIMD_FUNCTION {
++                    constexpr int           nt = decltype(ntc)::value;
++                    simd<uint32_t, 16 * NW> bn;
++                    if constexpr (nt + 1 < NT) {
++                        bn = load_b(bp, bw, K, b0, kb, nt + 1);
++                    }
+ #pragma unroll
+-                for (int h = 0; h < 2; ++h) {
+-                    simd<uint32_t, 8 * NW> bh32 = b.template select<8 * NW, 1>(h * 8 * NW);
+-                    simd<T, 16 * NW>       bh   = bh32.template bit_cast_view<T>();
+-                    auto                   rg   = [&](auto gc) SYCL_ESIMD_FUNCTION {
+-                        constexpr int g = decltype(gc)::value;
+-                        acc[g][nt] = xmx::dpas<8, RC, float, float>(acc[g][nt], bh, operand<g>(h, av[g], plain_a));
+-                    };
+-                    grouped_gemm_esimd::static_for<0, RG>::run(rg);
+-                }
+-                if constexpr (nt + 1 < NT) {
+-                    b = bn;
+-                }
+-            };
+-            grouped_gemm_esimd::static_for<0, NT>::run(col_tile);
++                    for (int h = 0; h < 2; ++h) {
++                        simd<uint32_t, 8 * NW> bh32 = b.template select<8 * NW, 1>(h * 8 * NW);
++                        simd<T, 16 * NW>       bh   = bh32.template bit_cast_view<T>();
++                        auto                   rg   = [&](auto gc) SYCL_ESIMD_FUNCTION {
++                            constexpr int g = decltype(gc)::value;
++                            acc[g][nt] = xmx::dpas<8, RC, float, float>(acc[g][nt], bh, operand<g>(h, av[g], plain_a));
++                        };
++                        grouped_gemm_esimd::static_for<0, RG>::run(rg);
++                    }
++                    if constexpr (nt + 1 < NT) {
++                        b = bn;
++                    }
++                };
++                grouped_gemm_esimd::static_for<0, NT>::run(col_tile);
++            }
+         } else {
+             simd<uint32_t, 16 * NW> b[NT];  // [16 k pairs][NW columns] each
+             if constexpr (A::L2D) {
+diff --git a/ggml/src/ggml-sycl/im2col.cpp b/ggml/src/ggml-sycl/im2col.cpp
+index e666167..cacedee 100644
+--- a/ggml/src/ggml-sycl/im2col.cpp
++++ b/ggml/src/ggml-sycl/im2col.cpp
+@@ -75,6 +75,46 @@ static void im2col_sycl(const float *   x,
+                         int             d0,
+                         int             d1,
+                         dpct::queue_ptr stream) {
++    if (IC == 1 && KH == 1 && OH == 1 && KW == 4 && s0 == 1 && d0 == 1 && OW > 0 && N > 0) {
++        constexpr int64_t WG = 256;
++        const int64_t g_ow = ((OW + WG - 1) / WG) * WG;
++        const bool dst_f32_aligned = std::is_same_v<T, float> && (((uintptr_t) dst % 16) == 0);
++        stream->parallel_for(
++            sycl::nd_range<2>(sycl::range<2>((size_t) N, (size_t) g_ow), sycl::range<2>(1, (size_t) WG)),
++            [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
++                const int64_t in  = (int64_t) item.get_global_id(0);
++                const int64_t iow = (int64_t) item.get_global_id(1);
++                if (iow >= OW) {
++                    return;
++                }
++                const float * x_row = x + in * IH_IW;
++                const int64_t base  = iow - p0;
++                float v0, v1, v2, v3;
++                if (base >= 0 && base + 3 < IW) {
++                    v0 = x_row[base + 0];
++                    v1 = x_row[base + 1];
++                    v2 = x_row[base + 2];
++                    v3 = x_row[base + 3];
++                } else {
++                    v0 = (base + 0 >= 0 && base + 0 < IW) ? x_row[base + 0] : 0.0f;
++                    v1 = (base + 1 >= 0 && base + 1 < IW) ? x_row[base + 1] : 0.0f;
++                    v2 = (base + 2 >= 0 && base + 2 < IW) ? x_row[base + 2] : 0.0f;
++                    v3 = (base + 3 >= 0 && base + 3 < IW) ? x_row[base + 3] : 0.0f;
++                }
++                T * d_ptr = dst + (in * OW + iow) * 4;
++                if constexpr (std::is_same_v<T, float>) {
++                    if (dst_f32_aligned) {
++                        *reinterpret_cast<sycl::float4 *>(d_ptr) = sycl::float4(v0, v1, v2, v3);
++                    } else {
++                        d_ptr[0] = v0; d_ptr[1] = v1; d_ptr[2] = v2; d_ptr[3] = v3;
++                    }
++                } else {
++                    d_ptr[0] = (T) v0; d_ptr[1] = (T) v1; d_ptr[2] = (T) v2; d_ptr[3] = (T) v3;
++                }
++            });
++        return;
++    }
++
+     const int64_t IC_KH_KW = IC * KH * KW;
+     const int64_t num_blocks = (IC_KH_KW + SYCL_IM2COL_BLOCK_SIZE - 1) / SYCL_IM2COL_BLOCK_SIZE;
+     const int64_t N_OH = N * OH;
+diff --git a/ggml/src/ggml-sycl/norm.cpp b/ggml/src/ggml-sycl/norm.cpp
+index 0cb30aa..4570ee2 100644
+--- a/ggml/src/ggml-sycl/norm.cpp
++++ b/ggml/src/ggml-sycl/norm.cpp
+@@ -486,6 +486,67 @@ static void rms_norm_scale_f32_sycl(const float* x, float* dst, const int ncols,
+     }
+ }
+ 
++template <int WG, int VPT>
++static void rms_norm_mul_f32_cached_kernel(
++        const float * x, const float * mul, float * dst, const int ncols,
++        const int64_t src_stride_row, const int64_t src_stride_channel, const int64_t src_stride_sample,
++        const int64_t dst_stride_row, const int64_t dst_stride_channel, const int64_t dst_stride_sample,
++        const int64_t mul_stride_row, const int64_t mul_stride_channel, const int64_t mul_stride_sample,
++        const int mul_nrows, const int mul_nchannels, const int mul_nsamples,
++        const float eps, const sycl::nd_item<3> & item, float * s_sum) {
++    const int sample  = item.get_group(0);
++    const int channel = item.get_group(1);
++    const int row     = item.get_group(2);
++    const int tid     = item.get_local_id(2);
++    const int n4      = ncols / 4;
++
++    const float * xr = x   + sample * src_stride_sample + channel * src_stride_channel + row * src_stride_row;
++    float *       dr = dst + sample * dst_stride_sample + channel * dst_stride_channel + row * dst_stride_row;
++    const int     mr = row     % mul_nrows;
++    const int     mc = channel % mul_nchannels;
++    const int     ms = sample  % mul_nsamples;
++    const float * mptr = mul + ms * mul_stride_sample + mc * mul_stride_channel + mr * mul_stride_row;
++
++    const sycl::float4 * x4 = reinterpret_cast<const sycl::float4 *>(xr);
++    const sycl::float4 * m4 = reinterpret_cast<const sycl::float4 *>(mptr);
++    sycl::float4 *       d4 = reinterpret_cast<sycl::float4 *>(dr);
++
++    sycl::float4 cached[VPT];
++    float        sum = 0.0f;
++#pragma unroll
++    for (int k = 0; k < VPT; ++k) {
++        const int idx = tid + k * WG;
++        if (idx < n4) {
++            const sycl::float4 v = x4[idx];
++            cached[k]            = v;
++            sum += sycl::dot(v, v);
++        }
++    }
++
++    auto sg = item.get_sub_group();
++    sum     = sycl::reduce_over_group(sg, sum, sycl::plus<float>());
++    constexpr int NSG = WG / 16;
++    if constexpr (NSG > 1) {
++        const int sg_id = sg.get_group_linear_id();
++        const int lane  = sg.get_local_linear_id();
++        if (lane == 0) {
++            s_sum[sg_id] = sum;
++        }
++        item.barrier(sycl::access::fence_space::local_space);
++        float v = (lane < NSG) ? s_sum[lane] : 0.0f;
++        sum     = sycl::reduce_over_group(sg, v, sycl::plus<float>());
++    }
++
++    const float scale = sycl::rsqrt(sum / (float) ncols + eps);
++#pragma unroll
++    for (int k = 0; k < VPT; ++k) {
++        const int idx = tid + k * WG;
++        if (idx < n4) {
++            d4[idx] = scale * cached[k] * m4[idx];
++        }
++    }
++}
++
+ static void rms_norm_mul_f32_sycl(const float* x, const float* mul, float* dst, const int ncols, const int nrows,
+         const int nchannels, const int nsamples,
+         const int64_t src_stride_col, const int64_t src_stride_row, const int64_t src_stride_channel, const int64_t src_stride_sample,
+@@ -494,6 +555,47 @@ static void rms_norm_mul_f32_sycl(const float* x, const float* mul, float* dst,
+         const int mul_nrows, const int mul_nchannels, const int mul_nsamples,
+         const float eps, queue_ptr stream, int device) {
+     const sycl::range<3> global_dims(nsamples, nchannels, nrows);
++    const bool fast_contig =
++        src_stride_col == 1 && dst_stride_col == 1 && (ncols % 4 == 0) &&
++        ((uintptr_t) x % 16 == 0) && ((uintptr_t) dst % 16 == 0) && ((uintptr_t) mul % 16 == 0) &&
++        (src_stride_row % 4 == 0) && (src_stride_channel % 4 == 0) && (src_stride_sample % 4 == 0) &&
++        (dst_stride_row % 4 == 0) && (dst_stride_channel % 4 == 0) && (dst_stride_sample % 4 == 0) &&
++        (mul_stride_row % 4 == 0) && (mul_stride_channel % 4 == 0) && (mul_stride_sample % 4 == 0);
++    // ncols <= 4096 -> at most 16384 elements -> 4096 float4 a row (the cached single-pass path)
++    if (fast_contig && ncols >= 1024 && ncols <= 4096) {
++        constexpr int WG = 256;
++        const sycl::range<3> block_dims(1, 1, WG);
++        if (ncols <= 2048) {
++            stream->submit([&](sycl::handler & cgh) {
++                sycl::local_accessor<float, 1> s_sum(sycl::range<1>(WG / 16), cgh);
++                cgh.parallel_for(
++                    sycl::nd_range<3>(global_dims * block_dims, block_dims),
++                    [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(16)]] {
++                        rms_norm_mul_f32_cached_kernel<WG, 2>(
++                            x, mul, dst, ncols,
++                            src_stride_row, src_stride_channel, src_stride_sample,
++                            dst_stride_row, dst_stride_channel, dst_stride_sample,
++                            mul_stride_row, mul_stride_channel, mul_stride_sample,
++                            mul_nrows, mul_nchannels, mul_nsamples, eps, item, get_pointer(s_sum));
++                    });
++            });
++        } else {
++            stream->submit([&](sycl::handler & cgh) {
++                sycl::local_accessor<float, 1> s_sum(sycl::range<1>(WG / 16), cgh);
++                cgh.parallel_for(
++                    sycl::nd_range<3>(global_dims * block_dims, block_dims),
++                    [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(16)]] {
++                        rms_norm_mul_f32_cached_kernel<WG, 4>(
++                            x, mul, dst, ncols,
++                            src_stride_row, src_stride_channel, src_stride_sample,
++                            dst_stride_row, dst_stride_channel, dst_stride_sample,
++                            mul_stride_row, mul_stride_channel, mul_stride_sample,
++                            mul_nrows, mul_nchannels, mul_nsamples, eps, item, get_pointer(s_sum));
++                    });
++            });
++        }
++        return;
++    }
+     if (ncols < 1024) {
+         const sycl::range<3> block_dims(1, 1, WARP_SIZE);
+         stream->submit([&](sycl::handler& cgh) {

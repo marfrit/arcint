@@ -1,0 +1,191 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Subject: [PATCH] sycl: 0789 - support F16 weights in-register for GGML_OP_LOOP_CONTROL
+
+Origin: arcint
+Author: Markus Fritsche
+
+Neutrino-2 FV51 stores its LOOP_CONTROL projection weights (down, gain, forget)
+as F16 rather than F32. Previously ggml_backend_sycl_device_supports_op refused
+F16 weights with reason=weights-f16, placing every LOOP_CONTROL node on CPU and
+splitting Neutrino-2 into 193 graph partitions per step.
+
+Template loop_control_kernel<WeightT> over float and sycl::half and extend the
+coalesced small-T path (1 <= nt <= 8) to load packed sycl::half4 weights and
+convert to float4 in-register (zero conversion pass, zero extra VRAM traffic,
+zero private-VRAM spills via xe2-isa-lint on both bmg-g21 and bmg-g31).
+
+Measured on B70 (Neutrino-2 FV51):
+- Graph splits: 193 -> 1 prompt / 1 token (0 downgrade keys, 0 CPU placements)
+- Plain decode: 10.6 -> 27.6 t/s (2.60x)
+- LOOP_CONTROL device time: 1.40 ms/verify (1.7% of step, Fusionator trace)
+- 0 xe faults.
+
+Co-Authored-By: Antigravity <noreply@example.invalid>
+---
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp	2027-01-02 17:23:42.357800883 +0100
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp	2027-01-02 16:49:12.256714231 +0100
+@@ -10688,8 +10688,8 @@
+                 ggml_sycl_downgrade("op=LOOP_CONTROL path=cpu reason=dst-layout");
+                 return false;
+             }
+-            if (op->src[2]->type != GGML_TYPE_F32) {
+-                ggml_sycl_downgrade("op=LOOP_CONTROL path=cpu reason=weights-f16");
++            if (op->src[2]->type != GGML_TYPE_F32 && op->src[2]->type != GGML_TYPE_F16) {
++                ggml_sycl_downgrade("op=LOOP_CONTROL path=cpu reason=weights-type");
+                 return false;
+             }
+             if (op->src[0]->ne[0] > 256*9) {
+--- a/ggml/src/ggml-sycl/inkling2-ops.cpp	2027-01-02 17:23:42.320800804 +0100
++++ b/ggml/src/ggml-sycl/inkling2-ops.cpp	2027-01-02 16:51:46.035874732 +0100
+@@ -309,6 +309,7 @@
+ 
+ #define SYCL_LOOP_CONTROL_EL 9   // n_embd <= 256 * 9
+ 
++template <typename WeightT>
+ static void loop_control_kernel(
+         const char * cur, const int64_t nbc1,
+         const char * msg, const int64_t nbm1,
+@@ -370,14 +371,14 @@
+     float * part_b = part_a + nsg * rank;            // [nsg][rank]
+     float * gst    = part_b + nsg * rank;            // [rank]
+     for (int rr = 0; rr < rank; ++rr) {
+-        const float * wa = (const float *) (down + (int64_t) rr * nbw1);
+-        const float * wb = wa + ne0;
++        const WeightT * wa = (const WeightT *) (down + (int64_t) rr * nbw1);
++        const WeightT * wb = wa + ne0;
+         float a = 0.0f, b = 0.0f;
+ #pragma unroll
+         for (int i = 0; i < SYCL_LOOP_CONTROL_EL; ++i) {
+             if (i < el) {
+-                a += wa[lane + i * 256] * xc[i];
+-                b += wb[lane + i * 256] * xm[i];
++                a += static_cast<float>(wa[lane + i * 256]) * xc[i];
++                b += static_cast<float>(wb[lane + i * 256]) * xm[i];
+             }
+         }
+         a = sycl::reduce_over_group(item.get_sub_group(), a, sycl::plus<float>());
+@@ -403,13 +404,13 @@
+     for (int i = 0; i < SYCL_LOOP_CONTROL_EL; ++i) {
+         if (i < el) {
+             const int d = lane + i * 256;
+-            const float * wg = (const float *) (gain   + (int64_t) d * nbg1);
+-            const float * wf = (const float *) (forget + (int64_t) d * nbf1);
++            const WeightT * wg = (const WeightT *) (gain   + (int64_t) d * nbg1);
++            const WeightT * wf = (const WeightT *) (forget + (int64_t) d * nbf1);
+             float ag = 0.0f, af = 0.0f;
+             for (int r = 0; r < rank; ++r) {
+                 const float gv = gst[r];
+-                ag += wg[r] * gv;
+-                af += wf[r] * gv;
++                ag += static_cast<float>(wg[r]) * gv;
++                af += static_cast<float>(wf[r]) * gv;
+             }
+             const float tg = sycl::tanh(ag);
+             const float tf = sycl::tanh(af);
+@@ -1025,7 +1026,7 @@
+ 
+     // the kernel is the f32 one; the f16 weights are converted in the host-side copy path
+     // (ggml_loop_control_refuse admits f32 or f16 weights, all three of one type)
+-    GGML_ASSERT(down->type == GGML_TYPE_F32 && gain->type == GGML_TYPE_F32 && forget->type == GGML_TYPE_F32);
++    GGML_ASSERT((down->type == GGML_TYPE_F32 && gain->type == GGML_TYPE_F32 && forget->type == GGML_TYPE_F32) || (down->type == GGML_TYPE_F16 && gain->type == GGML_TYPE_F16 && forget->type == GGML_TYPE_F16));
+ 
+     const int ne0  = (int) cur->ne[0];
+     const int nt   = (int) cur->ne[1];
+@@ -1053,7 +1054,8 @@
+ 
+     // 0756: the prefill arm — at nt >= GGML_SYCL_LOOP_CONTROL_GEMM_MIN_NT the op runs as four
+     // oneDNN BLAS GEMMs around the norm/combine/epilogue kernels (see the section comment).
+-    if (g_ggml_sycl_loop_control_gemm != 0 && nt >= GGML_SYCL_LOOP_CONTROL_GEMM_MIN_NT) {
++    const bool w_f16 = (down->type == GGML_TYPE_F16);
++    if (!w_f16 && g_ggml_sycl_loop_control_gemm != 0 && nt >= GGML_SYCL_LOOP_CONTROL_GEMM_MIN_NT) {
+         ggml_sycl_pool_alloc<float> sc_sm(ctx.pool(), (size_t) 2 * nt);
+         ggml_sycl_pool_alloc<float> y   (ctx.pool(), (size_t) 2 * rank * nt);
+         ggml_sycl_pool_alloc<float> agb (ctx.pool(), (size_t) ne0 * nt);
+@@ -1145,13 +1147,14 @@
+ 
+     // Coalesced high-occupancy small-nt arm (1 <= nt <= 8, covers decode nt=1 & DSpark verify nt=3..4):
+     // Reads down/gain/forget ONCE across all nt tokens with 64 WGs (down) + ne0/8 WGs (up, 16-lane float4 over rank=64).
++    const size_t w_align = w_f16 ? 8u : 16u;
+     const bool lc_small_ok = (nt >= 1 && nt <= 8) && (rank == 64) && (WARP_SIZE == 16) &&
+                              (ne0 % 4 == 0) &&
+                              ((uintptr_t) cur_d % 16 == 0) && ((uintptr_t) msg_d % 16 == 0) &&
+-                             ((uintptr_t) down_d % 16 == 0) && ((uintptr_t) gain_d % 16 == 0) &&
+-                             ((uintptr_t) forget_d % 16 == 0) && ((uintptr_t) dst_d % 16 == 0) &&
+-                             (nbc1 % 16 == 0) && (nbm1 % 16 == 0) && (nbw1 % 16 == 0) &&
+-                             (nbg1 % 16 == 0) && (nbf1 % 16 == 0) && (nbd1 % 16 == 0);
++                             ((uintptr_t) down_d % w_align == 0) && ((uintptr_t) gain_d % w_align == 0) &&
++                             ((uintptr_t) forget_d % w_align == 0) && ((uintptr_t) dst_d % 16 == 0) &&
++                             (nbc1 % 16 == 0) && (nbm1 % 16 == 0) && ((size_t) nbw1 % w_align == 0) &&
++                             ((size_t) nbg1 % w_align == 0) && ((size_t) nbf1 % w_align == 0) && (nbd1 % 16 == 0);
+     if (lc_small_ok) {
+         ggml_sycl_pool_alloc<float> sc_sm_buf(ctx.pool(), (size_t) 2 * nt);
+         ggml_sycl_pool_alloc<float> gst_buf  (ctx.pool(), (size_t) rank * nt);
+@@ -1183,14 +1186,18 @@
+                 const int  sl   = lane % 16;
+                 float *    red  = get_pointer(red_acc);
+ 
+-                const sycl::float4 * wa4 = reinterpret_cast<const sycl::float4 *>(down_d + (int64_t) r * nbw1);
+-                const sycl::float4 * wb4 = reinterpret_cast<const sycl::float4 *>(down_d + (int64_t) r * nbw1 + (int64_t) ne0 * sizeof(float));
++                const char * wa_row = down_d + (int64_t) r * nbw1;
++                const char * wb_row = wa_row + (int64_t) ne0 * (w_f16 ? (int64_t) sizeof(sycl::half) : (int64_t) sizeof(float));
+ 
+                 float a[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+                 float b[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+                 for (int idx = lane; idx < n4; idx += WG) {
+-                    const sycl::float4 va = wa4[idx];
+-                    const sycl::float4 vb = wb4[idx];
++                    const sycl::float4 va = w_f16
++                        ? reinterpret_cast<const sycl::half4 *>(wa_row)[idx].convert<float>()
++                        : reinterpret_cast<const sycl::float4 *>(wa_row)[idx];
++                    const sycl::float4 vb = w_f16
++                        ? reinterpret_cast<const sycl::half4 *>(wb_row)[idx].convert<float>()
++                        : reinterpret_cast<const sycl::float4 *>(wb_row)[idx];
+                     for (int t = 0; t < nt; ++t) {
+                         const sycl::float4 vc = reinterpret_cast<const sycl::float4 *>(cur_d + (int64_t) t * nbc1)[idx];
+                         const sycl::float4 vm = reinterpret_cast<const sycl::float4 *>(msg_d + (int64_t) t * nbm1)[idx];
+@@ -1236,8 +1243,12 @@
+                     if (d >= ne0) {
+                         return;
+                     }
+-                    const sycl::float4 wg4 = reinterpret_cast<const sycl::float4 *>(gain_d   + (int64_t) d * nbg1)[sl];
+-                    const sycl::float4 wf4 = reinterpret_cast<const sycl::float4 *>(forget_d + (int64_t) d * nbf1)[sl];
++                    const sycl::float4 wg4 = w_f16
++                        ? reinterpret_cast<const sycl::half4 *>(gain_d   + (int64_t) d * nbg1)[sl].convert<float>()
++                        : reinterpret_cast<const sycl::float4 *>(gain_d   + (int64_t) d * nbg1)[sl];
++                    const sycl::float4 wf4 = w_f16
++                        ? reinterpret_cast<const sycl::half4 *>(forget_d + (int64_t) d * nbf1)[sl].convert<float>()
++                        : reinterpret_cast<const sycl::float4 *>(forget_d + (int64_t) d * nbf1)[sl];
+                     for (int t = 0; t < nt; ++t) {
+                         const sycl::float4 gv4 = reinterpret_cast<const sycl::float4 *>(gst_p + t * 64)[sl];
+                         const float ag = sycl::reduce_over_group(sg_g, sycl::dot(wg4, gv4), sycl::plus<float>());
+@@ -1259,13 +1270,23 @@
+         sycl::local_accessor<float, 1> red_acc(sycl::range<1>(local_floats), cgh);
+         cgh.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) nt) * 256, sycl::range<1>(256)),
+                          [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+-                             loop_control_kernel(cur_d, nbc1,
+-                                                 msg_d, nbm1,
+-                                                 down_d, nbw1,
+-                                                 gain_d, nbg1,
+-                                                 forget_d, nbf1,
+-                                                 dst_d, nbd1,
+-                                                 ne0, nt, rank, eps, get_pointer(red_acc), item);
++                             if (w_f16) {
++                                 loop_control_kernel<sycl::half>(cur_d, nbc1,
++                                                                 msg_d, nbm1,
++                                                                 down_d, nbw1,
++                                                                 gain_d, nbg1,
++                                                                 forget_d, nbf1,
++                                                                 dst_d, nbd1,
++                                                                 ne0, nt, rank, eps, get_pointer(red_acc), item);
++                             } else {
++                                 loop_control_kernel<float>(cur_d, nbc1,
++                                                            msg_d, nbm1,
++                                                            down_d, nbw1,
++                                                            gain_d, nbg1,
++                                                            forget_d, nbf1,
++                                                            dst_d, nbd1,
++                                                            ne0, nt, rank, eps, get_pointer(red_acc), item);
++                             }
+                          });
+     });
+ }

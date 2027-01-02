@@ -1,0 +1,587 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sun, 27 Dec 2026 10:35:00 +0100
+Subject: [PATCH] sycl: 0704 - Xe2 INT8 DPAS (s8xs8) dense Q4_K ESIMD prefill GEMM
+
+Add an Xe2-only ESIMD INT8 DPAS (s8 x s8 -> int32) dense Q4_K prefill
+GEMM in ggml/src/ggml-sycl/dense-gemm-i8-xe2.cpp, porting the algorithm
+of arcint's OpenCL kernel_mul_mm_kq2d_q4_K_i8 onto Intel Xe2 XMX (2x
+hardware TOPS over FP16 DPAS):
+
+- Zero-transpose coalesced per-256 activation quantizer (quant_i8_256)
+  writing row-major [N][K] int8 activations, per-32 half sums, and
+  per-256 float scales.
+- 16 weight rows x 32 tokens per ESIMD thread (64 accumulator GRFs, 0
+  bytes register spill), with lsc_load_2d<Transposed=true> hardware-
+  transposing reordered Q4_K weights directly into VNNI-4 B operands
+  and double-buffered 1-sub-block-ahead activation & weight loads.
+- Centered Q4_K nibbles (q - 8 in [-8..+7]) keep |idot| <= 32,512 in
+  signed int16_t for 1-cycle int16 x int16 -> int32 sub-block scale
+  accumulation and fold (8*D*sc - DM*mn) * S_sb via one FP16 DPAS per
+  256-block.
+- Work-group layout places weight row blocks on dim 0 (outer) and token
+  tiles on dim 1 (inner) so concurrent token tiles reuse the 94 MB FFN
+  weight rows in L2 cache (WG=16 threads sharing L1 activations,
+  KSYNC=32).
+- Controlled by GGML_SYCL_DENSE_I8_DPAS (default 1),
+  GGML_SYCL_DENSE_I8_MAX_COLS (default 1024), and
+  GGML_SYCL_DENSE_I8_MIN_WEIGHTS (default 4M); tags ggml-ftrace as
+  sycl_mm_dense_i8_dpas.
+
+Verified on Arc Pro B60 (8086:e211, measured-here 2026-12-27):
+- test-backend-ops MUL_MAT type_a=q4_K (MIN_WEIGHTS=0): 155/155 PASS.
+- Cydonia 24B Q4_K_M (q8_0 KV, 98,304 ctx, warmed):
+  pp693  1,195.9 t/s (vs OpenCL 1,183.7, +1.0%)
+  pp4279 1,257.9 t/s (vs OpenCL 1,162.2, +8.2%)
+  pp16k  1,027.3 t/s (vs OpenCL   884.9, +16.1%)
+  decode 28.1 / 25.9 / 20.9 t/s (vs OpenCL 24.8 / 22.9 / 18.5, +13%).
+
+Co-Authored-By: Antigravity <noreply@google.com>
+---
+ ggml/src/ggml-sycl/common.hpp            |   3 +
+ ggml/src/ggml-sycl/dense-gemm-i8-xe2.cpp | 435 +++++++++++++++++++++++++++++++
+ ggml/src/ggml-sycl/dense-gemm-i8.hpp     |  17 ++
+ ggml/src/ggml-sycl/ggml-sycl.cpp         |  25 ++
+ 4 files changed, 480 insertions(+)
+
+diff --git a/ggml/src/ggml-sycl/common.hpp b/ggml/src/ggml-sycl/common.hpp
+index 482c7fa..6e6a0f6 100644
+--- a/ggml/src/ggml-sycl/common.hpp
++++ b/ggml/src/ggml-sycl/common.hpp
+@@ -78,6 +78,9 @@ extern int g_ggml_sycl_dense_esimd_max_cols;
+ extern int64_t g_ggml_sycl_dense_esimd_min_weights;
+ extern int g_ggml_sycl_dense_esimd_gm;
+ extern int g_ggml_sycl_dense_esimd_kranges;
++extern int g_ggml_sycl_dense_i8_dpas;
++extern int g_ggml_sycl_dense_i8_max_cols;
++extern int64_t g_ggml_sycl_dense_i8_min_weights;
+ extern int g_ggml_sycl_mmvq_wide;
+ extern int g_ggml_sycl_enable_xmx_esimd;
+ extern int g_ggml_sycl_xmx_max_cols;
+diff --git a/ggml/src/ggml-sycl/dense-gemm-i8-xe2.cpp b/ggml/src/ggml-sycl/dense-gemm-i8-xe2.cpp
+new file mode 100644
+index 0000000..5b134f8
+--- /dev/null
++++ b/ggml/src/ggml-sycl/dense-gemm-i8-xe2.cpp
+@@ -0,0 +1,435 @@
++#include "dense-gemm-i8.hpp"
++
++#include "fused-gemm-esimd.hpp"
++#include "grouped-gemm-core.hpp"
++
++#include <sycl/ext/intel/esimd.hpp>
++#include <sycl/ext/intel/esimd/xmx/dpas.hpp>
++#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
++
++#include <algorithm>
++#include <climits>
++#include <cstdint>
++#include <mutex>
++#include <unordered_map>
++
++#if defined(GGML_SYCL_SUPPORT_XMX) && (!defined(GGML_SYCL_XMX_AOT_SG) || GGML_SYCL_XMX_AOT_SG == 16)
++
++namespace {
++
++namespace syclexp = sycl::ext::oneapi::experimental;
++
++// 1:1 Xe2 ESIMD port of arcint's proven OpenCL INT8 DPAS Q4_K kernel (kernel_mul_mm_kq2d_q4_K_i8):
++//   - Activations stay row-major [N][K] int8 (ZERO transpose in quant_i8!) and form DPAS operand A.
++//   - 16 weight rows per ESIMD thread form DPAS operand B (hardware-transposed into VNNI-4 by
++//     lsc_load_2d<..., Transposed=true> on reordered Q4_K, or directly gathered on canonical Q4_K).
++//   - TMM = 32 tokens (NGM = 4 x 8-token groups) x 16 weight rows = 512 outputs/thread -> 64 GRFs
++//     for (acc + ai), leaving plenty of headroom in 256 GRFs (0 bytes spill!).
++//   - WG = 16 threads/work-group (256 weight rows) share the 32-token activation tile in L1 cache
++//     with periodic esimd::barrier() sync + 1-sub-block-ahead double-buffered loads.
++//   - Centered Q4_K codes (q - 8 in [-8..+7]) keep |idot| <= 32,512 (exact signed int16_t) for
++//     1-cycle int16 x int16 -> int32 scale accumulation across the 8 sub-blocks of a 256-block,
++//     and fold the entire constant term (8*D*sc - DM*mn) * S_sb via ONE FP16 DPAS per super-block.
++constexpr int I8_NW    = 16;  // Xe2 DPAS width = 16 weight rows per thread
++constexpr int I8_RC    = 8;   // 8 tokens per DPAS repeat
++constexpr int I8_TMM   = 32;  // 32 tokens per thread / work-group
++constexpr int I8_NGM   = I8_TMM / I8_RC;  // 4 groups of 8 tokens
++constexpr int I8_WG    = 16;  // 16 threads (256 weight rows) per work-group sharing L1 activations
++constexpr int I8_KSYNC = 32;  // work-group L1 sync cadence in 256-blocks (matches OpenCL KSYNC_I8)
++
++static bool device_supports_xe2_i8_dpas(dpct::queue_ptr stream) {
++    static std::mutex                            mtx;
++    static std::unordered_map<sycl::device, bool> cache;
++    const sycl::device dev = stream->get_device();
++    std::lock_guard<std::mutex> lock(mtx);
++    auto it = cache.find(dev);
++    if (it != cache.end()) {
++        return it->second;
++    }
++    bool ok = false;
++    try {
++        const auto combs = dev.get_info<syclexp::info::device::matrix_combinations>();
++        for (const auto & c : combs) {
++            const bool m_ok = (c.max_msize >= 8 || c.msize == 8);
++            const bool n_ok = (c.max_nsize >= 16 || c.nsize == 16);
++            const bool k_ok = (c.max_ksize >= 32 || c.ksize == 32);
++            const bool a_ok = (c.atype == syclexp::matrix::matrix_type::uint8 || c.atype == syclexp::matrix::matrix_type::sint8);
++            const bool b_ok = (c.btype == syclexp::matrix::matrix_type::sint8 || c.btype == syclexp::matrix::matrix_type::uint8);
++            if (m_ok && n_ok && k_ok && a_ok && b_ok) {
++                ok = true;
++                break;
++            }
++        }
++        GGML_LOG_INFO("dense_gemm_i8_xe2: Xe2 INT8 DPAS supported=%d (combinations=%zu)\n", (int) ok, combs.size());
++    } catch (...) {
++        ok = false;
++    }
++    cache[dev] = ok;
++    return ok;
++}
++
++// Zero-transpose coalesced activation quantizer (per 256-element super-block):
++//   xq [N][K]        int8_t     (row-major by token, 100% coalesced reads & writes!)
++//   xs [N][xs_str]   sycl::half (per-32 quantized sum s32, padded to >= 32 halves/row for 2D load)
++//   xd [K/256][Npad] float      (per-256 scale amax / 127, Npad multiple of 32)
++static void quant_i8_256(const float * src1, uint32_t * xq_u32, sycl::half * xs, float * xd,
++                         int N, int Npad, int K, int xs_stride, dpct::queue_ptr stream) {
++    const int        n_sb      = K / 256;
++    const size_t     total_sg  = (size_t) Npad * n_sb;
++    constexpr size_t sg_per_wg = 16;
++    constexpr size_t wg_size   = sg_per_wg * 16;
++    const size_t     n_wg      = (total_sg + sg_per_wg - 1) / sg_per_wg;
++
++    stream->parallel_for(
++        sycl::nd_range<1>(sycl::range<1>(n_wg * wg_size), sycl::range<1>(wg_size)),
++        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
++            auto         sg    = it.get_sub_group();
++            const int    lane  = (int) sg.get_local_linear_id();
++            const size_t sg_id = (size_t) it.get_group(0) * sg.get_group_linear_range() + sg.get_group_linear_id();
++            if (sg_id >= total_sg) {
++                return;
++            }
++            const int tok = (int) (sg_id / n_sb);
++            const int ib  = (int) (sg_id - (size_t) tok * n_sb);
++            if (tok >= N) {
++                if (lane == 0) {
++                    xd[(size_t) ib * Npad + tok] = 0.0f;
++                }
++                return;
++            }
++            const float * base = src1 + (size_t) tok * K + (size_t) ib * 256;
++            sycl::float4  v[4];
++            float         amax = 0.0f;
++#pragma unroll
++            for (int c = 0; c < 4; ++c) {
++                const float * p = base + c * 64 + lane * 4;
++                v[c]            = sycl::float4(p[0], p[1], p[2], p[3]);
++                amax            = sycl::fmax(amax, sycl::fabs(v[c].x()));
++                amax            = sycl::fmax(amax, sycl::fabs(v[c].y()));
++                amax            = sycl::fmax(amax, sycl::fabs(v[c].z()));
++                amax            = sycl::fmax(amax, sycl::fabs(v[c].w()));
++            }
++            amax              = sycl::reduce_over_group(sg, amax, sycl::maximum<float>());
++            const float dx    = amax / 127.0f;
++            const float inv_d = amax > 1e-30f ? 127.0f / amax : 0.0f;
++
++            auto qint = [&](float x) -> int {
++                int q = (int) sycl::rint(x * inv_d);
++                return q < -127 ? -127 : (q > 127 ? 127 : q);
++            };
++
++            uint32_t *   xq_row = xq_u32 + (size_t) tok * (K / 4) + (size_t) ib * 64;
++            sycl::half * xs_row = xs + (size_t) tok * xs_stride + (size_t) ib * 8;
++#pragma unroll
++            for (int c = 0; c < 4; ++c) {
++                const int q0 = qint(v[c].x());
++                const int q1 = qint(v[c].y());
++                const int q2 = qint(v[c].z());
++                const int q3 = qint(v[c].w());
++                xq_row[c * 16 + lane] = (uint32_t) (uint8_t) (int8_t) q0 |
++                                        ((uint32_t) (uint8_t) (int8_t) q1 << 8) |
++                                        ((uint32_t) (uint8_t) (int8_t) q2 << 16) |
++                                        ((uint32_t) (uint8_t) (int8_t) q3 << 24);
++                int qs = q0 + q1 + q2 + q3;
++                qs += sycl::permute_group_by_xor(sg, qs, 1);
++                qs += sycl::permute_group_by_xor(sg, qs, 2);
++                qs += sycl::permute_group_by_xor(sg, qs, 4);
++                if ((lane & 7) == 0) {
++                    xs_row[c * 2 + (lane >> 3)] = (sycl::half) (float) qs;
++                }
++            }
++            if (lane == 0) {
++                xd[(size_t) ib * Npad + tok] = dx;
++            }
++        });
++}
++
++static ESIMD_INLINE sycl::ext::intel::esimd::simd<uint32_t, I8_NW> i8_byte_of16(
++    sycl::ext::intel::esimd::simd<uint32_t, I8_NW> w, int i) {
++    return (w >> (8 * i)) & 0xffu;
++}
++
++template <bool AOS>
++struct dense_gemm_q4k_i8_xe2_kernel {
++    using HW = ggml_sycl_xmx::xe2;
++    using L  = ggml_sycl_layout<block_q4_K>;
++    static constexpr int bytes = sizeof(block_q4_K);
++    static constexpr grouped_gemm_esimd::field QS = grouped_gemm_esimd::field_of<block_q4_K, L::QS>();
++    static constexpr grouped_gemm_esimd::field SC = grouped_gemm_esimd::field_of<block_q4_K, L::SC>();
++    static constexpr grouped_gemm_esimd::field DM = grouped_gemm_esimd::field_of<block_q4_K, L::DM>();
++
++    const char *       weights;
++    const uint32_t *   xq_u32;
++    const uint16_t *   xs_u16;
++    const float *      xd;
++    float *            dst;
++    int                M;
++    int                N;
++    int                Npad;
++    int                K;
++    int                xs_stride;
++
++    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
++        run(it);
++    }
++
++    // Load 16 weight rows x 8 dwords (32 bytes = 2 nibbles of 32 weights) ALREADY TRANSPOSED as [8][16]!
++    static ESIMD_INLINE sycl::ext::intel::esimd::simd<uint32_t, 8 * I8_NW> load_q_strip(
++        const grouped_gemm_esimd::slice<I8_NW, HW> & sl, const uint32_t * qs_soa,
++        int K, int M, int ib, int p, int r0_safe) {
++        using namespace sycl::ext::intel::esimd;
++        namespace xmx = ggml_sycl_xmx::esimd;
++        if constexpr (!AOS) {
++            const unsigned pitch = (unsigned) (K / 2);
++            return xmx::load_2d<HW, uint32_t, 8, I8_NW, 1, /*Transposed=*/true>(
++                qs_soa, pitch - 1, (unsigned) M - 1, pitch - 1, ib * 32 + 8 * p, r0_safe);
++        } else {
++            // Canonical block_q4_K: sizeof=144 (%4==0), offsetof(qs)=16 (%4==0) -> gather<..., 8> returns [8][16]!
++            const simd<uint32_t, I8_NW> off = sl.at(QS, ib, 32 * p);
++            return gather<uint32_t, I8_NW * 8, 8>((const uint32_t *) sl.x, off);
++        }
++    }
++
++    ESIMD_INLINE void run(sycl::nd_item<2> it) const {
++        using namespace sycl::ext::intel::esimd;
++        namespace xmx = ggml_sycl_xmx::esimd;
++
++        // dim 0 = weight row blocks (outermost), dim 1 = token tiles (innermost -> L2 weight reuse!)
++        const int wg_m    = (int) it.get_group(0);
++        const int t0      = (int) it.get_group(1) * I8_TMM;
++        const int sg      = (int) it.get_local_id(1);
++        const int r0      = (wg_m * I8_WG + sg) * I8_NW;
++        const bool active = r0 < M;
++        const int r0_safe = active ? r0 : (M - I8_NW);
++
++        const int nb       = K / 256;
++        const int nblocks  = M * nb;
++        const uint32_t * qs_soa = (const uint32_t *) (weights + (size_t) nblocks * QS.pre);
++        const grouped_gemm_esimd::slice<I8_NW, HW> sl = {
++            (const uint8_t *) weights, M, nb, nblocks, r0_safe, AOS, bytes
++        };
++
++        const unsigned xq_pitch = (unsigned) K;
++        const unsigned xs_pitch = (unsigned) (xs_stride * 2);
++
++        simd<float, I8_RC * I8_NW> acc[I8_NGM];
++#pragma unroll
++        for (int g = 0; g < I8_NGM; ++g) {
++            acc[g] = 0.0f;
++        }
++
++        // Prefetch first activation sub-block (32 tokens x 32 bytes) and first weight strip (16 rows x 32 bytes)
++        simd<uint32_t, I8_TMM * 8> acur =
++            xmx::load_2d<HW, uint32_t, 8, I8_TMM>(xq_u32, xq_pitch - 1, (unsigned) N - 1, xq_pitch - 1, 0, t0);
++        simd<uint32_t, 8 * I8_NW> qn = load_q_strip(sl, qs_soa, K, M, 0, 0, r0_safe);
++
++        for (int ib = 0; ib < nb; ++ib) {
++            if ((ib & (I8_KSYNC - 1)) == 0) {
++                barrier();
++            }
++
++            // Load super-block metadata: 12 scale/min bytes and (D, DM) for our 16 weight rows
++            simd<uint32_t, I8_NW> sw[3];
++#pragma unroll
++            for (int w = 0; w < 3; ++w) {
++                sw[w] = sl.u32(SC, ib, 4 * w);
++            }
++            simd<uint32_t, I8_NW> dm_raw = sl.u32(DM, ib, 0);
++            auto                  dh     = dm_raw.template bit_cast_view<sycl::half>();
++            simd<float, I8_NW>    D      = simd<sycl::half, I8_NW>(dh.template select<I8_NW, 2>(0));
++            simd<float, I8_NW>    DM     = simd<sycl::half, I8_NW>(dh.template select<I8_NW, 2>(1));
++
++            // Prefetch sub-block sums sa[g] ([8 tokens][8 half]) and token scales xv[g] (8 floats)
++            simd<uint16_t, I8_RC * 8> sa[I8_NGM];
++            simd<float, I8_RC>        xv[I8_NGM];
++#pragma unroll
++            for (int g = 0; g < I8_NGM; ++g) {
++                sa[g] = xmx::load_2d<HW, uint16_t, 8, I8_RC>(
++                    xs_u16, xs_pitch - 1, (unsigned) N - 1, xs_pitch - 1, ib * 8, t0 + I8_RC * g);
++                xv[g] = block_load<float, I8_RC>(xd + (size_t) ib * Npad + t0 + I8_RC * g);
++            }
++
++            const int kn = (ib + 1 < nb) ? (ib + 1) : (nb - 1);
++
++            simd<int32_t, I8_RC * I8_NW> ai[I8_NGM];
++#pragma unroll
++            for (int g = 0; g < I8_NGM; ++g) {
++                ai[g] = 0;
++            }
++            simd<sycl::half, I8_NW> mh[8];
++
++#pragma unroll
++            for (int p = 0; p < 4; ++p) {
++                const simd<uint32_t, 8 * I8_NW> qw = qn;
++                if (p < 3) {
++                    qn = load_q_strip(sl, qs_soa, K, M, ib, p + 1, r0_safe);
++                } else {
++                    qn = load_q_strip(sl, qs_soa, K, M, kn, 0, r0_safe);
++                }
++
++#pragma unroll
++                for (int hi = 0; hi < 2; ++hi) {
++                    const int sb = 2 * p + hi;
++                    simd<uint32_t, I8_NW> sc_u, mn_u;
++                    if (sb < 4) {
++                        sc_u = i8_byte_of16(sw[0], sb) & 63u;
++                        mn_u = i8_byte_of16(sw[1], sb) & 63u;
++                    } else {
++                        const int jj = sb - 4;
++                        sc_u = (i8_byte_of16(sw[2], jj) & 0xfu) | ((i8_byte_of16(sw[0], jj) >> 6) << 4);
++                        mn_u = (i8_byte_of16(sw[2], jj) >> 4) | ((i8_byte_of16(sw[1], jj) >> 6) << 4);
++                    }
++                    mh[sb] = simd<float, I8_NW>(8.0f * D * simd<float, I8_NW>(sc_u) - DM * simd<float, I8_NW>(mn_u));
++                    const simd<int16_t, I8_NW> sc16 = sc_u;
++
++                    // Extract 4-bit nibble and center -8 in 2 bitwise ops (NO carry between bytes!)
++                    const simd<uint32_t, 8 * I8_NW> t  = (hi ? (qw >> 4) : qw) & 0x0F0F0F0Fu;
++                    simd<uint32_t, 8 * I8_NW> bq = (t + 0x78787878u) ^ 0x80808080u;
++                    const simd<int8_t, 32 * I8_NW>  b_s8 = bq.template bit_cast_view<int8_t>();
++
++                    // Double-buffer next activation sub-block BEFORE issuing the 4 DPAS instructions!
++                    const int next_k = (sb < 7) ? (ib * 256 + 32 * (sb + 1)) : (kn * 256);
++                    simd<uint32_t, I8_TMM * 8> anx = xmx::load_2d<HW, uint32_t, 8, I8_TMM>(
++                        xq_u32, xq_pitch - 1, (unsigned) N - 1, xq_pitch - 1, next_k / 4, t0);
++
++                    simd<int32_t, I8_RC * I8_NW> ir[I8_NGM];
++#pragma unroll
++                    for (int u = 0; u < I8_NGM; ++u) {
++                        const simd<int8_t, I8_RC * 32> a_s8 =
++                            acur.template select<I8_RC * 8, 1>(u * I8_RC * 8).template bit_cast_view<int8_t>();
++                        ir[u] = xmx::dpas<8, I8_RC, int32_t>(b_s8, a_s8);
++                    }
++#pragma unroll
++                    for (int u = 0; u < I8_NGM; ++u) {
++#pragma unroll
++                        for (int rr = 0; rr < I8_RC; ++rr) {
++                            const simd<int16_t, I8_NW> ir16 = ir[u].template select<I8_NW, 1>(rr * I8_NW);
++                            ai[u].template select<I8_NW, 1>(rr * I8_NW) +=
++                                simd<int32_t, I8_NW>(ir16) * simd<int32_t, I8_NW>(sc16);
++                        }
++                    }
++                    acur = anx;
++                }
++            }
++
++            // Pack mh[0..7] into VNNI-2 B operand for ONE FP16 DPAS per 8-token group (k=8..15 zero)
++            simd<sycl::half, 16 * I8_NW> bm_h(0.0f);
++            auto bmv = bm_h.template bit_cast_view<sycl::half, 8, 32>();
++#pragma unroll
++            for (int p = 0; p < 4; ++p) {
++                bmv.template select<1, 1, I8_NW, 2>(p, 0) = mh[2 * p];
++                bmv.template select<1, 1, I8_NW, 2>(p, 1) = mh[2 * p + 1];
++            }
++
++#pragma unroll
++            for (int g = 0; g < I8_NGM; ++g) {
++                simd<sycl::half, I8_RC * 16> sa_h(0.0f);
++                sa_h.template bit_cast_view<uint16_t, I8_RC, 16>().template select<I8_RC, 1, 8, 1>(0, 0) =
++                    sa[g].template bit_cast_view<uint16_t, I8_RC, 8>();
++                simd<float, I8_RC * I8_NW> cst = xmx::dpas<8, I8_RC, float>(bm_h, sa_h);
++#pragma unroll
++                for (int rr = 0; rr < I8_RC; ++rr) {
++                    const float            xvr = xv[g][rr];
++                    const simd<float, I8_NW> fai = ai[g].template select<I8_NW, 1>(rr * I8_NW);
++                    acc[g].template select<I8_NW, 1>(rr * I8_NW) +=
++                        (D * fai + cst.template select<I8_NW, 1>(rr * I8_NW)) * xvr;
++                }
++            }
++        }
++
++        // Contiguous 64-byte row-major-in-M stores: dst[tok * M + r0 .. r0+15]
++        if (active) {
++#pragma unroll
++            for (int g = 0; g < I8_NGM; ++g) {
++#pragma unroll
++                for (int rr = 0; rr < I8_RC; ++rr) {
++                    const int tok = t0 + I8_RC * g + rr;
++                    if (tok < N) {
++                        block_store<float, I8_NW>(
++                            dst + (size_t) tok * M + r0, acc[g].template select<I8_NW, 1>(rr * I8_NW),
++                            element_aligned_tag{});
++                    }
++                }
++            }
++        }
++    }
++
++    auto get(syclexp::properties_tag) const {
++        return syclexp::properties{ sycl::ext::intel::experimental::grf_size<256> };
++    }
++};
++
++static bool run_q4k_i8(const char * weights, const float * src1, float * dst, int M, int N, int K, bool reordered,
++                       ggml_sycl_pool & pool, dpct::queue_ptr stream) {
++    if (M <= 0 || N <= 0 || K < 256 || K % 256 != 0 || M % I8_NW != 0) {
++        return false;
++    }
++    const size_t align = reordered ? 64 : 4;
++    if ((uintptr_t) weights % align != 0) {
++        return false;
++    }
++    if (reordered) {
++        const int qs_pitch = K / 2;
++        if (qs_pitch < 64 || qs_pitch % 16 != 0) {
++            return false;
++        }
++    }
++
++    const int Npad      = ((N + I8_TMM - 1) / I8_TMM) * I8_TMM;
++    const int xs_stride = std::max(K / 32, 32);  // >= 64 bytes per row for 2D load
++    if (Npad > INT_MAX / (K / 256) || N > INT_MAX / K) {
++        return false;
++    }
++
++    ggml_sycl_pool_alloc<uint32_t>   xq_u32(pool, (size_t) N * (K / 4));
++    ggml_sycl_pool_alloc<sycl::half> xs(pool, (size_t) N * xs_stride);
++    ggml_sycl_pool_alloc<float>      xd(pool, (size_t) (K / 256) * Npad);
++
++    if (((uintptr_t) xq_u32.get() % 64) != 0 || ((uintptr_t) xs.get() % 64) != 0) {
++        return false;
++    }
++
++    quant_i8_256(src1, xq_u32.get(), xs.get(), xd.get(), N, Npad, K, xs_stride, stream);
++
++    const size_t n_wg_t = (size_t) ((N + I8_TMM - 1) / I8_TMM);
++    const size_t n_wg_m = (size_t) ((M + I8_WG * I8_NW - 1) / (I8_WG * I8_NW));
++    const sycl::nd_range<2> range(sycl::range<2>(n_wg_m, n_wg_t * I8_WG), sycl::range<2>(1, I8_WG));
++
++    if (reordered) {
++        stream->parallel_for(
++            range, dense_gemm_q4k_i8_xe2_kernel<false>{
++                       weights, xq_u32.get(), (const uint16_t *) xs.get(), xd.get(), dst, M, N, Npad, K, xs_stride });
++    } else {
++        stream->parallel_for(
++            range, dense_gemm_q4k_i8_xe2_kernel<true>{
++                       weights, xq_u32.get(), (const uint16_t *) xs.get(), xd.get(), dst, M, N, Npad, K, xs_stride });
++    }
++    return true;
++}
++
++} // namespace
++
++bool ggml_sycl_dense_gemm_i8_xe2(ggml_type src0_type, const void * src0, const float * src1,
++                                 float * dst, int64_t M, int64_t N, int64_t K, bool reordered,
++                                 ggml_sycl_pool & pool, dpct::queue_ptr stream) {
++    if (src0_type != GGML_TYPE_Q4_K ||
++        g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 ||
++        !ggml_sycl_grouped_gemm_esimd_enabled() ||
++        !device_supports_xe2_i8_dpas(stream)) {
++        return false;
++    }
++    if (M <= 0 || N <= 0 || K <= 0 || M > INT_MAX || N > INT_MAX || K > INT_MAX) {
++        return false;
++    }
++    return run_q4k_i8((const char *) src0, src1, dst, (int) M, (int) N, (int) K, reordered, pool, stream);
++}
++
++#else
++
++bool ggml_sycl_dense_gemm_i8_xe2(ggml_type, const void *, const float *, float *,
++                                 int64_t, int64_t, int64_t, bool,
++                                 ggml_sycl_pool &, dpct::queue_ptr) {
++    return false;
++}
++
++#endif
+diff --git a/ggml/src/ggml-sycl/dense-gemm-i8.hpp b/ggml/src/ggml-sycl/dense-gemm-i8.hpp
+new file mode 100644
+index 0000000..6035e49
+--- /dev/null
++++ b/ggml/src/ggml-sycl/dense-gemm-i8.hpp
+@@ -0,0 +1,17 @@
++#ifndef GGML_SYCL_DENSE_GEMM_I8_HPP
++#define GGML_SYCL_DENSE_GEMM_I8_HPP
++
++#include "common.hpp"
++#include "dpct/helper.hpp"
++#include "pool.hpp"
++
++// Dense Xe2 INT8 DPAS (u8 x s8 -> int32) online-dequant ESIMD GEMM for Q4_K and Q5_K.
++// Quantizes src1 activations once per 256-element super-block to VNNI-4 packed int8 plus
++// per-256 scale and exact FP32 per-32 sum, then streams weight nibbles directly into Xe2
++// 16-wide u8 x s8 DPAS without FP16 weight dequantization.
++// Returns false when the device, layout, or shape is not covered so callers fall back.
++bool ggml_sycl_dense_gemm_i8_xe2(ggml_type src0_type, const void * src0, const float * src1,
++                                 float * dst, int64_t M, int64_t N, int64_t K, bool reordered,
++                                 ggml_sycl_pool & pool, dpct::queue_ptr stream);
++
++#endif // GGML_SYCL_DENSE_GEMM_I8_HPP
+diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
+index 5de4c1e..c0c564e 100644
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -72,6 +72,7 @@ thread_local const char * g_sycl_ftrace_kernel = nullptr;
+ #include "ggml-sycl/element_wise.hpp"
+ #include "ggml-sycl/fwht.hpp"
+ #include "ggml-sycl/fused-gemm.hpp"
++#include "ggml-sycl/dense-gemm-i8.hpp"
+ #include "ggml-sycl/gemm.hpp"
+ #include "ggml-sycl/getrows.hpp"
+ #include "ggml-sycl/mem.hpp"
+@@ -124,6 +125,9 @@ int g_ggml_sycl_dense_esimd_max_cols = -1;  // -1: per weight type (ggml_sycl_de
+ int64_t g_ggml_sycl_dense_esimd_min_weights = 16 * 1024 * 1024;
+ int g_ggml_sycl_dense_esimd_gm = 8;
+ int g_ggml_sycl_dense_esimd_kranges = -1;
++int g_ggml_sycl_dense_i8_dpas = 1;
++int g_ggml_sycl_dense_i8_max_cols = 1024;
++int64_t g_ggml_sycl_dense_i8_min_weights = 4 * 1024 * 1024;
+ int g_ggml_sycl_mmvq_wide = 1;
+ int g_ggml_sycl_enable_xmx_esimd = 1;
+ int g_ggml_sycl_xmx_max_cols = GGML_SYCL_XMX_MAX_COLS_DEFAULT;
+@@ -466,6 +470,9 @@ static void ggml_check_sycl() try {
+         g_ggml_sycl_dense_esimd_min_weights = ggml_sycl_get_env("GGML_SYCL_DENSE_ESIMD_MIN_WEIGHTS", 16 * 1024 * 1024);
+         g_ggml_sycl_dense_esimd_gm = ggml_sycl_get_env("GGML_SYCL_DENSE_ESIMD_GM", 8);
+         g_ggml_sycl_dense_esimd_kranges = ggml_sycl_get_env("GGML_SYCL_DENSE_ESIMD_KRANGES", -1);
++        g_ggml_sycl_dense_i8_dpas = ggml_sycl_get_env("GGML_SYCL_DENSE_I8_DPAS", 1);
++        g_ggml_sycl_dense_i8_max_cols = ggml_sycl_get_env("GGML_SYCL_DENSE_I8_MAX_COLS", 1024);
++        g_ggml_sycl_dense_i8_min_weights = ggml_sycl_get_env("GGML_SYCL_DENSE_I8_MIN_WEIGHTS", 4 * 1024 * 1024);
+         g_ggml_sycl_mmvq_wide = ggml_sycl_get_env("GGML_SYCL_MMVQ_WIDE", 1);
+         g_ggml_sycl_enable_xmx_esimd = ggml_sycl_get_env("GGML_SYCL_ENABLE_XMX_ESIMD", 1);
+         g_ggml_sycl_xmx_max_cols = std::max(0, ggml_sycl_get_env("GGML_SYCL_XMX_MAX_COLS", GGML_SYCL_XMX_MAX_COLS_DEFAULT));
+@@ -621,6 +628,8 @@ static void ggml_check_sycl() try {
+             GGML_LOG_INFO("  GGML_SYCL_DENSE_ESIMD_MAX_COLS: %d\n", g_ggml_sycl_dense_esimd_max_cols);
+         }
+         GGML_LOG_INFO("  GGML_SYCL_DENSE_ESIMD_MIN_WEIGHTS: %lld\n", (long long) g_ggml_sycl_dense_esimd_min_weights);
++        GGML_LOG_INFO("  GGML_SYCL_DENSE_I8_DPAS: %d (max_cols=%d, min_weights=%lld)\n",
++                      g_ggml_sycl_dense_i8_dpas, g_ggml_sycl_dense_i8_max_cols, (long long) g_ggml_sycl_dense_i8_min_weights);
+         GGML_LOG_INFO("  GGML_SYCL_XMX_GATHER_SHAPES: %d\n", g_ggml_sycl_xmx_gather_shapes);
+         GGML_LOG_INFO("  GGML_SYCL_XMX_EMULATED_HW: %d\n", g_ggml_sycl_xmx_emulated_hw);
+         GGML_LOG_INFO("  GGML_SYCL_DYNAMIC_PRECISION: %s\n",
+@@ -5357,6 +5366,22 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
+     // most ggml_sycl_dense_esimd_max_cols() of them (wider, dequantize + oneDNN wins), and a weight of at least
+     // GGML_SYCL_DENSE_ESIMD_MIN_WEIGHTS values (on small matrices too few tiles fill the device).
+     const int64_t dense_n = src1->ne[1];
++    if (g_ggml_sycl_dense_i8_dpas != 0 && g_ggml_sycl_enable_esimd && !split && dst->op == GGML_OP_MUL_MAT &&
++        src0->type == GGML_TYPE_Q4_K &&
++        src0->ne[2] == 1 && src0->ne[3] == 1 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
++        dense_n > MMVQ_MAX_BATCH_SIZE && dense_n <= g_ggml_sycl_dense_i8_max_cols &&
++        src0->ne[0] * src0->ne[1] >= g_ggml_sycl_dense_i8_min_weights && src1->ne[2] == 1 && src1->ne[3] == 1 &&
++        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
++        !can_use_xmx_batch(ctx.device, src0, src1)) {
++        const auto * extra     = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
++        const bool   reordered = extra && extra->optimized_feature.reorder;
++        if (ggml_sycl_dense_gemm_i8_xe2(src0->type, src0->data, (const float *) src1->data,
++                                        (float *) dst->data, src0->ne[1], src1->ne[1], src0->ne[0],
++                                        reordered, ctx.pool(), ctx.stream())) {
++            g_sycl_ftrace_kernel = "sycl_mm_dense_i8_dpas";
++            return;
++        }
++    }
+     if (g_ggml_sycl_dense_esimd_max_cols != 0 && g_ggml_sycl_enable_esimd && !split && dst->op == GGML_OP_MUL_MAT &&
+         ggml_is_quantized(src0->type) && src0->ne[2] == 1 && src0->ne[3] == 1 && src1->type == GGML_TYPE_F32 &&
+         dst->type == GGML_TYPE_F32 && dense_n > MMVQ_MAX_BATCH_SIZE &&

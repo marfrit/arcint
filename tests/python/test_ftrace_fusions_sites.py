@@ -203,8 +203,10 @@ class FusionsSites(unittest.TestCase):
 
     def test_add_fusion_sites(self):
         problems = []
+        # 0730 (TQ #493): the SYCL backend declares its own catalogue too - the call site moves
+        # from "called once by the backend" to "called once by each of the two backends".
         want = {"ggml/include/ggml-ftrace.h": 1, "ggml/src/ggml-ftrace.cpp": 1,
-                "ggml/src/ggml-opencl/ggml-opencl.cpp": 1}
+                "ggml/src/ggml-opencl/ggml-opencl.cpp": 1, "ggml/src/ggml-sycl/ggml-sycl.cpp": 1}
         got = {}
         for p in self._prod_files():
             rel = str(p.relative_to(self.root))
@@ -215,7 +217,7 @@ class FusionsSites(unittest.TestCase):
                 got[rel] = got.get(rel, 0) + k
         if got != want:
             problems.append("ggml_ftrace_add_fusion( sites %s, expected %s (declared once in the header, "
-                            "defined once in the writer, called once by the backend)"
+                            "defined once in the writer, called once by each backend)"
                             % (got, want))
         self.assertEqual(problems, [])
 

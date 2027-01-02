@@ -1,0 +1,2235 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Subject: [PATCH] sycl: 0790 - Qwen3.8-Flash-Next expert cache Wave A3: bank_stream_ring async copy-queue streaming + miss_layer CPU-miss doorbell + the decode post-stall fix (TQ #562)
+
+Origin: arcint
+Author: Markus Fritsche
+
+Wave A3 of the Qwen3.8-Flash-Next SYCL port (TQ #562, follow-up to 0785): the two
+expert-cache procs 0785 left as stubs, plus the fix for the 134.5 ms/tok decode
+post bracket the first live B70 IPL exposed (LLAMA_DECODE_TIMING=1, 499p 0785:
+compute 125.4 ms, post 134.5 ms, 5.6 t/s plain decode).
+
+1. bank_stream_ring - 0032's SYCL twin (ggml-opencl.cpp:55759-55870).
+   ggml-sycl/expert-cache.{hpp,cpp}:
+   - ggml_backend_sycl_bank_stream_begin(src0, n_tok, &base, &slot) and _end(slot,
+     device): the first prefill graph learns the order of its .bank tensors (and
+     reads the bank over the link); from the next, each .bank tensor is copied
+     whole into a ring of K device slots on the dedicated adapt/copy queue, K-1
+     ahead of the GEMM that reads it. A copy waits for the GEMM that last read its
+     slot (bs.used) and for the compute queue's work before this graph (bs.gmark:
+     decode's swaps rewrite bank entries on that queue between graphs); the GEMM
+     waits for its copy (cq->ext_oneapi_submit_barrier({ copied[s] })); the slot's
+     last reader is a compute barrier recorded by _end. Lookahead stays inside a
+     graph. Switches: GGML_SYCL_BANK_STREAM (off, matching OpenCL's off default),
+     GGML_SYCL_BANK_STREAM_RING (4; below 2 gives 4), GGML_SYCL_BANK_STREAM_MIN_TOK
+     (256). The lend bank (.lend.bank) is left out of the learnt order; an IQ4_NL
+     bank and a card-side bank are declined; a deviation from the learnt order
+     falls back to reading the bank over the link.
+   - ggml_backend_sycl_bank_stream_ring now reports the ring's slot bytes and the
+     largest bank tensor (0 while the ring is unallocated, so the spill guard/loan
+     counts K x the largest bank tensor as a first touch - OpenCL's contract).
+   - ggml-sycl/ggml-sycl.cpp: ggml_sycl_mul_mat_id hooks begin() for a prefill
+     (ne12 > 8) MUL_MAT_ID on a .bank tensor and feeds every grouped GEMM arm
+     src0_w (the ring slot when streamed, src0->data otherwise); a scope guard
+     records the slot's last reader after the GEMM is enqueued.
+   - ggml-sycl/expert-cache-policy.hpp: the ring rules as pure functions (K/MIN_TOK
+     parse, cursor wrap, lookahead clamp, the slot-holds invariant, the
+     order-complete rule, the lend-bank exclusion, the fit check) so the device-free
+     twin runs the same rules the backend does.
+
+2. miss_layer - 0056's SYCL twin (ggml-opencl.cpp:32907-33480).
+   ggml-sycl/miss-cpu.{hpp,cpp} + the registry proc ggml_backend_sycl_miss_layer
+   (llama-expert-cache.cpp already resolves it as the OpenCL name's twin when
+   LLAMA_EXPERT_CACHE_CPU_MISSES=1):
+   - publish (at a decode layer's first projection, k != 2, once a graph keyed by
+     ggml_backend_sycl_graph_gen): a SYCL kernel scans the combined ids, hands the
+     first GGML_SYCL_CPU_MISS_MAX (64) bank ids to the CPU (-1 in place so the
+     card skips them and their dst rows read zero), copies the activation into
+     USM host memory and release-stores a sequence number (system-scope atomic);
+   - a coordinator thread + worker pool (0056's ring/CAS design) compute the
+     pairs' gate/up/SwiGLU/down from the bank with the shared AVX2 multi-token
+     rows (ggml-miss-cpu.cpp, moved out of ggml-opencl/ into ggml-base so both
+     backends compile one copy; ggml_cl_miss_cpu_* renamed ggml_miss_cpu_*), or
+     ggml-cpu's dot products on the slow path;
+   - merge (after the down projection, k == 2, pending publish in the same graph):
+     a SYCL kernel polls the done flag with system-scope atomic loads (the SYCL
+     form of 0077's uncached load) and copies the CPU's rows into the missed pairs;
+     a lost call writes NaN.
+   Switches: GGML_SYCL_CPU_MISS_MAX (64), GGML_SYCL_CPU_MISS_MT (on),
+   GGML_SYCL_CPU_MISS_PREFETCH (0), GGML_SYCL_CPU_MISS_RED (off).
+
+3. The post-stall fix: deferred argmax fold (ggml-sycl/expert-cache.cpp,
+   ggml-sycl/ggml-sycl.cpp).
+   The 0785 argmax folds (ggml_backend_sycl_argmax_async / _mask_async) read
+   their 16 (largest, index) pairs back with a blocking memcpy().wait() on the
+   in-order compute queue. That wait completes only when the whole graph ahead of
+   it has finished, and it sits inside decode()'s post bracket (llama-context.cpp
+   dt_post_t), not inside graph_compute: the 134.5 ms/tok post on the B70 leg was
+   this wait, the twin of compute's 125.4 ms. The fix is the SYCL form of OpenCL's
+   GGML_OPENCL_ARGMAX_READ=0 path (ggml-opencl.cpp:35093): the fold kernel writes
+   straight into a USM host staging area (sycl::malloc_host is device-
+   dereferenceable), the pending fold is recorded, and the fold into *dst runs in
+   ggml_backend_sycl_sync_flush() called from ggml_backend_sycl_synchronize after
+   its queue wait - the one wait the caller owes anyway (llama_get_logits_argmax
+   synchronizes first). GGML_SYCL_ARGMAX_READ=1 keeps the blocking 128-byte read.
+   With the fold deferred, decode()'s post bracket enqueues and returns: no
+   blocking wait on the graph's queue remains there on the SYCL backend (the
+   tensor reads in post are get_tensor_async, a queued memcpy on the in-order
+   queue).
+
+4. docs/switches.md: the new switches registered (default-OFF unless proven,
+   matching the OpenCL defaults): GGML_SYCL_BANK_STREAM/_RING/_MIN_TOK,
+   LLAMA_EXPERT_CACHE_CPU_MISSES + GGML_SYCL_CPU_MISS_{MAX,MT,PREFETCH,RED},
+   GGML_SYCL_ARGMAX_READ, each with its evidence class (code; measured-here is
+   the OpenCL 0032/0044/0056/0063/0075 price and the B70 post figure; no SYCL
+   card row yet - the Wave A gate owns it).
+
+5. tests/test-sycl-expert-cache-waveA3.cpp: the device-free CPU twin - the ring
+   rules (K/MIN_TOK parse, cursor wrap, lookahead clamp, slot-holds, order-
+   complete, lend-bank exclusion, fit), the doorbell rules (publish/merge
+   eligibility, the pair scan and its cap, the buffer layouts, the row offsets),
+   and source-text pins on the dispatch hooks, the deferred fold and the flush.
+
+Verification on the dev host (halzen-moe, icpx 2026.1, oneAPI 2026.1.1, AOT
+bmg-g31, BUILD_SHARED_LIBS=OFF): ggml-sycl + llama + test-sycl-expert-cache-waveA3
+build clean, the twin 70 ok / 0 failed; the series applies 500/500 zero-fuzz on
+the pin.
+
+Evidence class: code (the procs, the ring and the doorbell read in this tree) +
+build (the AOT bmg-g31 target compiles and links on the dev host) + measured-here
+(the OpenCL prices named in docs/switches.md rows). The SYCL card leg (the Wave A
+gate: bank stream overlap, CPU-miss A/B, KL) is owed and not claimed here.
+
+Co-Authored-By: pi ds41-flash <noreply@example.invalid>
+
+---
+diff --git a/ggml/src/CMakeLists.txt b/ggml/src/CMakeLists.txt
+index 6c3cf44..038d341 100644
+--- a/ggml/src/CMakeLists.txt
++++ b/ggml/src/CMakeLists.txt
+@@ -202,6 +202,8 @@ add_library(ggml-base
+             ggml-threading.h
+             ggml-quants.c
+             ggml-quants.h
++            ggml-miss-cpu.cpp
++            ggml-miss-cpu.h
+             gguf.cpp)
+ 
+ set_target_properties(ggml-base PROPERTIES
+diff --git a/ggml/src/ggml-opencl/ggml-opencl-miss-cpu.cpp b/ggml/src/ggml-miss-cpu.cpp
+similarity index 95%
+rename from ggml/src/ggml-opencl/ggml-opencl-miss-cpu.cpp
+rename to ggml/src/ggml-miss-cpu.cpp
+index 9694e77..21d2add 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl-miss-cpu.cpp
++++ b/ggml/src/ggml-miss-cpu.cpp
+@@ -14,18 +14,18 @@
+ // IQ2_XS has its own row loop, as in Strata (row_dot_iq2xs): ggml's vectorized sign decode and scale unpack.
+ // IQ3_S: Strata's Fmt32<21> decode with ggml's vectorized grid index and a gather; one token in ggml's AVX2 loop.
+ //
+-// Compiled for AVX2 + FMA + F16C by the target pragma below; ggml_cl_miss_cpu_ok() checks the CPU at run time.
++// Compiled for AVX2 + FMA + F16C by the target pragma below; ggml_miss_cpu_ok() checks the CPU at run time.
+ #define GGML_COMMON_DECL_CPP
+ #define GGML_COMMON_IMPL_CPP
+ #include "ggml-common.h"
+ #include "ggml.h"
+ 
+-#include "ggml-opencl-miss-cpu.h"
++#include "ggml-miss-cpu.h"
+ 
+ #include <cstring>
+ 
+ // plain C++, every host: the slow path's IQ4_NL rows (any CPU, any build)
+-void ggml_cl_miss_cpu_join_iq4nl(const void * d, const void * q, int64_t i0, int64_t n, void * dst) {
++void ggml_miss_cpu_join_iq4nl(const void * d, const void * q, int64_t i0, int64_t n, void * dst) {
+     const size_t qb = sizeof(block_iq4_nl) - sizeof(ggml_half);
+     for (int64_t i = 0; i < n; ++i) {
+         block_iq4_nl * o = (block_iq4_nl *) dst + i;
+@@ -40,7 +40,7 @@ void ggml_cl_miss_cpu_join_iq4nl(const void * d, const void * q, int64_t i0, int
+ #include <vector>
+ 
+ #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+-#define GGML_CL_MISS_CPU 1
++#define GGML_MISS_CPU 1
+ namespace {
+ // IQ2_XXS's and IQ3_XXS's 7-bit sign index -> 8 sign bytes (the 8th bit by parity), as 64-bit words. Built at load,
+ // before the target pragma below: a static initializer runs on every host, AVX2 or not.
+@@ -58,17 +58,17 @@ struct EvenSigns {
+ static const EvenSigns even_signs;
+ }  // namespace
+ 
+-bool ggml_cl_miss_cpu_ok(void) {
++bool ggml_miss_cpu_ok(void) {
+     static const bool ok = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c");
+     return ok;
+ }
+ 
+-bool ggml_cl_miss_cpu_type(ggml_type t) {
++bool ggml_miss_cpu_type(ggml_type t) {
+     return t == GGML_TYPE_IQ2_S || t == GGML_TYPE_IQ2_XXS || t == GGML_TYPE_IQ2_XS || t == GGML_TYPE_IQ3_XXS ||
+            t == GGML_TYPE_IQ3_S || t == GGML_TYPE_Q2_0 || t == GGML_TYPE_IQ4_NL;
+ }
+ 
+-// AVX2 + FMA + F16C for everything below; ggml_cl_miss_cpu_ok() checks the CPU at run time
++// AVX2 + FMA + F16C for everything below; ggml_miss_cpu_ok() checks the CPU at run time
+ #if defined(__clang__)
+ #pragma clang attribute push (__attribute__((target("avx2,fma,f16c"))), apply_to = function)
+ #else
+@@ -77,7 +77,7 @@ bool ggml_cl_miss_cpu_type(ggml_type t) {
+ #endif
+ #endif
+ 
+-#if GGML_CL_MISS_CPU
++#if GGML_MISS_CPU
+ #include <immintrin.h>
+ 
+ // patch 0075: the level, set once when the cache registers a layer
+@@ -87,8 +87,8 @@ bool ggml_cl_miss_cpu_type(ggml_type t) {
+ // inside the hardware prefetcher's reach — and fields 0 (the scale) and 2 (the
+ // signs/qh plane) are unhinted (`code`), so a hint's gain, if any, is expected
+ // in the run's spread rather than a step.
+-static int g_cl_miss_pf = 0;
+-#define GGML_CL_MISS_PF(p) do { if (g_cl_miss_pf >= 1) __builtin_prefetch((const void *) (p), 0, 3); } while (0)
++static int g_miss_pf = 0;
++#define GGML_CL_MISS_PF(p) do { if (g_miss_pf >= 1) __builtin_prefetch((const void *) (p), 0, 3); } while (0)
+ static const int GGML_CL_MISS_PF_AHEAD = 2;   // blocks
+ 
+ namespace {
+@@ -587,12 +587,12 @@ void rows_nt(ggml_type t, const Fields & F, int64_t ne0, const void * const * ac
+ 
+ }  // namespace
+ 
+-size_t ggml_cl_miss_cpu_act_size(ggml_type t, int64_t n) {
++size_t ggml_miss_cpu_act_size(ggml_type t, int64_t n) {
+     if (t == GGML_TYPE_IQ4_NL) return (size_t) (n / QK8_0) * sizeof(block_q8_0);
+     return t == GGML_TYPE_Q2_0 ? (size_t) n + (size_t) (n / 32) * 2 * sizeof(float) : (size_t) (n / QK_K) * sizeof(block_q8_K);
+ }
+ 
+-void ggml_cl_miss_cpu_quant(ggml_type t, const float * x, int64_t n, void * y) {
++void ggml_miss_cpu_quant(ggml_type t, const float * x, int64_t n, void * y) {
+     if (t == GGML_TYPE_Q2_0) {
+         // Strata's act_quant_q8_1: per 32 values s = amax / 127, q = round-half-away(x / s), hx = s x sum(q)
+         int8_t * q = (int8_t *) y;
+@@ -653,13 +653,13 @@ void ggml_cl_miss_cpu_quant(ggml_type t, const float * x, int64_t n, void * y) {
+     }
+ }
+ 
+-void ggml_cl_miss_cpu_rows(ggml_type t, const void * slice, bool planar, int64_t ne0, int64_t ne1,
++void ggml_miss_cpu_rows(ggml_type t, const void * slice, bool planar, int64_t ne0, int64_t ne1,
+                            const void * const * act, int nt, float * const * out, int r0, int r1) {
+     Fields F;
+-    // a type without a field table here (IQ4_NL: ggml_cl_miss_cpu_rows_iq4nl) must not reach this entry:
++    // a type without a field table here (IQ4_NL: ggml_miss_cpu_rows_iq4nl) must not reach this entry:
+     // returning would leave the caller's rows unwritten
+     if (!fields_of(t, (const uint8_t *) slice, planar, ne0, ne1, F)) {
+-        GGML_ABORT("ggml_cl_miss_cpu_rows: no field table for %s", ggml_type_name(t));
++        GGML_ABORT("ggml_miss_cpu_rows: no field table for %s", ggml_type_name(t));
+     }
+     for (int t0 = 0; t0 < nt; t0 += 4) {
+         const int k = nt - t0 < 4 ? nt - t0 : 4;
+@@ -672,11 +672,11 @@ void ggml_cl_miss_cpu_rows(ggml_type t, const void * slice, bool planar, int64_t
+     }
+ }
+ 
+-void ggml_cl_miss_cpu_set_prefetch(int level) {
+-    g_cl_miss_pf = level < 0 ? 0 : level;
++void ggml_miss_cpu_set_prefetch(int level) {
++    g_miss_pf = level < 0 ? 0 : level;
+ }
+ 
+-int ggml_cl_miss_cpu_prefetch_ahead(void) {
++int ggml_miss_cpu_prefetch_ahead(void) {
+     return GGML_CL_MISS_PF_AHEAD;
+ }
+ 
+@@ -689,14 +689,14 @@ int ggml_cl_miss_cpu_prefetch_ahead(void) {
+ // is therefore major faults near 0 and this pass buying nothing — the window's
+ // fault count decides (`measured-here` owed). The reads are volatile: the point
+ // would be the fault, not the value.
+-void ggml_cl_miss_cpu_touch(const void * p, size_t bytes) {
++void ggml_miss_cpu_touch(const void * p, size_t bytes) {
+     const volatile unsigned char * q = (const volatile unsigned char *) p;
+     unsigned char acc = 0;
+     for (size_t o = 0; o < bytes; o += 4096) acc ^= q[o];
+     (void) acc;
+ }
+ 
+-void ggml_cl_miss_cpu_rows_iq4nl(const void * d, const void * q, int64_t blk0, int64_t ne0, int64_t ne1,
++void ggml_miss_cpu_rows_iq4nl(const void * d, const void * q, int64_t blk0, int64_t ne0, int64_t ne1,
+                                  const void * const * act, int nt, float * const * out, int r0, int r1) {
+     (void) ne1;
+     const int nb = (int) (ne0 / QK4_NL);
+@@ -718,13 +718,13 @@ void ggml_cl_miss_cpu_rows_iq4nl(const void * d, const void * q, int64_t blk0, i
+ #pragma GCC pop_options
+ #endif
+ #else
+-bool   ggml_cl_miss_cpu_ok(void) { return false; }
+-bool   ggml_cl_miss_cpu_type(ggml_type) { return false; }
+-size_t ggml_cl_miss_cpu_act_size(ggml_type, int64_t) { return 0; }
+-void   ggml_cl_miss_cpu_quant(ggml_type, const float *, int64_t, void *) {}
+-void   ggml_cl_miss_cpu_rows(ggml_type, const void *, bool, int64_t, int64_t, const void * const *, int, float * const *, int, int) {}
+-void   ggml_cl_miss_cpu_set_prefetch(int) {}
+-int    ggml_cl_miss_cpu_prefetch_ahead(void) { return 0; }
+-void   ggml_cl_miss_cpu_touch(const void *, size_t) {}
+-void   ggml_cl_miss_cpu_rows_iq4nl(const void *, const void *, int64_t, int64_t, int64_t, const void * const *, int, float * const *, int, int) {}
++bool   ggml_miss_cpu_ok(void) { return false; }
++bool   ggml_miss_cpu_type(ggml_type) { return false; }
++size_t ggml_miss_cpu_act_size(ggml_type, int64_t) { return 0; }
++void   ggml_miss_cpu_quant(ggml_type, const float *, int64_t, void *) {}
++void   ggml_miss_cpu_rows(ggml_type, const void *, bool, int64_t, int64_t, const void * const *, int, float * const *, int, int) {}
++void   ggml_miss_cpu_set_prefetch(int) {}
++int    ggml_miss_cpu_prefetch_ahead(void) { return 0; }
++void   ggml_miss_cpu_touch(const void *, size_t) {}
++void   ggml_miss_cpu_rows_iq4nl(const void *, const void *, int64_t, int64_t, int64_t, const void * const *, int, float * const *, int, int) {}
+ #endif
+diff --git a/ggml/src/ggml-opencl/ggml-opencl-miss-cpu.h b/ggml/src/ggml-miss-cpu.h
+similarity index 58%
+rename from ggml/src/ggml-opencl/ggml-opencl-miss-cpu.h
+rename to ggml/src/ggml-miss-cpu.h
+index eec6448..8547a61 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl-miss-cpu.h
++++ b/ggml/src/ggml-miss-cpu.h
+@@ -1,28 +1,28 @@
+ #pragma once
+-// patch 0056: the CPU half of the expert cache's miss path (ggml-opencl-miss-cpu.cpp)
++// patch 0056: the CPU half of the expert cache's miss path (ggml-miss-cpu.cpp)
+ #include "ggml.h"
+ #include <cstddef>
+ #include <cstdint>
+ 
+-bool   ggml_cl_miss_cpu_ok(void);                     // AVX2 + FMA + F16C at run time
+-bool   ggml_cl_miss_cpu_type(ggml_type t);            // IQ2_S, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ3_S, Q2_0, IQ4_NL (split bank: rows_iq4nl)
++bool   ggml_miss_cpu_ok(void);                     // AVX2 + FMA + F16C at run time
++bool   ggml_miss_cpu_type(ggml_type t);            // IQ2_S, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ3_S, Q2_0, IQ4_NL (split bank: rows_iq4nl)
+ // a token's quantized activation for rows of type t over n values: its bytes, and the quantizer
+-size_t ggml_cl_miss_cpu_act_size(ggml_type t, int64_t n);
+-void   ggml_cl_miss_cpu_quant(ggml_type t, const float * x, int64_t n, void * y);
++size_t ggml_miss_cpu_act_size(ggml_type t, int64_t n);
++void   ggml_miss_cpu_quant(ggml_type t, const float * x, int64_t n, void * y);
+ // out[k][r] = row r of the ne0 x ne1 matrix `slice` (in planes when `planar`) . act[k], r in [r0, r1), k < nt
+-void   ggml_cl_miss_cpu_rows(ggml_type t, const void * slice, bool planar, int64_t ne0, int64_t ne1,
++void   ggml_miss_cpu_rows(ggml_type t, const void * slice, bool planar, int64_t ne0, int64_t ne1,
+                              const void * const * act, int nt, float * const * out, int r0, int r1);
+ // the same for an IQ4_NL matrix in the bank's split form (scales d, quants q over the whole tensor); its first block blk0
+-void   ggml_cl_miss_cpu_rows_iq4nl(const void * d, const void * q, int64_t blk0, int64_t ne0, int64_t ne1,
++void   ggml_miss_cpu_rows_iq4nl(const void * d, const void * q, int64_t blk0, int64_t ne0, int64_t ne1,
+                                    const void * const * act, int nt, float * const * out, int r0, int r1);
+ // patch 0075: 0 off (the rows' block-ahead hints and the page-touch pass off),
+ // 1 the rows' hints of the next block's payload field two blocks ahead, 2 also
+ // the page-touch pass at publish (the bank is written at load, so its pages are
+ // resident: the pass is a measurement arm, the window's fault count decides)
+-void   ggml_cl_miss_cpu_set_prefetch(int level);
+-int    ggml_cl_miss_cpu_prefetch_ahead(void);   // blocks the row hint names ahead
++void   ggml_miss_cpu_set_prefetch(int level);
++int    ggml_miss_cpu_prefetch_ahead(void);   // blocks the row hint names ahead
+ // one byte a 4 KiB page of [p, p+bytes): the page-touch pass (see the .cpp's premise)
+-void   ggml_cl_miss_cpu_touch(const void * p, size_t bytes);
++void   ggml_miss_cpu_touch(const void * p, size_t bytes);
+ // n IQ4_NL blocks from i0 on, as GGUF blocks, out of a USM bank that holds the tensor's scales and its
+ // quants as two arrays (ggml_cl_usm_set_tensor): the rows ggml-cpu's dot products read
+-void   ggml_cl_miss_cpu_join_iq4nl(const void * d, const void * q, int64_t i0, int64_t n, void * dst);
++void   ggml_miss_cpu_join_iq4nl(const void * d, const void * q, int64_t i0, int64_t n, void * dst);
+diff --git a/ggml/src/ggml-opencl/CMakeLists.txt b/ggml/src/ggml-opencl/CMakeLists.txt
+index 8bcdf54..0583375 100644
+--- a/ggml/src/ggml-opencl/CMakeLists.txt
++++ b/ggml/src/ggml-opencl/CMakeLists.txt
+@@ -7,8 +7,6 @@ ggml_add_backend_library(${TARGET_NAME}
+                          ggml-opencl.cpp
+                          cl-program-cache.cpp
+                          cl-program-cache.h
+-                         ggml-opencl-miss-cpu.cpp
+-                         ggml-opencl-miss-cpu.h
+                          ggml-opencl-arcwell.cpp
+                          ggml-opencl-arcwell.h
+                          ../../include/ggml-opencl.h)
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 144d11e..001b69a 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -45,7 +45,7 @@
+ #include "ggml-ftrace.h"   // 0278: the Fusionator trace
+ 
+ #include "cl-program-cache.h"
+-#include "ggml-opencl-miss-cpu.h"
++#include "ggml-miss-cpu.h"
+ #include "ggml-opencl-arcwell.h"
+ #include "ggml-opencl-alias.h"
+ // 0071: the int8 DPAS expert GEMM's dispatch rule, the same text the kernel gets
+@@ -32940,7 +32940,7 @@ struct ggml_cl_miss_layer {
+     int   n_slots = 0, n_expert = 0;
+     int   prefetch = 0;          // patch 0075: GGML_OPENCL_CPU_MISS_PREFETCH (0 off)
+     float clamp = 0.0f;
+-    bool  fast  = false;         // patch 0056: all three types on the multi-token kernels (ggml-opencl-miss-cpu.cpp)
++    bool  fast  = false;         // patch 0056: all three types on the multi-token kernels (ggml-miss-cpu.cpp)
+     uint32_t * pub  = nullptr;   // [0] seq, [1] CPU pairs; [16..) their pair index, [16+PMAX..) bank row; floats from 512: x
+     uint32_t * back = nullptr;   // [16] done, [17] failed; [64] count; [65..) pairs; floats from 256: rows
+     uint32_t seq = 0;
+@@ -33011,7 +33011,7 @@ static inline const void * ggml_cl_miss_row(const ggml_cl_miss_layer & L, int k,
+     static const bool split_red = getenv("GGML_OPENCL_CPU_MISS_SPLIT_RED") != nullptr;   // red case: the split read as blocks
+     if (L.split_d[k] != nullptr && !split_red) {
+         // the block index over the whole tensor: the scales and quants arrays span every slice
+-        ggml_cl_miss_cpu_join_iq4nl(L.split_d[k], L.split_q[k], (b * t->ne[1] + row) * bpr, bpr, scratch);
++        ggml_miss_cpu_join_iq4nl(L.split_d[k], L.split_q[k], (b * t->ne[1] + row) * bpr, bpr, scratch);
+         return scratch;
+     }
+     if (!L.planar[k]) {
+@@ -33037,11 +33037,11 @@ static void ggml_cl_miss_fast_rows(const ggml_cl_miss_layer & L, int k, int64_t
+                                    const void * const * act, int nt, float * const * out, int r0, int r1) {
+     if (L.split_d[k] != nullptr) {
+         const int64_t bpr = ne0 / ggml_blck_size(L.bank[k]->type);
+-        ggml_cl_miss_cpu_rows_iq4nl(L.split_d[k], L.split_q[k], b * ne1 * bpr, ne0, ne1, act, nt, out, r0, r1);
++        ggml_miss_cpu_rows_iq4nl(L.split_d[k], L.split_q[k], b * ne1 * bpr, ne0, ne1, act, nt, out, r0, r1);
+         return;
+     }
+     const char * slice = L.bptr[k] + (size_t) b * L.bank[k]->nb[2];
+-    ggml_cl_miss_cpu_rows(L.bank[k]->type, slice, L.planar[k], ne0, ne1, act, nt, out, r0, r1);
++    ggml_miss_cpu_rows(L.bank[k]->type, slice, L.planar[k], ne0, ne1, act, nt, out, r0, r1);
+ }
+ 
+ // patch 0075's cold-page pass: a missed expert's three bank slices, one byte a
+@@ -33066,12 +33066,12 @@ static void ggml_cl_miss_touch(const ggml_cl_miss_layer & L, int64_t b) {
+             const int64_t nblk = bpr * t->ne[1];
+             const size_t  blk = ggml_type_size(t->type);
+             const size_t  qb  = blk - sizeof(ggml_fp16_t);
+-            ggml_cl_miss_cpu_touch(L.split_d[k] + (size_t) b * nblk * sizeof(ggml_fp16_t),
++            ggml_miss_cpu_touch(L.split_d[k] + (size_t) b * nblk * sizeof(ggml_fp16_t),
+                                    (size_t) nblk * sizeof(ggml_fp16_t));
+-            ggml_cl_miss_cpu_touch(L.split_q[k] + (size_t) b * nblk * qb, (size_t) nblk * qb);
++            ggml_miss_cpu_touch(L.split_q[k] + (size_t) b * nblk * qb, (size_t) nblk * qb);
+             continue;
+         }
+-        ggml_cl_miss_cpu_touch(L.bptr[k] + (size_t) b * t->nb[2], (size_t) t->nb[2]);
++        ggml_miss_cpu_touch(L.bptr[k] + (size_t) b * t->nb[2], (size_t) t->nb[2]);
+     }
+ }
+ 
+@@ -33108,14 +33108,14 @@ static void ggml_cl_miss_compute(const ggml_cl_miss_job & job) {
+             g_miss_pool->run((int) grp_b.size(), [&](int task) { ggml_cl_miss_touch(L, grp_b[task]); });
+         }
+         const ggml_type t0 = L.bank[0]->type, t1 = L.bank[1]->type, t2 = L.bank[2]->type;
+-        const size_t a0 = ggml_cl_miss_cpu_act_size(t0, ne_in), a1 = ggml_cl_miss_cpu_act_size(t1, ne_in);
+-        const size_t a2 = ggml_cl_miss_cpu_act_size(t2, ne_ff);
++        const size_t a0 = ggml_miss_cpu_act_size(t0, ne_in), a1 = ggml_miss_cpu_act_size(t1, ne_in);
++        const size_t a2 = ggml_miss_cpu_act_size(t2, ne_ff);
+         static std::vector<char> xq0, xq1, hq;
+         static std::vector<float> g, u, h;
+         xq0.resize(a0 * job.n_tok); xq1.resize(a1 * job.n_tok);
+         for (int t = 0; t < job.n_tok; ++t) {
+-            ggml_cl_miss_cpu_quant(t0, x + t * ne_in, ne_in, xq0.data() + t * a0);
+-            if (t1 != t0) ggml_cl_miss_cpu_quant(t1, x + t * ne_in, ne_in, xq1.data() + t * a1);
++            ggml_miss_cpu_quant(t0, x + t * ne_in, ne_in, xq0.data() + t * a0);
++            if (t1 != t0) ggml_miss_cpu_quant(t1, x + t * ne_in, ne_in, xq1.data() + t * a1);
+         }
+         const char * xq1p = t1 != t0 ? xq1.data() : xq0.data();
+         g.resize((size_t) nm * ne_ff); u.resize((size_t) nm * ne_ff);
+@@ -33143,7 +33143,7 @@ static void ggml_cl_miss_compute(const ggml_cl_miss_job & job) {
+                 if (L.clamp > 0.0f) { sg = std::min(sg, L.clamp); uv = std::max(-L.clamp, std::min(uv, L.clamp)); }
+                 h[i] = sg * uv;
+             }
+-            ggml_cl_miss_cpu_quant(t2, h.data(), ne_ff, hq.data() + m * a2);
++            ggml_miss_cpu_quant(t2, h.data(), ne_ff, hq.data() + m * a2);
+         }
+         const int RD = 128;
+         const int td = (int) ((ne_out + RD - 1) / RD);
+@@ -33331,10 +33331,10 @@ static void ggml_backend_opencl_miss_layer(const ggml_tensor * const * slot, con
+     // major-fault count decides whether it has anything to buy
+     static const int pf = [] { const char * e = getenv("GGML_OPENCL_CPU_MISS_PREFETCH"); return e != nullptr ? atoi(e) : 0; }();
+     L->prefetch = pf;
+-    ggml_cl_miss_cpu_set_prefetch(pf);
++    ggml_miss_cpu_set_prefetch(pf);
+     static const bool mt = getenv("GGML_OPENCL_CPU_MISS_MT") == nullptr || atoi(getenv("GGML_OPENCL_CPU_MISS_MT")) != 0;
+-    L->fast = mt && ggml_cl_miss_cpu_ok();
+-    for (int k = 0; k < 3; ++k) L->fast = L->fast && ggml_cl_miss_cpu_type(bank[k]->type);
++    L->fast = mt && ggml_miss_cpu_ok();
++    for (int k = 0; k < 3; ++k) L->fast = L->fast && ggml_miss_cpu_type(bank[k]->type);
+     g_miss_threads = std::max(1, n_threads);
+     for (int k = 0; k < 3; ++k) g_miss_by_slot[slot[k]] = { L.get(), k };
+     g_miss_layers.push_back(std::move(L));
+diff --git a/ggml/src/ggml-sycl/expert-cache-policy.hpp b/ggml/src/ggml-sycl/expert-cache-policy.hpp
+new file mode 100644
+index 0000000..2bf738a
+--- /dev/null
++++ b/ggml/src/ggml-sycl/expert-cache-policy.hpp
+@@ -0,0 +1,167 @@
++#pragma once
++
++// 0786 (TQ #562): the device-free policy of the expert cache's Wave A3 - the bank stream ring's
++// slot bookkeeping and the CPU-miss doorbell's dispatch rules. Pure functions with no SYCL, no
++// ggml and no device: the SYCL implementation (expert-cache.cpp, miss-cpu.cpp) and the CPU-twin
++// test (tests/test-sycl-expert-cache-waveA3.cpp) run the same rules.
++//
++// The rules are 0032's and 0056's (ggml-opencl.cpp:55759-55870, 33379-33480), stated once here.
++
++#include <cstdint>
++#include <cstdlib>
++
++namespace ggml_sycl_cache_policy {
++
++// ---- the bank stream ring (ggml_backend_sycl_bank_stream_begin / _end) ----
++
++// the ring's K: GGML_SYCL_BANK_STREAM_RING, below 2 gives 4 (the same parse as
++// llama_loan_book::resolve_bank_stream_ring and ggml_cl_bank_stream)
++inline int bank_stream_ring_k(const char * env) {
++    const int v = env != nullptr ? std::atoi(env) : 4;
++    return v >= 2 ? v : 4;
++}
++
++// least tokens in a ubatch for the bank stream: GGML_SYCL_BANK_STREAM_MIN_TOK, default 256
++// (below it the bank is read over the link, as the gather wins there: 173 tokens 1.56 s gathered
++// against 1.84 s streamed, 317 tokens 1.96 against 1.84; measured-here on B60)
++inline int bank_stream_min_tok(const char * env) {
++    return env != nullptr ? std::atoi(env) : 256;
++}
++
++// the ring slot the next copy lands in (one ring, one cursor)
++inline int bank_stream_next_slot(int next, int k) {
++    return (next + 1) % k;
++}
++
++// the last order index a dispatch at `i` issues ahead of its own GEMM: K-1 tensors of lookahead,
++// clamped to the learnt order's last tensor. Lookahead stays inside a graph (decode's swaps
++// rewrite bank entries between graphs).
++inline int bank_stream_ahead(int i, int k, int n) {
++    const int lim = i + k - 1;
++    const int last = n - 1;
++    return lim < last ? lim : last;
++}
++
++// an already-issued tensor at `i` is still in its slot: slot_of[i] >= 0 and holds[slot_of[i]] == i
++// (a deviation from the learnt order reuses slots, and a reused slot no longer holds it: the
++// caller reads the bank over the link instead)
++inline bool bank_stream_slot_holds(int slot_of_i, int held_index) {
++    return slot_of_i >= 0 && held_index == slot_of_i;
++}
++
++// the order is complete: the first tensor of the learnt order again, with at least two tensors
++// (a single-tensor order would never see its first tensor again and would never stream)
++inline bool bank_stream_order_complete(bool seen, int pos, int order_size) {
++    return seen && pos == 0 && order_size >= 2;
++}
++
++// a tensor enters the learnt order only when it is not yet in it
++inline bool bank_stream_is_new(int pos) {
++    return pos < 0;
++}
++
++// the lend bank is not part of the cache's bank set: left out of the learnt order
++inline bool bank_stream_name_excluded(const char * name) {
++    if (name == nullptr) {
++        return false;
++    }
++    size_t ln = 0;
++    while (name[ln] != '\0') {
++        ++ln;
++    }
++    const char * suffix = ".lend.bank";
++    const size_t sl = 10;
++    if (ln < sl) {
++        return false;
++    }
++    for (size_t i = 0; i < sl; ++i) {
++        if (name[ln - sl + i] != suffix[i]) {
++            return false;
++        }
++    }
++    return true;
++}
++
++// a bank tensor is streamed only when it fits a ring slot (the ring is sized to the largest
++// tensor of the learnt order) and its bytes are host USM (a card-side bank has nothing to copy)
++inline bool bank_stream_fits(size_t bytes, size_t max_bytes) {
++    return bytes <= max_bytes;
++}
++
++// ---- the CPU-miss doorbell (ggml_backend_sycl_miss_publish / _merge) ----
++
++// pairs a publish call hands to the CPU: PMAX 128 pairs a call (n_used x tokens), n_tok <= 8
++constexpr int MISS_PMAX = 128;
++constexpr int MISS_MAX_TOK = 8;
++
++// the cap on the missed pairs a decode layer hands over: GGML_SYCL_CPU_MISS_MAX, default 64
++// (every miss of a verify window, 10 experts x <= 4 tokens; 64 beat 32 and 16 on IQ3_XXS)
++inline int miss_cpu_max(const char * env) {
++    const int v = env != nullptr ? std::atoi(env) : 64;
++    return v < 0 ? 0 : v;
++}
++
++// the publish runs at a decode layer's FIRST projection only (projection 2 is the down
++// projection the merge runs after), and once a graph (L.gen == graph_gen: already published)
++inline bool miss_publish_eligible(int k, bool gen_same, int n_tok, int n_used) {
++    if (k == 2) {
++        return false;
++    }
++    if (gen_same) {
++        return false;
++    }
++    if (n_tok <= 0 || n_used <= 0 || n_tok > MISS_MAX_TOK) {
++        return false;
++    }
++    return n_tok * n_used <= MISS_PMAX;
++}
++
++// the merge runs after the DOWN projection (k == 2) of a layer whose publish is pending in this
++// graph: a publish whose merge took another path leaves the job's rows zero (a lost call is not
++// a right token)
++inline bool miss_merge_eligible(int k, bool pending, bool gen_same) {
++    return k == 2 && pending && gen_same;
++}
++
++// the pairs the publish hands to the CPU: the first n_cpu_max ids at or above n_slots (a bank
++// entry; the slot ids are the card's), marked -1 in the ids the projections read so the card
++// skips them and their dst rows read zero until the merge writes them. Returns n (the count);
++// out_pair/out_bank may be null. `ids` is modified in place, as the kernel does.
++inline int miss_scan_ids(int32_t * ids, int n_ids, int n_slots, int n_cpu_max,
++                         int32_t * out_pair, int32_t * out_bank) {
++    int n = 0;
++    for (int p = 0; p < n_ids && n < n_cpu_max; ++p) {
++        const int32_t c = ids[p];
++        if (c >= n_slots) {
++            if (out_pair != nullptr) out_pair[n] = p;
++            if (out_bank != nullptr) out_bank[n] = c - n_slots;
++            ids[p] = -1;
++            ++n;
++        }
++    }
++    return n;
++}
++
++// the merge copies the CPU's rows into the missed pairs: a row `flat` (the pair index in the
++// flattened ids) at `flat * n_embd` floats of the dst, and the CPU's row r (the r-th missed
++// pair) at `256 + r * n_embd` words of the back buffer
++inline int64_t miss_dst_offset(int flat, int n_embd) {
++    return (int64_t) flat * n_embd;
++}
++
++inline int64_t miss_back_row_offset(int r, int n_embd) {
++    return 256 + (int64_t) r * n_embd;
++}
++
++// the layout of the two doorbell buffers (words of uint32_t): pub = [0] seq, [1] n_cpu,
++// [16..) pair index, [16+PMAX..) bank row, floats from 512: x; back = [16] done seq,
++// [17] failed seq, [64] n rows, [65..) flat pair index, floats from 256: rows
++inline size_t miss_pub_words(int64_t n_x) {
++    return (size_t) (512 + (int64_t) 8 * n_x);
++}
++
++inline size_t miss_back_words(int n_embd) {
++    return (size_t) (256 + (int64_t) MISS_PMAX * n_embd);
++}
++
++}  // namespace ggml_sycl_cache_policy
+diff --git a/ggml/src/ggml-sycl/expert-cache.cpp b/ggml/src/ggml-sycl/expert-cache.cpp
+index 6d293db..5c8b8f0 100644
+--- a/ggml/src/ggml-sycl/expert-cache.cpp
++++ b/ggml/src/ggml-sycl/expert-cache.cpp
+@@ -11,10 +11,12 @@
+ // memcpy, and the card-side copies are one memcpy command on a queue.
+ 
+ #include "expert-cache.hpp"
++#include "expert-cache-policy.hpp"
+ 
+ #include "ggml-backend-impl.h"
+ 
+ #include <atomic>
++#include <cstdlib>
+ #include <cstring>
+ #include <limits>
+ #include <map>
+@@ -324,12 +326,270 @@ void ggml_backend_sycl_drain(void) {
+     GGML_LOG_WARN("ggml_sycl: drain: %d device(s), compute and adapt queues finished\n", devices);
+ }
+ 
+-// Wave A has no bank-stream ring yet (Wave A3); the figures are 0 so the spill guard counts
+-// only the buffers that exist
++// 0786 (TQ #562): the bank stream ring - 0032's SYCL twin (ggml-opencl.cpp:55759-55870).
++//
++// The first prefill graph learns the order of its `.bank` tensors (and reads the bank over the
++// link as before); from the next one each `.bank` tensor is copied whole into a ring slot of K
++// device buffers on the adapt/copy queue, K-1 ahead of the GEMM that reads it. A copy waits for
++// the GEMM that last read its slot (bs.used); a GEMM waits for its copy (bs.copied); the graph's
++// first copy waits for the compute queue's work so far (bs.gmark), because decode's swaps rewrite
++// bank entries on that queue between graphs. Lookahead stays inside a graph.
++//
++// The ring's slot holds the bank tensor whole, in the bank's own layout, so a `ggml_tensor` copy
++// with `.data` = the slot is what the GEMM reads (the SYCL form of OpenCL's g_kq_stage_q mirror).
++namespace {
++
++struct bs_slot {
++    void * ptr = nullptr;            // device allocation (GGML_SYCL_MEM_DIRECT)
++    size_t bytes = 0;
++    std::optional<sycl::event> copied;   // the copy that filled it
++    std::optional<sycl::event> used;     // the compute barrier that last read it
++};
++
++struct bs_state {
++    std::vector<const ggml_tensor *> order;   // a prefill graph's bank tensors, in its order
++    std::map<const ggml_tensor *, int> pos;
++    bool   frozen    = false;                 // the order complete: streaming from the next graph
++    size_t max_bytes = 0;
++    std::vector<bs_slot> ring;
++    std::vector<int> slot_of;                 // per order index: its ring slot in this graph
++    std::vector<int> holds;                   // per ring slot: the order index its last copy holds
++    std::vector<const void *> usm_of;         // per order index: its bank's host pointer
++    std::optional<sycl::event> gmark;         // the compute queue at this graph's first copy
++    uint64_t gen = 0;                         // the graph the per-graph state belongs to
++    int next = 0, issued_upto = -1;
++};
++
++std::mutex g_bs_mu;
++std::map<int, bs_state> g_bs;
++
++int bs_k() {
++    static const int v = ggml_sycl_cache_policy::bank_stream_ring_k(getenv("GGML_SYCL_BANK_STREAM_RING"));
++    return v;
++}
++
++int bs_min_tok() {
++    static const int v = ggml_sycl_cache_policy::bank_stream_min_tok(getenv("GGML_SYCL_BANK_STREAM_MIN_TOK"));
++    return v;
++}
++
++bool bs_on() {
++    static const bool on = [] {
++        const char * e = getenv("GGML_SYCL_BANK_STREAM");
++        return e != nullptr && atoi(e) != 0;
++    }();
++    return on;
++}
++
++void bs_release(int device, bs_state & bs) {
++    ggml_sycl_set_device(device);
++    auto & qd = dpct::dev_mgr::instance().get_device(device).default_queue();
++    SYCL_CHECK(CHECK_TRY_ERROR(qd.wait()));
++    for (bs_slot & b : bs.ring) {
++        if (b.ptr != nullptr) {
++            SYCL_CHECK(CHECK_TRY_ERROR(ggml_sycl_free_device(b.ptr, qd)));
++            b.ptr = nullptr;
++            b.bytes = 0;
++        }
++        b.copied.reset();
++        b.used.reset();
++    }
++    bs.ring.clear();
++    bs.order.clear();
++    bs.pos.clear();
++    bs.usm_of.clear();
++    bs.slot_of.clear();
++    bs.holds.clear();
++    bs.gmark.reset();
++    bs.max_bytes = 0;
++    bs.frozen = false;
++    bs.issued_upto = -1;
++    bs.next = 0;
++    bs.gen = 0;
++}
++
++} // namespace
++
++// the ring's bytes (its K slots) and the largest bank tensor a slot holds: the spill guard's
++// figures (ggml_backend_opencl_bank_stream_ring's contract)
+ void ggml_backend_sycl_bank_stream_ring(ggml_backend_dev_t dev, size_t * ring_bytes, size_t * max_bytes) {
+     *ring_bytes = 0;
+     *max_bytes  = 0;
+-    GGML_UNUSED(dev);
++    if (dev == nullptr || dev->context == nullptr) {
++        return;
++    }
++    const int device = ggml_backend_sycl_device_index(dev);
++    std::lock_guard<std::mutex> lk(g_bs_mu);
++    auto it = g_bs.find(device);
++    if (it == g_bs.end()) {
++        return;
++    }
++    const bs_state & bs = it->second;
++    *max_bytes = bs.max_bytes;
++    for (const bs_slot & b : bs.ring) {
++        *ring_bytes += b.bytes;
++    }
++}
++
++// called at the dispatch of a prefill MUL_MAT_ID on an expert cache's USM host bank: returns
++// true with *base the ring slot holding src0 whole and *slot the slot to release after the GEMM
++// is enqueued (ggml_backend_sycl_bank_stream_end). false: read the bank over the link as before.
++bool ggml_backend_sycl_bank_stream_begin(const ggml_tensor * src0, int64_t n_tok, const void ** base, int * slot) {
++    if (base != nullptr) *base = nullptr;
++    if (slot != nullptr) *slot = -1;
++    if (!bs_on() || src0 == nullptr || n_tok < bs_min_tok()) {
++        return false;
++    }
++    if (src0->type == GGML_TYPE_IQ4_NL) {
++        return false;   // not a plain whole-tensor copy
++    }
++    {
++        // the loan's lend bank is not part of the cache's bank set: left out of the learnt order
++        if (ggml_sycl_cache_policy::bank_stream_name_excluded(ggml_get_name(src0))) {
++            return false;
++        }
++    }
++    const void * usm = ggml_sycl_cache_tensor_usm(src0);
++    if (usm == nullptr) {
++        return false;   // a card-side bank: nothing to stream
++    }
++    const int device = ggml_sycl_cache_tensor_device(src0);
++    const queue_ptr cq = ggml_sycl_cache_tensor_stream(src0);
++    const size_t bytes = src0->nb[2] * (size_t) src0->ne[2];
++
++    std::lock_guard<std::mutex> lk(g_bs_mu);
++    bs_state & bs = g_bs[device];
++    const int K = bs_k();
++    if (!bs.frozen) {
++        auto it = bs.pos.find(src0);
++        if (it == bs.pos.end()) {
++            bs.pos[src0] = (int) bs.order.size();
++            bs.order.push_back(src0);
++            bs.usm_of.push_back(usm);
++            bs.max_bytes = std::max(bs.max_bytes, bytes);
++            return false;
++        }
++        if (it->second != 0 || bs.order.size() < 2) {
++            return false;
++        }
++        // the first tensor again: a new graph, the order complete
++        ggml_sycl_set_device(device);
++        auto & qd = dpct::dev_mgr::instance().get_device(device).default_queue();
++        if (bs.ring.empty()) {
++            bs.ring.resize((size_t) K);
++        }
++        for (bs_slot & b : bs.ring) {
++            if (b.ptr != nullptr && b.bytes < bs.max_bytes) {
++                SYCL_CHECK(CHECK_TRY_ERROR(qd.wait()));
++                SYCL_CHECK(CHECK_TRY_ERROR(ggml_sycl_free_device(b.ptr, qd)));
++                b.ptr = nullptr;
++                b.bytes = 0;
++            }
++            if (b.ptr == nullptr) {
++                b.ptr = ggml_sycl_malloc_device(bs.max_bytes, qd, GGML_SYCL_MEM_DIRECT);
++                if (b.ptr == nullptr) {
++                    return false;
++                }
++                b.bytes = bs.max_bytes;
++            }
++            b.copied.reset();
++            b.used.reset();
++        }
++        bs.holds.assign(bs.ring.size(), -1);
++        bs.slot_of.assign(bs.order.size(), -1);
++        bs.next = 0;
++        bs.gen = 0;
++        bs.issued_upto = -1;
++        bs.frozen = true;
++        GGML_LOG_WARN("ggml_sycl: bank stream: %zu bank tensors a prefill graph, a ring of %d x %.1f MiB\n",
++                      bs.order.size(), (int) bs.ring.size(), bs.max_bytes / 1048576.0);
++    }
++    auto it = bs.pos.find(src0);
++    if (it == bs.pos.end() || bytes > bs.max_bytes) {
++        return false;
++    }
++    const int i = it->second;
++    if (bs.usm_of[(size_t) i] != usm) {
++        // another model's buffers (an unload and reload in this process): learn again
++        bs_release(device, bs);
++        return false;
++    }
++    const uint64_t gen = ggml_backend_sycl_graph_gen();
++    if (bs.gen != gen) {
++        // a new graph: nothing issued for it yet, and its copies wait for the compute queue's
++        // work so far (decode's swaps rewrite bank entries on that queue between graphs)
++        bs.gen = gen;
++        bs.issued_upto = i - 1;   // a graph entering the order at i issues from i
++        std::fill(bs.holds.begin(), bs.holds.end(), -1);
++        std::fill(bs.slot_of.begin(), bs.slot_of.end(), -1);
++        bs.gmark = cq->ext_oneapi_submit_barrier();
++    }
++    sycl::queue & aq = adapt_queue(device);
++    const int K_ring = (int) bs.ring.size();
++    auto issue = [&](int j) {
++        const ggml_tensor * t = bs.order[(size_t) j];
++        const char * src = (const char *) bs.usm_of[(size_t) j];
++        const int s = bs.next;
++        bs.next = (bs.next + 1) % K_ring;
++        bs_slot & b = bs.ring[(size_t) s];
++        if (b.used.has_value()) {
++            // the GEMM that last read the slot, and the main queue's work before this graph
++            SYCL_CHECK(CHECK_TRY_ERROR(aq.ext_oneapi_submit_barrier({ *b.used })));
++            b.used.reset();
++        }
++        if (bs.gmark.has_value()) {
++            SYCL_CHECK(CHECK_TRY_ERROR(aq.ext_oneapi_submit_barrier({ *bs.gmark })));
++        }
++        SYCL_CHECK(CHECK_TRY_ERROR(b.copied = aq.memcpy(b.ptr, src, t->nb[2] * (size_t) t->ne[2])));
++        bs.slot_of[(size_t) j] = s;
++        bs.holds[(size_t) s]   = j;
++        bs.issued_upto = j;
++    };
++    if (bs.issued_upto >= i) {
++        // issued ahead: only if its slot still holds it (a deviation from the learnt order reuses slots)
++        const int sl = bs.slot_of[(size_t) i];
++        const int held = sl >= 0 ? bs.holds[(size_t) sl] : -1;
++        if (!ggml_sycl_cache_policy::bank_stream_slot_holds(sl, held)) {
++            return false;   // read over the link
++        }
++    } else {
++        while (bs.issued_upto < i) {
++            issue(bs.issued_upto + 1);
++        }
++    }
++    const int s = bs.slot_of[(size_t) i];
++    // the next ring-1 tensors of this graph, behind the GEMMs that free their slots
++    const int ahead = ggml_sycl_cache_policy::bank_stream_ahead(i, K_ring, (int) bs.order.size());
++    while (bs.issued_upto < ahead) {
++        issue(bs.issued_upto + 1);
++    }
++    // the GEMM waits for its copy: a barrier on the compute queue behind copied[s]
++    if (bs.ring[(size_t) s].copied.has_value()) {
++        SYCL_CHECK(CHECK_TRY_ERROR(cq->ext_oneapi_submit_barrier({ *bs.ring[(size_t) s].copied })));
++    }
++    if (base != nullptr) *base = bs.ring[(size_t) s].ptr;
++    if (slot != nullptr) *slot = s;
++    return true;
++}
++
++// after the GEMM that read the slot is enqueued: a barrier on the compute queue is the slot's
++// last reader, and the next copy into it waits for that barrier
++void ggml_backend_sycl_bank_stream_end(int slot, int device) {
++    if (slot < 0) {
++        return;
++    }
++    std::lock_guard<std::mutex> lk(g_bs_mu);
++    auto it = g_bs.find(device);
++    if (it == g_bs.end()) {
++        return;
++    }
++    bs_state & bs = it->second;
++    if (slot >= (int) bs.ring.size()) {
++        return;
++    }
++    ggml_sycl_set_device(device);
++    auto & cq = dpct::dev_mgr::instance().get_device(device).default_queue();
++    bs.ring[(size_t) slot].used = cq.ext_oneapi_submit_barrier();
+ }
+ 
+ void ggml_backend_sycl_pair_bank(const ggml_tensor * slot, const ggml_tensor * bank, int n_split) {
+@@ -456,14 +716,66 @@ void ggml_backend_sycl_adapt_finish(const ggml_tensor * t) {
+ 
+ // ---- the device argmax folds ----
+ 
++// 0786 (TQ #562): the post-stall fix. The folds used to read their 16 (largest, index) pairs
++// back with a blocking `memcpy().wait()` on the in-order compute queue - which waits for the
++// whole graph to finish inside decode()'s post bracket (the 134.5 ms/tok post on the B70 leg,
++// the twin of compute's 125.4 ms). The SYCL form of OpenCL's GGML_OPENCL_ARGMAX_READ=0 path
++// (ggml-opencl.cpp:35093): the kernel writes its pairs straight into a USM host staging area (a
++// sycl::malloc_host pointer is device-dereferenceable), a pending fold is recorded, and the fold
++// into *dst happens in ggml_backend_sycl_sync_flush() at the backend's synchronize - the one
++// wait the caller owes anyway (llama_get_logits_argmax synchronizes first). GGML_SYCL_ARGMAX_READ=1
++// keeps the blocking 128-byte read.
+ namespace {
+ std::mutex g_argmax_mu;
+ struct argmax_scratch {
+-    float * parts = nullptr;   // 16 * 2 words, device memory
++    float * parts = nullptr;   // 16 * 2 words, device memory (the blocking-read path)
+     uint32_t * bits = nullptr; // mask words, device memory
+     size_t bits_cap = 0;
++    char * usm_read = nullptr; // the staging area (USM host), 8 MiB
++    size_t usm_read_cap = 0, usm_read_used = 0;
++    struct pending_t { int32_t * dst; size_t off; uint32_t n; bool masked; };
++    std::vector<pending_t> pending;
+ };
+ std::map<int, argmax_scratch> g_argmax;
++
++bool argmax_by_read() {
++    static const bool v = [] {
++        const char * e = getenv("GGML_SYCL_ARGMAX_READ");
++        return e != nullptr && atoi(e) != 0;
++    }();
++    return v;
++}
++
++int32_t argmax_fold(const float * parts, uint32_t n, bool masked) {
++    float    top  = parts[0];
++    uint32_t best = ((const uint32_t *) parts)[1];
++    for (int g = 1; g < ARGMAX_GROUPS; ++g) {
++        if (parts[2 * g] > top) {
++            top  = parts[2 * g];
++            best = ((const uint32_t *) parts)[2 * g + 1];
++        }
++    }
++    return masked ? (best < n ? (int32_t) best : -1) : (int32_t) best;
++}
++
++// true: the fold was staged into USM host memory (the pending list holds it); false: fall back
++// to the blocking read of the device pairs
++
++} // namespace
++
++// fold the staged argmax results into their destinations; called from ggml_backend_sycl_synchronize
++// after its queue wait (the pairs are complete then)
++void ggml_backend_sycl_sync_flush(void) {
++    std::lock_guard<std::mutex> lk(g_argmax_mu);
++    for (auto & kv : g_argmax) {
++        argmax_scratch & s = kv.second;
++        for (const auto & p : s.pending) {
++            const float * parts = (const float *) (s.usm_read + p.off);
++            *(p.dst) = argmax_fold(parts, p.n, p.masked);
++        }
++        s.pending.clear();
++        s.usm_read_used = 0;
++    }
+ }
+ 
+ bool ggml_backend_sycl_argmax_async(const ggml_tensor * t, int32_t * dst) {
+@@ -476,6 +788,23 @@ bool ggml_backend_sycl_argmax_async(const ggml_tensor * t, int32_t * dst) {
+     const queue_ptr stream = ggml_sycl_cache_tensor_stream(t);
+     std::lock_guard<std::mutex> lk(g_argmax_mu);
+     argmax_scratch & s = g_argmax[device];
++    if (!argmax_by_read()) {
++        // deferred: the kernel writes its pairs into USM host memory, folded at the synchronize
++        if (s.usm_read == nullptr) {
++            ggml_sycl_set_device(device);
++            s.usm_read = (char *) sycl::malloc_host(8u << 20, *stream);
++            s.usm_read_cap = s.usm_read != nullptr ? (8u << 20) : 0;
++            s.usm_read_used = 0;
++        }
++        const size_t at = (s.usm_read_used + 63) & ~(size_t) 63;
++        if (s.usm_read != nullptr && at + (size_t) ARGMAX_GROUPS * 8 <= s.usm_read_cap) {
++            ggml_sycl_set_device(device);
++            argmax_first_f32_sycl((const float *) t->data, n, (float *) (s.usm_read + at), stream);
++            s.pending.push_back({ dst, at, (uint32_t) n, false });
++            s.usm_read_used = at + (size_t) ARGMAX_GROUPS * 8;
++            return true;
++        }
++    }
+     if (s.parts == nullptr) {
+         s.parts = (float *) ggml_sycl_malloc_device((size_t) ARGMAX_GROUPS * 8, *stream, GGML_SYCL_MEM_DIRECT);
+         if (s.parts == nullptr) {
+@@ -486,15 +815,7 @@ bool ggml_backend_sycl_argmax_async(const ggml_tensor * t, int32_t * dst) {
+     argmax_first_f32_sycl((const float *) t->data, n, s.parts, stream);
+     union { float f[ARGMAX_GROUPS * 2]; uint32_t u[ARGMAX_GROUPS * 2]; } parts;
+     SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(parts.f, s.parts, (size_t) ARGMAX_GROUPS * 8).wait()));
+-    float    top  = parts.f[0];
+-    uint32_t best = parts.u[1];
+-    for (int g = 1; g < ARGMAX_GROUPS; ++g) {
+-        if (parts.f[2 * g] > top) {
+-            top  = parts.f[2 * g];
+-            best = parts.u[2 * g + 1];
+-        }
+-    }
+-    *dst = (int32_t) best;
++    *dst = argmax_fold(parts.f, (uint32_t) n, false);
+     return true;
+ }
+ 
+@@ -512,12 +833,6 @@ bool ggml_backend_sycl_argmax_mask_async(const ggml_tensor * t, const uint32_t *
+     const queue_ptr stream = ggml_sycl_cache_tensor_stream(t);
+     std::lock_guard<std::mutex> lk(g_argmax_mu);
+     argmax_scratch & s = g_argmax[device];
+-    if (s.parts == nullptr) {
+-        s.parts = (float *) ggml_sycl_malloc_device((size_t) ARGMAX_GROUPS * 8, *stream, GGML_SYCL_MEM_DIRECT);
+-        if (s.parts == nullptr) {
+-            return false;
+-        }
+-    }
+     if (s.bits == nullptr || s.bits_cap < need) {
+         if (s.bits != nullptr) {
+             SYCL_CHECK(CHECK_TRY_ERROR(ggml_sycl_free_device(s.bits, *stream)));
+@@ -532,17 +847,31 @@ bool ggml_backend_sycl_argmax_mask_async(const ggml_tensor * t, const uint32_t *
+     }
+     ggml_sycl_set_device(device);
+     SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(s.bits, bits, need * sizeof(uint32_t))));
++    if (!argmax_by_read()) {
++        // deferred: the masked fold writes its pairs into USM host memory too, folded at the
++        // synchronize (the same path as the plain fold)
++        if (s.usm_read == nullptr) {
++            s.usm_read = (char *) sycl::malloc_host(8u << 20, *stream);
++            s.usm_read_cap = s.usm_read != nullptr ? (8u << 20) : 0;
++            s.usm_read_used = 0;
++        }
++        const size_t at = (s.usm_read_used + 63) & ~(size_t) 63;
++        if (s.usm_read != nullptr && at + (size_t) ARGMAX_GROUPS * 8 <= s.usm_read_cap) {
++            argmax_mask_f32_sycl((const float *) t->data, n, s.bits, (float *) (s.usm_read + at), stream);
++            s.pending.push_back({ dst, at, (uint32_t) n, true });
++            s.usm_read_used = at + (size_t) ARGMAX_GROUPS * 8;
++            return true;
++        }
++    }
++    if (s.parts == nullptr) {
++        s.parts = (float *) ggml_sycl_malloc_device((size_t) ARGMAX_GROUPS * 8, *stream, GGML_SYCL_MEM_DIRECT);
++        if (s.parts == nullptr) {
++            return false;
++        }
++    }
+     argmax_mask_f32_sycl((const float *) t->data, n, s.bits, s.parts, stream);
+     union { float f[ARGMAX_GROUPS * 2]; uint32_t u[ARGMAX_GROUPS * 2]; } parts;
+     SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(parts.f, s.parts, (size_t) ARGMAX_GROUPS * 8).wait()));
+-    float    top  = parts.f[0];
+-    uint32_t best = parts.u[1];
+-    for (int g = 1; g < ARGMAX_GROUPS; ++g) {
+-        if (parts.f[2 * g] > top) {
+-            top  = parts.f[2 * g];
+-            best = parts.u[2 * g + 1];
+-        }
+-    }
+-    *dst = best < (uint32_t) n ? (int32_t) best : -1;
++    *dst = argmax_fold(parts.f, (uint32_t) n, true);
+     return true;
+ }
+diff --git a/ggml/src/ggml-sycl/expert-cache.hpp b/ggml/src/ggml-sycl/expert-cache.hpp
+index 5a73979..21172e7 100644
+--- a/ggml/src/ggml-sycl/expert-cache.hpp
++++ b/ggml/src/ggml-sycl/expert-cache.hpp
+@@ -37,6 +37,26 @@ void ggml_backend_sycl_lend_perturb(ggml_tensor * dst, int64_t row);
+ void ggml_backend_sycl_drain(void);
+ void ggml_backend_sycl_bank_stream_ring(ggml_backend_dev_t dev, size_t * ring_bytes, size_t * max_bytes);
+ 
++// 0786 (TQ #562): the bank stream ring (0032's SYCL twin). A prefill GEMM on an expert cache's
++// USM host bank reads a ring slot on the card instead of the bank over the link: the tensor is
++// copied whole into a ring of K device slots on the dedicated copy (adapt) queue, K-1 ahead of
++// the GEMM that reads it. begin() returns true with *base the ring slot holding src0 whole and
++// *slot the slot to release after the GEMM is enqueued; end() records the compute queue's barrier
++// as the slot's last reader (the next copy into the slot waits for it). Both return false / do
++// nothing when GGML_SYCL_BANK_STREAM is off, the ubatch is short, or the order is still learning.
++bool ggml_backend_sycl_bank_stream_begin(const ggml_tensor * src0, int64_t n_tok, const void ** base, int * slot);
++void ggml_backend_sycl_bank_stream_end(int slot, int device);
++
++// 0786: the graph generation the CPU-miss doorbell keys its once-a-graph publish on (the twin of
++// OpenCL's backend_ctx->graph_gen, incremented at every graph_compute)
++uint64_t ggml_backend_sycl_graph_gen(void);
++
++// 0786 (TQ #562): the deferred readback fold (the twin of OpenCL's ggml_cl_usm_read_flush): the
++// argmax folds write their (largest, index) pairs into USM host memory and the fold into *dst
++// happens here, at the backend's synchronize, so the decode's post bracket never blocks on the
++// graph. Called by ggml_backend_sycl_synchronize after its queue wait.
++void ggml_backend_sycl_sync_flush(void);
++
+ void ggml_backend_sycl_pair_bank(const ggml_tensor * slot, const ggml_tensor * bank, int n_split);
+ const void * ggml_backend_sycl_usm_ptr(const ggml_tensor * t);
+ void ggml_backend_sycl_reserve_gather(ggml_backend_dev_t dev, size_t q, size_t d);
+@@ -48,7 +68,9 @@ int  ggml_backend_sycl_adapt_record(const ggml_tensor * t);
+ bool ggml_backend_sycl_adapt_done(const ggml_tensor * t, int ticket);
+ void ggml_backend_sycl_adapt_finish(const ggml_tensor * t);
+ 
+-// the device argmax folds (0612's twins): the first index of the largest (unmasked) f32 element
++// the device argmax folds (0612's twins): the first index of the largest (unmasked) f32 element.
++// 0786: GGML_SYCL_ARGMAX_READ=0 (default) writes the 16 (largest, index) pairs into USM host
++// memory and sets *dst at the backend's synchronize; =1 keeps the blocking 128-byte read.
+ bool ggml_backend_sycl_argmax_async(const ggml_tensor * t, int32_t * dst);
+ bool ggml_backend_sycl_argmax_mask_async(const ggml_tensor * t, const uint32_t * bits, size_t n_words, int32_t * dst);
+ 
+diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
+index 22434ca..7709e93 100644
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -111,6 +111,7 @@ thread_local const char * g_sycl_ftrace_kernel = nullptr;
+ #include "ggml-sycl/verify-walk.hpp"
+ #include "ggml-sycl/dflash-walk.hpp"
+ #include "ggml-sycl/expert-cache.hpp"
++#include "ggml-sycl/miss-cpu.hpp"
+ 
+ #define MEM_SIZE_2M	0x00200000
+ #define MEM_SIZE_1G	0x40000000
+@@ -161,6 +162,10 @@ int g_ggml_sycl_enable_graph = 0;
+ // allocations go to sycl::malloc_host (an expert cache's host bank, device-dereferenceable)
+ bool g_ggml_sycl_alloc_host = false;
+ void ggml_sycl_set_cache_alloc_host(bool host) { g_ggml_sycl_alloc_host = host; }
++// 0786 (TQ #562): the graph generation the CPU-miss doorbell keys its once-a-graph publish on
++// (the twin of OpenCL's backend_ctx->graph_gen, incremented at every graph_compute)
++uint64_t g_ggml_sycl_graph_gen = 0;
++uint64_t ggml_backend_sycl_graph_gen(void) { return g_ggml_sycl_graph_gen; }
+ int g_ggml_sycl_enable_dnn = 1;
+ int g_ggml_sycl_dnn_deterministic = 1;
+ int g_ggml_sycl_fa_onednn = 1;
+@@ -6532,7 +6537,13 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
+     const int64_t n_ids = ids->ne[0];
+ 
+     if (ne12 == 1) {
++        // 0786 (TQ #562): a decode layer's misses to the CPU, published before its first projection
++        // (the per-pair matvec writes zeros for the -1 pairs the publish hands over)
++        if (ggml_backend_sycl_miss_active() && ggml_sycl_tensor_is_cache_name(src0)) {
++            ggml_backend_sycl_miss_publish(src0, src1, ids, (int) ne12, (int) n_ids);
++        }
+         if (ggml_sycl_mul_mat_id_mmvq_fused(ctx, src0, src1, ids, dst)) {
++            ggml_backend_sycl_miss_merge(src0, dst);
+             return;
+         }
+         // 0784 (B1): an expert cache's slot tensor must never reach the arms below with bank
+@@ -6548,13 +6559,36 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
+         // index the slot tensor directly and would read a bank id out of bounds; the per-token
+         // bank-direct fused path is the only safe handler, so a decline aborts. (ne12 > 8 is
+         // prefill: the slot loan keeps every routed expert slot-resident there, ids < n_split.)
++        if (ggml_backend_sycl_miss_active() && ggml_sycl_tensor_is_cache_name(src0)) {
++            ggml_backend_sycl_miss_publish(src0, src1, ids, (int) ne12, (int) n_ids);
++        }
+         if (!ggml_sycl_mul_mat_id_mmvq_fused_multitok(ctx, src0, src1, ids, dst)) {
+             GGML_ABORT("mul_mat_id: the expert cache's slot tensor has no safe path for %ld tokens (the fused MMVQ declined)", (long) ne12);
+         }
++        ggml_backend_sycl_miss_merge(src0, dst);
+         return;
+     }
+     GGML_ASSERT(!ggml_sycl_mul_mat_id_should_use_mmvq(dst));
+ 
++    // 0786 (TQ #562): the bank stream ring - a prefill GEMM on an expert cache's USM host bank
++    // reads a ring slot on the card instead of the bank over the link (GGML_SYCL_BANK_STREAM).
++    // Only a `.bank` tensor (the two-branch prefill bank; a paired slot tensor is decode's and
++    // a card-side bank has nothing to stream); the slot is released after the GEMM is enqueued.
++    const void * bs_base = nullptr;
++    int          bs_slot = -1;
++    if (ne12 > 8 && ggml_sycl_tensor_is_cache_name(src0) && src0->type != GGML_TYPE_IQ4_NL) {
++        const char * nm = src0->name;
++        const size_t ln = strlen(nm);
++        if (ln > 5 && strcmp(nm + ln - 5, ".bank") == 0) {
++            ggml_backend_sycl_bank_stream_begin(src0, ne12, &bs_base, &bs_slot);
++        }
++    }
++    struct bs_release_t {
++        int slot; int device;
++        ~bs_release_t() { if (slot >= 0) ggml_backend_sycl_bank_stream_end(slot, device); }
++    } bs_release_ { bs_slot, ctx.device };
++    const void * src0_w = bs_base != nullptr ? bs_base : src0->data;
++
+     // The per-expert loop below reads the experts in whatever layout they have: reorder MXFP4 here as well, so prompt processing does not depend on a single-token decode having run first.
+     if (src0->type == GGML_TYPE_MXFP4 || src0->type == GGML_TYPE_Q8_0) {
+         opt_for_reorder_id(&ctx, src0);
+@@ -6567,7 +6601,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
+         const bool reordered = src0->extra && ((const ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder;
+         const ggml_sycl_grouped_gemm_rows src1_rows = { (char *) src1->data, nullptr, ne11, nb11, nb12 };
+         const ggml_sycl_grouped_gemm_rows dst_rows = { (char *) dst->data, nullptr, ne1, nb1, nb2 };
+-        if (ggml_sycl_grouped_gemm_iq4nl_i8_xe2(src0->type, src0->data, nb02, src1_rows, dst_rows,
++        if (ggml_sycl_grouped_gemm_iq4nl_i8_xe2(src0->type, src0_w, nb02, src1_rows, dst_rows,
+                 (const int32_t *) ids->data, ids->nb[1], n_as, n_ids, ids->ne[1], ne01, ne10, reordered,
+                 ctx.pool(), stream)) {
+             g_sycl_ftrace_kernel = "sycl_mmid_iq4nl_i8_dpas";
+@@ -6589,7 +6623,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
+         const bool reordered = src0->extra && ((const ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder;
+         const ggml_sycl_grouped_gemm_rows src1_rows = { (char *) src1->data, nullptr, ne11, nb11, nb12 };
+         const ggml_sycl_grouped_gemm_rows dst_rows = { (char *) dst->data, nullptr, ne1, nb1, nb2 };
+-        if (ggml_sycl_grouped_gemm_q4k_i8_xe2(src0->type, src0->data, nb02, src1_rows, dst_rows,
++        if (ggml_sycl_grouped_gemm_q4k_i8_xe2(src0->type, src0_w, nb02, src1_rows, dst_rows,
+                 (const int32_t *) ids->data, ids->nb[1], n_as, n_ids, ids->ne[1], ne01, ne10, reordered,
+                 ctx.pool(), stream)) {
+             g_sycl_ftrace_kernel = "sycl_mmid_q4k_i8_dpas";
+@@ -6603,7 +6637,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
+         const bool reordered = src0->extra && ((const ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder;
+         const ggml_sycl_grouped_gemm_rows src1_rows = { (char *) src1->data, nullptr, ne11, nb11, nb12 };
+         const ggml_sycl_grouped_gemm_rows dst_rows  = { (char *) dst->data, nullptr, ne1, nb1, nb2 };
+-        if (reordered && ggml_sycl_grouped_gemm_q8_0_i8_xe2(src0->type, src0->data, nb02, src1_rows, dst_rows,
++        if (reordered && ggml_sycl_grouped_gemm_q8_0_i8_xe2(src0->type, src0_w, nb02, src1_rows, dst_rows,
+                 (const int32_t *) ids->data, ids->nb[1], n_as, n_ids, ids->ne[1], ne01, ne10, reordered,
+                 ctx.pool(), stream)) {
+             g_sycl_ftrace_kernel = "sycl_mmid_q8_0_i8_dpas";
+@@ -6645,7 +6679,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
+         const bool reordered = src0->extra && ((const ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder;
+         const ggml_sycl_grouped_gemm_rows src1_rows = { (char *) src1->data, nullptr, ne11, nb11, nb12 };
+         const ggml_sycl_grouped_gemm_rows dst_rows = { (char *) dst->data, nullptr, ne1, nb1, nb2 };
+-        if (ggml_sycl_grouped_gemm_kquant_i8_xe2(src0->type, src0->data, nb02, src1_rows, dst_rows,
++        if (ggml_sycl_grouped_gemm_kquant_i8_xe2(src0->type, src0_w, nb02, src1_rows, dst_rows,
+                 (const int32_t *) ids->data, ids->nb[1], n_as, n_ids, ids->ne[1], ne01, ne10, reordered,
+                 ctx.pool(), stream)) {
+             g_sycl_ftrace_kernel = "sycl_mmid_kquant_i8_dpas";
+@@ -6671,7 +6705,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
+         const bool reordered = src0->extra && ((const ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder;
+         const ggml_sycl_grouped_gemm_rows src1_rows = { (char *) src1->data, nullptr, ne11, nb11, nb12 };
+         const ggml_sycl_grouped_gemm_rows dst_rows = { (char *) dst->data, nullptr, ne1, nb1, nb2 };
+-        if (ggml_sycl_grouped_gemm_iq3s_i8_xe2(src0->type, src0->data, nb02, src1_rows, dst_rows,
++        if (ggml_sycl_grouped_gemm_iq3s_i8_xe2(src0->type, src0_w, nb02, src1_rows, dst_rows,
+                 (const int32_t *) ids->data, ids->nb[1], n_as, n_ids, ids->ne[1], ne01, ne10, reordered,
+                 ctx.pool(), stream)) {
+             g_sycl_ftrace_kernel = "sycl_mmid_iq3s_i8_dpas";
+@@ -6688,7 +6722,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
+         const bool reordered = src0->extra && ((const ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder;
+         const ggml_sycl_grouped_gemm_rows src1_rows = { (char *) src1->data, nullptr, ne11, nb11, nb12 };
+         const ggml_sycl_grouped_gemm_rows dst_rows = { (char *) dst->data, nullptr, ne1, nb1, nb2 };
+-        if (ggml_sycl_grouped_dequant_gemm_device(src0->type, reordered, src0->data, nb02, src1_rows,
++        if (ggml_sycl_grouped_dequant_gemm_device(src0->type, reordered, src0_w, nb02, src1_rows,
+                 ggml_sycl_src1_prec(dst), dst_rows, (const int32_t *) ids->data, ids->nb[1], n_as, n_ids,
+                 ids->ne[1], ne01, ne10, ctx.pool(), stream)) {
+             // the device schedule drops skipped slots (id == -1), so their dst rows are zeroed here
+@@ -6728,7 +6762,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
+     ggml_tensor src1_row = *src1;
+     ggml_tensor dst_row = *dst;
+ 
+-    char *src0_original = (char *)src0->data;
++    char *src0_original = (char *)src0_w;
+     char *src1_original = (char *)src1->data;
+     char *dst_original = (char *)dst->data;
+ 
+@@ -7552,6 +7586,9 @@ static void ggml_backend_sycl_synchronize(ggml_backend_t backend) try {
+     ggml_backend_sycl_context * sycl_ctx = (ggml_backend_sycl_context *)backend->context;
+     const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
+     SYCL_CHECK(CHECK_TRY_ERROR((stream)->wait()));
++    // 0786: the deferred readback fold (the twin of OpenCL's ggml_cl_usm_read_flush): the argmax
++    // folds wrote their (largest, index) pairs into USM host memory; fold them into *dst here
++    ggml_backend_sycl_sync_flush();
+ 
+     GGML_UNUSED(backend);
+ }
+@@ -10222,6 +10259,7 @@ static int64_t ggml_sycl_graph_now_ns() {
+ 
+ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+     auto * sycl_ctx = static_cast<ggml_backend_sycl_context *>(backend->context);
++    g_ggml_sycl_graph_gen++;
+ 
+     // set the device on every call: a graph replay does not go through
+     // ggml_backend_sycl_graph_compute_impl()
+@@ -11919,6 +11957,9 @@ static void *ggml_backend_sycl_reg_get_proc_address(ggml_backend_reg_t reg, cons
+     if (strcmp(name, "ggml_backend_sycl_argmax_mask_async") == 0) {
+         return (void *) ggml_backend_sycl_argmax_mask_async;
+     }
++    if (strcmp(name, "ggml_backend_sycl_miss_layer") == 0) {
++        return (void *) ggml_backend_sycl_miss_layer;
++    }
+ 
+     // SYCL doesn't support registering host memory, left here for reference
+     // "ggml_backend_register_host_buffer"
+diff --git a/ggml/src/ggml-sycl/miss-cpu.cpp b/ggml/src/ggml-sycl/miss-cpu.cpp
+new file mode 100644
+index 0000000..6ffd6b8
+--- /dev/null
++++ b/ggml/src/ggml-sycl/miss-cpu.cpp
+@@ -0,0 +1,537 @@
++// 0786 (TQ #562): the SYCL CPU-miss doorbell - 0056's twin (ggml-opencl.cpp:32907-33480).
++//
++// At a decode layer's first expert projection a kernel hands the first GGML_SYCL_CPU_MISS_MAX
++// (64) missed pairs to the CPU (-1 in the combined ids, so the card's projections skip them and
++// their dst rows read zero), publishes the activation and those pairs into USM host memory and
++// release-stores a sequence number; a coordinator thread spins on it, computes the pairs' gate,
++// up, SwiGLU and down from the bank in host RAM and rings done; after the down projection a
++// kernel polls the done flag with system-scope atomic loads (the SYCL form of 0077's uncached
++// load: a system-scope atomic bypasses L1 on Xe) and copies the rows into the missed pairs.
++//
++// The CPU's rows are the shared ggml/src/ggml-miss-cpu.cpp (the AVX2 multi-token kernels the
++// OpenCL backend compiles too); the bank on SYCL holds canonical GGUF blocks (never planes, never
++// a split), so planar is false everywhere here.
++
++#include "miss-cpu.hpp"
++#include "expert-cache.hpp"
++#include "expert-cache-policy.hpp"
++
++#include "ggml-impl.h"
++#include "ggml-miss-cpu.h"
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cmath>
++#include <cstring>
++#include <functional>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <thread>
++#include <vector>
++
++namespace {
++
++#if defined(__x86_64__) || defined(__i386__)
++#define GGML_SYCL_MISS_PAUSE() __builtin_ia32_pause()
++#else
++#define GGML_SYCL_MISS_PAUSE() std::this_thread::yield()
++#endif
++
++const int MISS_PMAX = ggml_sycl_cache_policy::MISS_PMAX;   // 128 pairs a call
++
++typedef void (*ggml_sycl_vec_dot_fn)(int n, float * s, size_t bs, const void * x, size_t bx, const void * y, size_t by, int nrc);
++typedef void (*ggml_sycl_from_float_fn)(const float * x, void * y, int64_t k);
++
++struct miss_layer {
++    const ggml_tensor * slot[3] = {};
++    const ggml_tensor * bank[3] = {};
++    const char *        bptr[3] = {};   // the bank's slice 0 in host memory
++    int                 device = 0;
++    ggml_sycl_vec_dot_fn    vec_dot[3] = {};
++    ggml_type               vd_type[3] = {};
++    ggml_sycl_from_float_fn from_float[3] = {};
++    int   n_slots = 0, n_expert = 0;
++    int   prefetch = 0;                 // GGML_SYCL_CPU_MISS_PREFETCH (0 off)
++    float clamp = 0.0f;
++    bool  fast  = false;                // all three types on the multi-token kernels
++    uint32_t * pub  = nullptr;          // [0] seq, [1] CPU pairs; [16..) pair, [16+PMAX..) bank row; floats from 512: x
++    uint32_t * back = nullptr;          // [16] done, [17] failed; [64] count; [65..) pairs; floats from 256: rows
++    uint32_t seq = 0;
++    uint64_t gen = 0;
++    bool     pending = false;
++    int      n_tok = 0, n_used = 0;
++};
++
++std::mutex g_miss_mu;
++std::map<const ggml_tensor *, std::pair<miss_layer *, int>> g_miss_by_slot;
++std::vector<std::unique_ptr<miss_layer>> g_miss_layers;
++int g_miss_threads = 6;
++
++// the CPU half: one coordinator (FIFO = layer order) and a spinning pool (0056's)
++struct miss_job { miss_layer * L; uint32_t seq; int n_tok, n_used; };
++struct miss_pool {
++    std::vector<std::thread> th;
++    std::atomic<bool>     stop{false};
++    std::atomic<uint64_t> next{0};
++    std::atomic<int>      done{0};
++    uint64_t epoch = 0;
++    std::function<void(int)> fn;
++    std::vector<miss_job> ring = std::vector<miss_job>(256);
++    std::atomic<uint64_t> head{0}, tail{0};
++    std::thread coord;
++    static constexpr uint64_t M20 = (1u << 20) - 1;
++    bool claim_one() {
++        uint64_t cur = next.load(std::memory_order_acquire);
++        while ((cur & M20) < ((cur >> 20) & M20)) {
++            if (next.compare_exchange_weak(cur, cur + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
++                fn((int) (cur & M20));
++                done.fetch_add(1, std::memory_order_release);
++                return true;
++            }
++        }
++        return false;
++    }
++    void run(int n, std::function<void(int)> f) {
++        GGML_ASSERT(n >= 0 && (uint64_t) n <= M20);
++        fn = std::move(f);
++        done.store(0, std::memory_order_relaxed);
++        epoch = (epoch + 1) & ((1u << 24) - 1);
++        next.store((epoch << 40) | ((uint64_t) n << 20), std::memory_order_release);
++        while (claim_one()) {}
++        while (done.load(std::memory_order_acquire) < n) { GGML_SYCL_MISS_PAUSE(); }
++    }
++    void worker() {
++        int idle = 0;
++        while (!stop.load(std::memory_order_relaxed)) {
++            if (claim_one()) { idle = 0; continue; }
++            if (++idle < 200000) { GGML_SYCL_MISS_PAUSE(); } else { std::this_thread::sleep_for(std::chrono::microseconds(50)); }
++        }
++    }
++};
++miss_pool * g_miss_pool = nullptr;
++
++// one row of a bank slice as GGUF blocks (the SYCL bank's only layout)
++static inline const void * miss_row(const miss_layer & L, int k, int64_t b, int64_t row) {
++    const ggml_tensor * t = L.bank[k];
++    const size_t  blk  = ggml_type_size(t->type);
++    const int64_t bpr  = t->ne[0] / ggml_blck_size(t->type);
++    return L.bptr[k] + (size_t) b * t->nb[2] + (size_t) row * bpr * blk;
++}
++
++static void miss_fast_rows(const miss_layer & L, int k, int64_t b, int64_t ne0, int64_t ne1,
++                           const void * const * act, int nt, float * const * out, int r0, int r1) {
++    const char * slice = L.bptr[k] + (size_t) b * L.bank[k]->nb[2];
++    ggml_miss_cpu_rows(L.bank[k]->type, slice, /*planar=*/false, ne0, ne1, act, nt, out, r0, r1);
++}
++
++static void miss_touch(const miss_layer & L, int64_t b) {
++    for (int k = 0; k < 3; ++k) {
++        const ggml_tensor * t = L.bank[k];
++        if (t == nullptr || L.bptr[k] == nullptr) continue;
++        ggml_miss_cpu_touch(L.bptr[k] + (size_t) b * t->nb[2], (size_t) t->nb[2]);
++    }
++}
++
++static void miss_compute(const miss_job & job) {
++    miss_layer & L = *job.L;
++    const float * x = (const float *) (L.pub + 512);
++    const int64_t ne_in  = L.bank[0]->ne[0];
++    const int64_t ne_ff  = L.bank[0]->ne[1];
++    const int64_t ne_out = L.bank[2]->ne[1];
++    struct miss { int pair, tok; int64_t b; };
++    std::vector<miss> ms;
++    const int n_cpu = (int) std::min<uint32_t>(L.pub[1], (uint32_t) MISS_PMAX);
++    for (int i = 0; i < n_cpu; ++i) {
++        const int p = (int) L.pub[16 + i];
++        ms.push_back({ p, p / job.n_used, (int64_t) L.pub[16 + MISS_PMAX + i] });
++    }
++    const int nm = (int) ms.size();
++    uint32_t * back = L.back;
++    float * rows = (float *) (back + 256);
++    if (nm > 0 && L.fast) {
++        // the pairs grouped by expert, so each expert's rows are decoded once for all the tokens
++        // that missed it; the activations quantized once a token
++        static std::vector<std::vector<int>> grp;
++        static std::vector<int64_t> grp_b;
++        grp.clear(); grp_b.clear();
++        for (int m = 0; m < nm; ++m) {
++            size_t gi = 0;
++            while (gi < grp_b.size() && grp_b[gi] != ms[m].b) ++gi;
++            if (gi == grp_b.size()) { grp_b.push_back(ms[m].b); grp.emplace_back(); }
++            grp[gi].push_back(m);
++        }
++        if (L.prefetch >= 2) {
++            g_miss_pool->run((int) grp_b.size(), [&](int task) { miss_touch(L, grp_b[task]); });
++        }
++        const ggml_type t0 = L.bank[0]->type, t1 = L.bank[1]->type, t2 = L.bank[2]->type;
++        const size_t a0 = ggml_miss_cpu_act_size(t0, ne_in), a1 = ggml_miss_cpu_act_size(t1, ne_in);
++        const size_t a2 = ggml_miss_cpu_act_size(t2, ne_ff);
++        static std::vector<char> xq0, xq1, hq;
++        static std::vector<float> g, u, h;
++        xq0.resize(a0 * job.n_tok); xq1.resize(a1 * job.n_tok);
++        for (int t = 0; t < job.n_tok; ++t) {
++            ggml_miss_cpu_quant(t0, x + t * ne_in, ne_in, xq0.data() + t * a0);
++            if (t1 != t0) ggml_miss_cpu_quant(t1, x + t * ne_in, ne_in, xq1.data() + t * a1);
++        }
++        const char * xq1p = t1 != t0 ? xq1.data() : xq0.data();
++        g.resize((size_t) nm * ne_ff); u.resize((size_t) nm * ne_ff);
++        const int RB = 32;
++        const int tg = (int) ((ne_ff + RB - 1) / RB), ng = (int) grp.size();
++        g_miss_pool->run(ng * tg * 2, [&](int task) {
++            const int proj = task % 2, rest = task / 2, gi = rest / tg, rb = rest % tg;
++            const auto & G = grp[gi];
++            const int nt = (int) G.size();
++            const void * act[MISS_PMAX]; float * out[MISS_PMAX];
++            for (int k = 0; k < nt; ++k) {
++                const int m = G[k];
++                act[k] = proj == 0 ? (const void *) (xq0.data() + ms[m].tok * a0) : (const void *) (xq1p + ms[m].tok * a1);
++                out[k] = (proj == 0 ? g.data() : u.data()) + (size_t) m * ne_ff;
++            }
++            miss_fast_rows(L, proj, grp_b[gi], ne_in, ne_ff, act, nt, out,
++                           rb * RB, (int) std::min<int64_t>(ne_ff, (int64_t) (rb + 1) * RB));
++        });
++        // SwiGLU, clamped as build_experts does (up to [-c, c], silu(gate) to <= c), quantized for the down rows
++        hq.resize(a2 * nm); h.resize(ne_ff);
++        for (int m = 0; m < nm; ++m) {
++            for (int64_t i = 0; i < ne_ff; ++i) {
++                float gv = g[(size_t) m * ne_ff + i], uv = u[(size_t) m * ne_ff + i];
++                float sg = gv / (1.0f + expf(-gv));
++                if (L.clamp > 0.0f) { sg = std::min(sg, L.clamp); uv = std::max(-L.clamp, std::min(uv, L.clamp)); }
++                h[i] = sg * uv;
++            }
++            ggml_miss_cpu_quant(t2, h.data(), ne_ff, hq.data() + m * a2);
++        }
++        const int RD = 128;
++        const int td = (int) ((ne_out + RD - 1) / RD);
++        g_miss_pool->run(ng * td, [&](int task) {
++            const int gi = task / td, rb = task % td;
++            const auto & G = grp[gi];
++            const int nt = (int) G.size();
++            const void * act[MISS_PMAX]; float * out[MISS_PMAX];
++            for (int k = 0; k < nt; ++k) { act[k] = hq.data() + G[k] * a2; out[k] = rows + (size_t) G[k] * ne_out; }
++            miss_fast_rows(L, 2, grp_b[gi], ne_ff, ne_out, act, nt, out,
++                           rb * RD, (int) std::min<int64_t>(ne_out, (int64_t) (rb + 1) * RD));
++        });
++    } else if (nm > 0) {
++        // the slow path: ggml-cpu's single-token dot products (passed in by the cache)
++        const size_t qs0 = ggml_row_size(L.vd_type[0], ne_in), qs1 = ggml_row_size(L.vd_type[1], ne_in);
++        static thread_local std::vector<char> xq0, xq1, hq;
++        static thread_local std::vector<float> g, u;
++        xq0.resize(qs0 * job.n_tok); xq1.resize(qs1 * job.n_tok);
++        for (int t = 0; t < job.n_tok; ++t) {
++            L.from_float[0](x + t * ne_in, xq0.data() + t * qs0, ne_in);
++            L.from_float[1](x + t * ne_in, xq1.data() + t * qs1, ne_in);
++        }
++        g.assign((size_t) nm * ne_ff, 0.0f); u.assign((size_t) nm * ne_ff, 0.0f);
++        const int RB = 32;
++        const int tg = (int) ((ne_ff + RB - 1) / RB);
++        const char * xq0p = xq0.data(); const char * xq1p = xq1.data();
++        if (L.prefetch >= 2) {
++            g_miss_pool->run(nm, [&](int task) { miss_touch(L, ms[task].b); });
++        }
++        float * gp = g.data(); float * up = u.data();
++        g_miss_pool->run(nm * tg * 2, [&](int task) {
++            const int proj = task % 2, rest = task / 2, m = rest / tg, rb = rest % tg;
++            const auto & mm = ms[m];
++            const char * xq = (proj == 0 ? xq0p + mm.tok * qs0 : xq1p + mm.tok * qs1);
++            float * o = (proj == 0 ? gp : up) + (size_t) m * ne_ff;
++            for (int64_t r = (int64_t) rb * RB; r < std::min<int64_t>(ne_ff, (int64_t) (rb + 1) * RB); ++r) {
++                const void * w = miss_row(L, proj, mm.b, r);
++                L.vec_dot[proj]((int) ne_in, o + r, 0, w, 0, xq, 0, 1);
++            }
++        });
++        const size_t qsd = ggml_row_size(L.vd_type[2], ne_ff);
++        hq.resize(qsd * nm);
++        std::vector<float> h(ne_ff);
++        for (int m = 0; m < nm; ++m) {
++            for (int64_t i = 0; i < ne_ff; ++i) {
++                float gv = g[(size_t) m * ne_ff + i], uv = u[(size_t) m * ne_ff + i];
++                float sg = gv / (1.0f + expf(-gv));
++                if (L.clamp > 0.0f) { sg = std::min(sg, L.clamp); uv = std::max(-L.clamp, std::min(uv, L.clamp)); }
++                h[i] = sg * uv;
++            }
++            L.from_float[2](h.data(), hq.data() + m * qsd, ne_ff);
++        }
++        const int td = (int) ((ne_out + RB * 4 - 1) / (RB * 4));
++        const char * hqp = hq.data();
++        g_miss_pool->run(nm * td, [&](int task) {
++            const int m = task / td, rb = task % td;
++            float * o = rows + (size_t) m * ne_out;
++            for (int64_t r = (int64_t) rb * RB * 4; r < std::min<int64_t>(ne_out, (int64_t) (rb + 1) * RB * 4); ++r) {
++                const void * w = miss_row(L, 2, ms[m].b, r);
++                L.vec_dot[2]((int) ne_ff, o + r, 0, w, 0, hqp + m * qsd, 0, 1);
++            }
++        });
++    }
++    static const bool red = getenv("GGML_SYCL_CPU_MISS_RED") != nullptr;   // red case: the CPU's rows left zero
++    if (red && nm > 0) memset(rows, 0, sizeof(float) * (size_t) nm * ne_out);
++    for (int m = 0; m < nm; ++m) back[65 + m] = (uint32_t) ms[m].pair;
++    back[64] = (uint32_t) nm;
++    __atomic_store_n(&back[16], job.seq, __ATOMIC_RELEASE);
++}
++
++static void miss_coordinator() {
++    miss_pool & P = *g_miss_pool;
++    int idle = 0;
++    while (!P.stop.load(std::memory_order_relaxed)) {
++        const uint64_t t = P.tail.load(std::memory_order_relaxed);
++        if (t == P.head.load(std::memory_order_acquire)) {
++            if (++idle < 200000) { GGML_SYCL_MISS_PAUSE(); } else { std::this_thread::sleep_for(std::chrono::microseconds(50)); }
++            continue;
++        }
++        idle = 0;
++        const miss_job job = P.ring[t % P.ring.size()];
++        const auto t0 = std::chrono::steady_clock::now();
++        bool ok = true;
++        while (__atomic_load_n(&job.L->pub[0], __ATOMIC_ACQUIRE) < job.seq) {
++            GGML_SYCL_MISS_PAUSE();
++            if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(30)) { ok = false; break; }
++        }
++        if (ok) {
++            miss_compute(job);
++        } else {
++            GGML_ABORT("ggml_sycl: the CPU misses' publish never arrived (seq %u)", job.seq);
++        }
++        P.tail.store(t + 1, std::memory_order_release);
++    }
++}
++
++// the SYCL publish kernel: the ids scan, the activation copy into USM host memory, the release store
++static void miss_publish_kernel(const float * x, int32_t * ids, uint32_t * pub, int n_x, int n_ids,
++                                uint32_t seq, int n_slots, int n_cpu_max, queue_ptr stream) {
++    const sycl::range<1> lws(256), gws(256);
++    stream->submit([&](sycl::handler & cgh) {
++        cgh.parallel_for(sycl::nd_range<1>(gws, lws), [=](sycl::nd_item<1> it) {
++            const int lid = (int) it.get_local_id(0);
++            if (lid == 0) {
++                int n = 0;
++                for (int p = 0; p < n_ids && n < n_cpu_max; ++p) {
++                    const int32_t c = ids[p];
++                    if (c >= n_slots) {
++                        pub[16 + n] = (uint32_t) p;
++                        pub[16 + MISS_PMAX + n] = (uint32_t) (c - n_slots);
++                        ids[p] = -1;
++                        ++n;
++                    }
++                }
++                pub[1] = (uint32_t) n;
++            }
++            it.barrier(sycl::access::fence_space::global_and_local);
++            float * px = (float *) (pub + 512);
++            for (int i = lid; i < n_x; i += 256) px[i] = x[i];
++            it.barrier(sycl::access::fence_space::global_and_local);
++            if (lid == 0) {
++                sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
++                sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::system> seq_ref(pub[0]);
++                seq_ref.store(seq, sycl::memory_order::release);
++            }
++        });
++    });
++}
++
++// the SYCL merge kernel: polls the done flag (a system-scope atomic load bypasses L1 on Xe), then
++// copies the CPU's rows into the missed pairs; a lost call writes NaN (not a right token)
++static void miss_wait_kernel(uint32_t * back, float * y, uint32_t seq, uint32_t limit, int n_embd, int y_rows,
++                             queue_ptr stream) {
++    const sycl::range<1> lws(256), gws(256);
++    stream->submit([&](sycl::handler & cgh) {
++        sycl::local_accessor<uint32_t, 1> lseen(sycl::range<1>(1), cgh);
++        cgh.parallel_for(sycl::nd_range<1>(gws, lws), [=](sycl::nd_item<1> it) {
++            const int lid = (int) it.get_local_id(0);
++            if (lid == 0) {
++                uint32_t polls = 0, ok = 0;
++                while (polls < limit) {
++                    uint32_t v;
++                    {
++                        sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::system> dref(back[16]);
++                        v = dref.load(sycl::memory_order::acquire);
++                    }
++                    if (v >= seq) { ok = 1; break; }
++                    ++polls;
++                }
++                uint32_t failed = 0;
++                if (ok) {
++                    sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::system> fref(back[17]);
++                    failed = fref.load(sycl::memory_order::acquire) == seq;
++                }
++                lseen[0] = ok && !failed;
++            }
++            it.barrier(sycl::access::fence_space::local_space);
++            const uint32_t seen = lseen[0];
++            if (!seen) {
++                const uint32_t nan_bits = 0x7FC00000u;
++                for (int w = lid; w < y_rows * n_embd; w += 256) ((uint32_t *) y)[w] = nan_bits;
++                return;
++            }
++            sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::system);
++            const uint32_t n = back[64];
++            for (uint32_t r = 0; r < n; ++r) {
++                const uint32_t flat = back[65 + r];
++                const uint32_t * src = back + 256 + (size_t) r * n_embd;
++                uint32_t * dst_row = (uint32_t *) y + (size_t) flat * n_embd;
++                for (int w = lid; w < n_embd; w += 256) dst_row[w] = src[w];
++            }
++        });
++    });
++}
++
++// allocate the two doorbell buffers (USM host) and start the coordinator + worker pool
++static bool miss_ready(miss_layer & L) {
++    if (L.pub != nullptr) {
++        return true;
++    }
++    const int64_t n_embd = L.bank[2]->ne[1];
++    const size_t pub_b  = ggml_sycl_cache_policy::miss_pub_words((int64_t) L.bank[0]->ne[0]) * sizeof(uint32_t);
++    const size_t back_b = ggml_sycl_cache_policy::miss_back_words((int) n_embd) * sizeof(uint32_t);
++    ggml_sycl_set_device(L.device);
++    auto & q = dpct::dev_mgr::instance().get_device(L.device).default_queue();
++    L.pub  = (uint32_t *) sycl::malloc_host(pub_b, q);
++    L.back = (uint32_t *) sycl::malloc_host(back_b, q);
++    if (L.pub == nullptr || L.back == nullptr) {
++        GGML_LOG_WARN("ggml_sycl: the CPU misses need USM host memory; off\n");
++        if (L.pub)  sycl::free(L.pub, q);
++        if (L.back) sycl::free(L.back, q);
++        L.pub = nullptr;
++        L.back = nullptr;
++        return false;
++    }
++    memset(L.pub, 0, pub_b);
++    memset(L.back, 0, back_b);
++    return true;
++}
++
++static void miss_pool_start() {
++    static std::once_flag once;
++    std::call_once(once, [] {
++        g_miss_pool = new miss_pool();
++        for (int i = 0; i < g_miss_threads - 1; ++i) {
++            g_miss_pool->th.emplace_back([] { g_miss_pool->worker(); });
++        }
++        g_miss_pool->coord = std::thread(miss_coordinator);
++        int n_fast = 0;
++        for (auto & L : g_miss_layers) n_fast += L->fast;
++        GGML_LOG_INFO("ggml_sycl: the expert cache's misses on the CPU: %zu layers (%d on the multi-token rows), %d threads (the coordinator and %d workers)\n",
++                      g_miss_layers.size(), n_fast, g_miss_threads, g_miss_threads - 1);
++    });
++}
++
++}  // namespace
++
++void ggml_backend_sycl_miss_layer(const ggml_tensor * const * slot, const ggml_tensor * const * bank, int n_slots,
++                                  int n_expert, float clamp, void * const * vec_dot, const int * vd_type,
++                                  void * const * from_float, int n_threads) {
++    auto L = std::make_unique<miss_layer>();
++    for (int k = 0; k < 3; ++k) {
++        L->slot[k] = slot[k];
++        L->bank[k] = bank[k];
++        const void * usm = ggml_backend_sycl_usm_ptr(bank[k]);
++        GGML_ASSERT(usm != nullptr);
++        L->bptr[k]       = (const char *) usm;
++        L->vec_dot[k]    = (ggml_sycl_vec_dot_fn) vec_dot[k];
++        L->vd_type[k]    = (ggml_type) vd_type[k];
++        L->from_float[k] = (ggml_sycl_from_float_fn) from_float[k];
++    }
++    L->device = ggml_sycl_cache_tensor_device(bank[0]);
++    L->n_slots = n_slots; L->n_expert = n_expert; L->clamp = clamp;
++    static const int pf = [] { const char * e = getenv("GGML_SYCL_CPU_MISS_PREFETCH"); return e != nullptr ? atoi(e) : 0; }();
++    L->prefetch = pf;
++    ggml_miss_cpu_set_prefetch(pf);
++    static const bool mt = getenv("GGML_SYCL_CPU_MISS_MT") == nullptr || atoi(getenv("GGML_SYCL_CPU_MISS_MT")) != 0;
++    L->fast = mt && ggml_miss_cpu_ok();
++    for (int k = 0; k < 3; ++k) {
++        // IQ4_NL has no multi-token row loop here (no split form on SYCL): the slow path's vec_dot
++        L->fast = L->fast && ggml_miss_cpu_type(bank[k]->type) && bank[k]->type != GGML_TYPE_IQ4_NL;
++    }
++    g_miss_threads = std::max(1, n_threads);
++    std::lock_guard<std::mutex> lk(g_miss_mu);
++    for (int k = 0; k < 3; ++k) g_miss_by_slot[slot[k]] = { L.get(), k };
++    g_miss_layers.push_back(std::move(L));
++}
++
++bool ggml_backend_sycl_miss_active(void) {
++    return !g_miss_by_slot.empty();
++}
++
++void ggml_backend_sycl_miss_publish(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
++                                    int n_tok, int n_used) {
++    if (g_miss_by_slot.empty()) {
++        return;
++    }
++    std::lock_guard<std::mutex> lk(g_miss_mu);
++    auto it = g_miss_by_slot.find(src0);
++    if (it == g_miss_by_slot.end() || it->second.second == 2) {
++        return;
++    }
++    miss_layer & L = *it->second.first;
++    const uint64_t gen = ggml_backend_sycl_graph_gen();
++    if (!ggml_sycl_cache_policy::miss_publish_eligible(it->second.second, L.gen == gen, n_tok, n_used)) {
++        return;
++    }
++    if (ids->type != GGML_TYPE_I32 || !ggml_is_contiguous(ids) || ggml_nelements(ids) != (int64_t) n_tok * n_used ||
++        !ggml_is_contiguous(src1) || src1->ne[0] != L.bank[0]->ne[0] ||
++        ggml_nelements(src1) != (int64_t) n_tok * src1->ne[0]) {
++        return;
++    }
++    if (!miss_ready(L)) {
++        return;
++    }
++    miss_pool_start();
++    if (L.pending) {
++        static bool said = false;
++        if (!said) {
++            GGML_LOG_ERROR("ggml_sycl: a CPU miss job was never merged (seq %u); its pairs stayed zero\n", L.seq);
++            said = true;
++        }
++        const auto t0 = std::chrono::steady_clock::now();
++        while (__atomic_load_n(&L.back[16], __ATOMIC_ACQUIRE) < L.seq) {
++            GGML_SYCL_MISS_PAUSE();
++            if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(30)) {
++                GGML_ABORT("ggml_sycl: the CPU misses' job %u never finished", L.seq);
++            }
++        }
++        L.pending = false;
++    }
++    L.gen = gen;
++    L.seq += 1;
++    L.n_tok = n_tok; L.n_used = n_used;
++    static const int n_cpu_max = [] {
++        const char * mx_env = getenv("GGML_SYCL_CPU_MISS_MAX");
++        return ggml_sycl_cache_policy::miss_cpu_max(mx_env);
++    }();
++    const queue_ptr stream = ggml_sycl_cache_tensor_stream(src1);
++    ggml_sycl_set_device(L.device);
++    miss_publish_kernel((const float *) src1->data, (int32_t *) ids->data, L.pub,
++                        (int) (n_tok * src1->ne[0]), n_tok * n_used, L.seq, L.n_slots, n_cpu_max, stream);
++    // the coordinator's job
++    miss_pool & P = *g_miss_pool;
++    const uint64_t h = P.head.load(std::memory_order_relaxed);
++    while (h - P.tail.load(std::memory_order_acquire) >= P.ring.size()) { GGML_SYCL_MISS_PAUSE(); }
++    P.ring[h % P.ring.size()] = { &L, L.seq, n_tok, n_used };
++    P.head.store(h + 1, std::memory_order_release);
++    L.pending = true;
++}
++
++void ggml_backend_sycl_miss_merge(const ggml_tensor * src0, ggml_tensor * dst) {
++    if (g_miss_by_slot.empty()) {
++        return;
++    }
++    std::lock_guard<std::mutex> lk(g_miss_mu);
++    auto it = g_miss_by_slot.find(src0);
++    if (it == g_miss_by_slot.end() || it->second.second != 2) {
++        return;
++    }
++    miss_layer & L = *it->second.first;
++    const uint64_t gen = ggml_backend_sycl_graph_gen();
++    if (!ggml_sycl_cache_policy::miss_merge_eligible(it->second.second, L.pending, L.gen == gen)) {
++        return;
++    }
++    L.pending = false;
++    GGML_ASSERT(ggml_is_contiguous(dst) && dst->ne[0] == L.bank[2]->ne[1] && dst->type == GGML_TYPE_F32);
++    const queue_ptr stream = ggml_sycl_cache_tensor_stream(dst);
++    ggml_sycl_set_device(L.device);
++    const uint32_t limit = 40000000;
++    const int n_embd = (int) dst->ne[0], y_rows = L.n_tok * L.n_used;
++    miss_wait_kernel(L.back, (float *) dst->data, L.seq, limit, n_embd, y_rows, stream);
++}
+diff --git a/ggml/src/ggml-sycl/miss-cpu.hpp b/ggml/src/ggml-sycl/miss-cpu.hpp
+new file mode 100644
+index 0000000..8ad60f6
+--- /dev/null
++++ b/ggml/src/ggml-sycl/miss-cpu.hpp
+@@ -0,0 +1,40 @@
++#pragma once
++
++// 0786 (TQ #562): the SYCL CPU-miss doorbell - 0056's twin (ggml-opencl.cpp:32907-33480).
++// The CPU half (the AVX2 rows) is the shared ggml/src/ggml-miss-cpu.cpp, which the OpenCL and
++// SYCL backends both compile.
++//
++// Registration: ggml_backend_sycl_miss_layer (registry proc "ggml_backend_sycl_miss_layer") stores
++// the three slot tensors, the three USM host banks, the SwiGLU clamp and ggml-cpu's dot products
++// for a layer; llama-expert-cache.cpp resolves it as the SYCL twin of
++// "ggml_backend_opencl_miss_layer" when LLAMA_EXPERT_CACHE_CPU_MISSES=1.
++//
++// Per decode layer and graph: at the layer's FIRST projection (gate or up) a kernel writes the
++// activation and the first GGML_SYCL_CPU_MISS_MAX (64) missed pairs into USM host memory and
++// release-stores a sequence number; a coordinator thread spins on it, computes the pairs' gate,
++// up, SwiGLU and down from the bank in host RAM and rings done; after the down projection a
++// kernel polls the done flag and copies the rows into the missed pairs.
++
++#include "ggml.h"
++#include "ggml-backend-impl.h"
++#include "common.hpp"
++
++#include <cstdint>
++
++// registered by the expert cache for each decode layer whose three projections are kq types
++void ggml_backend_sycl_miss_layer(const ggml_tensor * const * slot, const ggml_tensor * const * bank,
++                                  int n_slots, int n_expert, float clamp,
++                                  void * const * vec_dot, const int * vd_type, void * const * from_float,
++                                  int n_threads);
++
++// called at a decode layer's first projection: publish the activation and the missed pairs to the
++// CPU. src0 is the layer's slot tensor (the registration key), src1 the activation, ids the
++// combined ids tensor (n_tok x n_used, I32). A no-op unless the layer was registered.
++void ggml_backend_sycl_miss_publish(const ggml_tensor * src0, const ggml_tensor * src1,
++                                    const ggml_tensor * ids, int n_tok, int n_used);
++
++// after a decode layer's down projection: copy the CPU's rows into the missed pairs
++void ggml_backend_sycl_miss_merge(const ggml_tensor * src0, ggml_tensor * dst);
++
++// true when any layer is registered (the dispatch's cheap gate: `!empty()` in OpenCL)
++bool ggml_backend_sycl_miss_active(void);
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index dc39f24..0880a7e 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -183,7 +183,7 @@ llama_build(${LLAMA_CONTEXT_TEST_SRC})
+ 
+ # patch 0056: the OpenCL expert cache's CPU miss rows against ggml-cpu
+ if (GGML_OPENCL AND NOT GGML_BACKEND_DL)
+-    add_executable(test-opencl-miss-cpu test-opencl-miss-cpu.cpp ${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl/ggml-opencl-miss-cpu.cpp)
++    add_executable(test-opencl-miss-cpu test-opencl-miss-cpu.cpp)
+     target_include_directories(test-opencl-miss-cpu PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-opencl)
+     target_link_libraries(test-opencl-miss-cpu PRIVATE ggml ggml-base ggml-cpu)
+     add_test(NAME test-opencl-miss-cpu COMMAND $<TARGET_FILE:test-opencl-miss-cpu>)
+@@ -980,6 +980,17 @@ target_compile_definitions(test-sycl-gdn-rect PRIVATE
+     GGML_SYCL_GDN_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-sycl/gated_delta_net.cpp")
+ 
+ 
++# 0786 (TQ #562): the expert cache's Wave A3 - the bank stream ring's slot bookkeeping and the
++# CPU-miss doorbell's dispatch rules (a CPU twin: K parse, cursor wrap, lookahead clamp, the
++# slot-holds invariant, the order-complete rule, the lend-bank exclusion; publish/merge
++# eligibility, the pair scan, the buffer layouts), and the three sources' text, device-free
++llama_build_and_test(test-sycl-expert-cache-waveA3.cpp LINK ggml)
++target_include_directories(test-sycl-expert-cache-waveA3 PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
++target_compile_definitions(test-sycl-expert-cache-waveA3 PRIVATE
++    GGML_SYCL_SRC_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-sycl/ggml-sycl.cpp"
++    GGML_SYCL_EC_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-sycl/expert-cache.cpp"
++    GGML_SYCL_MC_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-sycl/miss-cpu.cpp")
++
+ # patch 0731 (TQ #527): SYCL Fusionator trace calibration & hardware-event marker accounting rules, pure
+ llama_build_and_test(test-sycl-ftrace-calib.cpp LINK ggml)
+ target_include_directories(test-sycl-ftrace-calib PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-sycl)
+diff --git a/tests/test-opencl-miss-cpu.cpp b/tests/test-opencl-miss-cpu.cpp
+index 3fa0529..57c44cf 100644
+--- a/tests/test-opencl-miss-cpu.cpp
++++ b/tests/test-opencl-miss-cpu.cpp
+@@ -1,11 +1,11 @@
+-// patch 0056: the expert cache's CPU miss rows (ggml-opencl-miss-cpu.cpp) against ggml-cpu's vec_dot, the
++// patch 0056: the expert cache's CPU miss rows (ggml-miss-cpu.cpp, shared OpenCL/SYCL) against ggml-cpu's vec_dot, the
+ // weights in planes as the bank holds them, 1-6 tokens a pass; and the slow path's IQ4_NL rows out of a
+ // split bank. `red` reads the planes and the split as GGUF blocks: it must fail.
+ #define GGML_COMMON_DECL_CPP
+ #include "ggml-common.h"
+ #include "ggml.h"
+ #include "ggml-cpu.h"
+-#include "ggml-opencl-miss-cpu.h"
++#include "ggml-miss-cpu.h"
+ #include <cstdio>
+ #include <cstring>
+ #include <cmath>
+@@ -47,13 +47,13 @@ int main(int argc, char ** argv) {
+         for (int64_t b = 0; b < ns; ++b) for (int64_t r : { (int64_t) 0, (int64_t) 1, ne1 / 2, ne1 - 1 }) {
+             const int64_t i0 = (b * ne1 + r) * bpr;
+             if (red) memcpy(row.data(), d + i0 * sizeof(block_iq4_nl), row.size());   // the defect: the split read as blocks
+-            else     ggml_cl_miss_cpu_join_iq4nl(d, q, i0, bpr, row.data());
++            else     ggml_miss_cpu_join_iq4nl(d, q, i0, bpr, row.data());
+             bad += memcmp(row.data(), &gguf[i0 * sizeof(block_iq4_nl)], row.size()) != 0;
+         }
+         printf("iq4_nl split rows: %d of %d differ %s\n", bad, (int) (4 * ns), bad ? "FAIL" : "ok");
+         fails += bad != 0;
+     }
+-    if (!ggml_cl_miss_cpu_ok()) { printf("rows skipped: no AVX2/FMA/F16C\n%s: %d failing\n", red ? "red" : "test", fails); return fails ? 1 : 0; }
++    if (!ggml_miss_cpu_ok()) { printf("rows skipped: no AVX2/FMA/F16C\n%s: %d failing\n", red ? "red" : "test", fails); return fails ? 1 : 0; }
+     ggml_cpu_init();
+     struct cs { ggml_type t; int64_t ne0, ne1; } cases[] = { { GGML_TYPE_IQ2_S, 2560, 640 }, { GGML_TYPE_IQ2_XXS, 2560, 640 }, { GGML_TYPE_Q2_0, 640, 2560 } };
+     for (auto c : cases) {
+@@ -70,21 +70,21 @@ int main(int argc, char ** argv) {
+         for (int nt = 1; nt <= 6; ++nt) {
+             std::vector<std::vector<float>> x(nt, std::vector<float>(c.ne0));
+             for (auto & v : x) for (auto & e : v) e = nd(rng);
+-            std::vector<std::vector<char>> aq(nt, std::vector<char>(ggml_cl_miss_cpu_act_size(c.t, c.ne0))), rq(nt, std::vector<char>(ggml_row_size(tr->vec_dot_type, c.ne0)));
++            std::vector<std::vector<char>> aq(nt, std::vector<char>(ggml_miss_cpu_act_size(c.t, c.ne0))), rq(nt, std::vector<char>(ggml_row_size(tr->vec_dot_type, c.ne0)));
+             std::vector<std::vector<float>> out(nt, std::vector<float>(c.ne1)), ref(nt, std::vector<float>(c.ne1));
+             const void * act[8]; float * op[8];
+-            for (int k = 0; k < nt; ++k) { ggml_cl_miss_cpu_quant(c.t, x[k].data(), c.ne0, aq[k].data()); act[k] = aq[k].data(); op[k] = out[k].data(); tv->from_float(x[k].data(), rq[k].data(), c.ne0); }
++            for (int k = 0; k < nt; ++k) { ggml_miss_cpu_quant(c.t, x[k].data(), c.ne0, aq[k].data()); act[k] = aq[k].data(); op[k] = out[k].data(); tv->from_float(x[k].data(), rq[k].data(), c.ne0); }
+             const auto t0 = std::chrono::steady_clock::now();
+-            ggml_cl_miss_cpu_rows(c.t, planes.data(), !red, c.ne0, c.ne1, act, nt, op, 0, (int) c.ne1);
++            ggml_miss_cpu_rows(c.t, planes.data(), !red, c.ne0, c.ne1, act, nt, op, 0, (int) c.ne1);
+             // patch 0075: level 1's block-ahead hint cannot change a row's bits: the
+             // same rows at level 0 and level 1 must be identical. (The red is the
+-            // ahead distance: ggml_cl_miss_cpu_prefetch_ahead() < 1 fails below.)
++            // ahead distance: ggml_miss_cpu_prefetch_ahead() < 1 fails below.)
+             if (!red && c.t == GGML_TYPE_IQ2_S && nt == 2) {
+                 std::vector<std::vector<float>> out_pf = out;
+-                ggml_cl_miss_cpu_set_prefetch(1);
++                ggml_miss_cpu_set_prefetch(1);
+                 for (int k = 0; k < nt; ++k) op[k] = out_pf[k].data();
+-                ggml_cl_miss_cpu_rows(c.t, planes.data(), true, c.ne0, c.ne1, act, nt, op, 0, (int) c.ne1);
+-                ggml_cl_miss_cpu_set_prefetch(0);
++                ggml_miss_cpu_rows(c.t, planes.data(), true, c.ne0, c.ne1, act, nt, op, 0, (int) c.ne1);
++                ggml_miss_cpu_set_prefetch(0);
+                 int differ = 0;
+                 for (int k = 0; k < nt; ++k) differ += memcmp(out[k].data(), out_pf[k].data(), (size_t) c.ne1 * sizeof(float)) != 0;
+                 printf("prefetch level 1 bits: %d of %d rows differ %s\n", differ, nt, differ ? "FAIL" : "ok");
+@@ -104,8 +104,8 @@ int main(int argc, char ** argv) {
+     // patch 0075: the cold-page touch flows a slice's pages in. A 16-page
+     // anonymous mapping, dropped, must be all absent before and all present
+     // after one byte a page; a touch that strides 8192 leaves half absent (red).
+-    if (ggml_cl_miss_cpu_prefetch_ahead() < 1) {
+-        printf("prefetch ahead %d blocks FAIL\n", ggml_cl_miss_cpu_prefetch_ahead()); fails++;
++    if (ggml_miss_cpu_prefetch_ahead() < 1) {
++        printf("prefetch ahead %d blocks FAIL\n", ggml_miss_cpu_prefetch_ahead()); fails++;
+     }
+ #if defined(__linux__)
+     {
+@@ -118,7 +118,7 @@ int main(int argc, char ** argv) {
+             madvise(p, (size_t) pg * np, MADV_DONTNEED);
+             const int rb = mincore(p, (size_t) pg * np, vec);
+             int before = 0; for (int i = 0; i < np; ++i) before += vec[i] & 1;
+-            ggml_cl_miss_cpu_touch(p, (size_t) pg * np);
++            ggml_miss_cpu_touch(p, (size_t) pg * np);
+             const int ra = mincore(p, (size_t) pg * np, vec);
+             int after = 0; for (int i = 0; i < np; ++i) after += vec[i] & 1;
+             const bool ok = rb == 0 && ra == 0 && before == 0 && after == np;
+diff --git a/tests/test-sycl-expert-cache-waveA3.cpp b/tests/test-sycl-expert-cache-waveA3.cpp
+new file mode 100644
+index 0000000..3fd4100
+--- /dev/null
++++ b/tests/test-sycl-expert-cache-waveA3.cpp
+@@ -0,0 +1,245 @@
++// 0786 (TQ #562): device-free CPU-twin tests for the expert cache's Wave A3 -
++//   T-B  the bank stream ring's slot bookkeeping: K parse (GGML_SYCL_BANK_STREAM_RING, below 2
++//        gives 4), MIN_TOK parse, the ring cursor's wrap, the K-1 lookahead clamp to the learnt
++//        order, the slot-holds invariant (a deviation from the learnt order reuses slots and the
++//        caller reads the bank over the link), the order-complete rule (the first tensor again,
++//        with at least two tensors), the lend-bank name exclusion, and the fit check;
++//   T-M  the CPU-miss doorbell's dispatch rules: publish only at a layer's first projection and
++//        once a graph, merge only after the down projection of a pending publish in the same
++//        graph, the pair scan (ids >= n_slots become -1, bank rows recorded, the cap), the
++//        n_tok <= 8 / n_used*n_tok <= PMAX gate, the buffer word layouts, and the row offsets;
++//   T-S  source-text assertions: the SYCL bank stream is wired into ggml_sycl_mul_mat_id ahead of
++//        the GEMM arms (bs_release_t ends after the GEMM; src0_w feeds every arm), the miss
++//        publish/merge hooks sit on the decode path, the deferred argmax fold (GGML_SYCL_ARGMAX_READ
++//        default off, the blocking read behind it) and the synchronize's sync_flush call.
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <vector>
++#include <fstream>
++#include <sstream>
++#include <cstdint>
++
++#include "ggml-sycl/expert-cache-policy.hpp"
++
++static int g_bad = 0, g_ok = 0;
++#define CHECK(cond, ...) do { if (cond) { ++g_ok; } else { std::printf("FAIL: "); std::printf(__VA_ARGS__); std::printf("\n"); ++g_bad; } } while (0)
++
++using namespace ggml_sycl_cache_policy;
++
++// ---- T-B: the bank stream ring's rules ----
++static void t_bank_stream() {
++    // K: unset 4, below 2 gives 4, 2 and up taken as given
++    CHECK(bank_stream_ring_k(nullptr) == 4, "T-B K unset is 4");
++    CHECK(bank_stream_ring_k("0") == 4 && bank_stream_ring_k("1") == 4 && bank_stream_ring_k("-3") == 4,
++          "T-B K below 2 gives 4");
++    CHECK(bank_stream_ring_k("2") == 2 && bank_stream_ring_k("4") == 4 && bank_stream_ring_k("6") == 6,
++          "T-B K >= 2 is taken as given");
++    // MIN_TOK: unset 256, an override is taken as given
++    CHECK(bank_stream_min_tok(nullptr) == 256, "T-B MIN_TOK unset is 256");
++    CHECK(bank_stream_min_tok("64") == 64, "T-B MIN_TOK override");
++
++    // the ring cursor wraps: one ring, one cursor
++    {
++        const int K = 4;
++        int next = 0;
++        std::vector<int> seq;
++        for (int i = 0; i < 2 * K + 1; ++i) {
++            next = bank_stream_next_slot(next, K);
++            seq.push_back(next);
++        }
++        CHECK(seq == std::vector<int>({ 1, 2, 3, 0, 1, 2, 3, 0, 1 }),
++              "T-B the ring cursor visits 0..K-1 in order and wraps");
++    }
++
++    // the lookahead clamp: K-1 ahead, clamped to the last tensor of the learnt order
++    CHECK(bank_stream_ahead(0, 4, 10) == 3, "T-B ahead(0, K=4, n=10) = 3");
++    CHECK(bank_stream_ahead(7, 4, 10) == 9, "T-B ahead(7, K=4, n=10) = 9 (clamped to n-1)");
++    CHECK(bank_stream_ahead(9, 4, 10) == 9, "T-B ahead at the last tensor stays there");
++    CHECK(bank_stream_ahead(0, 2, 2) == 1, "T-B ahead with K=2, n=2 = 1");
++    CHECK(bank_stream_ahead(3, 6, 5) == 4, "T-B ahead clamps even when K-1 > n-1");
++
++    // the slot-holds invariant: a deviation from the learnt order reuses slots, and the reused
++    // slot no longer holds the earlier tensor
++    {
++        const int n = 6, K = 4;
++        std::vector<int> slot_of((size_t) n, -1), holds((size_t) K, -1);
++        int next = 0, issued = -1;
++        // the learnt order 0,1,2,3,4,5: issue ahead up to index 2 (K-1)
++        auto issue = [&](int j) {
++            const int s = next;
++            next = bank_stream_next_slot(next, K);
++            slot_of[(size_t) j] = s;
++            holds[(size_t) s] = j;
++            issued = j;
++        };
++        while (issued < bank_stream_ahead(0, K, n)) issue(issued + 1);
++        CHECK(issued == 3 && slot_of[0] == 0 && slot_of[1] == 1 && slot_of[2] == 2 && slot_of[3] == 3,
++              "T-B the first dispatch issues K-1 = 3 ahead");
++        CHECK(bank_stream_slot_holds(slot_of[0], holds[(size_t) slot_of[0]]),
++              "T-B tensor 0's slot still holds it");
++        // tensor 0 again (a new graph resets holds): a fresh slot_of/holds leaves slot_of[0] = -1
++        CHECK(!bank_stream_slot_holds(-1, -1), "T-B an unissued tensor does not pass slot_holds");
++        // a deviation: tensor 1's slot was overwritten by tensor 4 (slot 1 reused): slot_of[1] == 1
++        // but holds[1] == 4 != 1
++        slot_of[4] = 1;
++        holds[1] = 4;
++        CHECK(!bank_stream_slot_holds(slot_of[1], holds[(size_t) slot_of[1]]),
++              "T-B a reused slot no longer holds the tensor that named it");
++    }
++
++    // the order-complete rule: the first tensor again with at least two tensors
++    CHECK(bank_stream_order_complete(true, 0, 2), "T-B order complete: seen, pos 0, n >= 2");
++    CHECK(!bank_stream_order_complete(true, 0, 1), "T-B a one-tensor order never completes");
++    CHECK(!bank_stream_order_complete(true, 1, 4), "T-B a later tensor does not complete the order");
++    CHECK(!bank_stream_order_complete(false, 0, 4), "T-B an unseen tensor does not complete the order");
++
++    // newness: a tensor is new when it is not in the learnt order yet
++    CHECK(bank_stream_is_new(-1) && !bank_stream_is_new(0) && !bank_stream_is_new(3),
++          "T-B bank_stream_is_new is pos < 0");
++
++    // the lend-bank name exclusion
++    CHECK(bank_stream_name_excluded("blk.0.ffn_gate_exps.lend.bank"), "T-B the lend bank suffix is excluded");
++    CHECK(!bank_stream_name_excluded("blk.0.ffn_gate_exps.bank"), "T-B a plain bank is not excluded");
++    CHECK(!bank_stream_name_excluded("blk.0.ffn_gate_exps.slots"), "T-B a slot tensor is not excluded");
++    CHECK(!bank_stream_name_excluded("lend.bank"), "T-B a short name is not excluded");
++    CHECK(!bank_stream_name_excluded(nullptr), "T-B a null name is not excluded");
++
++    // the fit check
++    CHECK(bank_stream_fits(100, 100) && !bank_stream_fits(101, 100), "T-B a tensor fits its ring slot iff bytes <= max");
++}
++
++// ---- T-M: the CPU-miss doorbell's rules ----
++static void t_miss() {
++    // MISS_MAX: unset 64, override, negative clamped to 0
++    CHECK(miss_cpu_max(nullptr) == 64, "T-M MISS_MAX unset is 64");
++    CHECK(miss_cpu_max("32") == 32 && miss_cpu_max("16") == 16, "T-M MISS_MAX override");
++    CHECK(miss_cpu_max("-5") == 0, "T-M a negative MISS_MAX is 0");
++
++    // publish eligibility: first projection only (not k == 2), once a graph, n_tok <= 8,
++    // n_tok * n_used <= PMAX
++    CHECK(miss_publish_eligible(0, false, 1, 10), "T-M publish at the gate projection of a fresh graph");
++    CHECK(miss_publish_eligible(1, false, 1, 10), "T-M publish at the up projection too (a branch)");
++    CHECK(!miss_publish_eligible(2, false, 1, 10), "T-M never at the down projection");
++    CHECK(!miss_publish_eligible(0, true, 1, 10), "T-M never twice in one graph");
++    CHECK(!miss_publish_eligible(0, false, 0, 10), "T-M never with 0 tokens");
++    CHECK(!miss_publish_eligible(0, false, 1, 0), "T-M never with 0 experts");
++    CHECK(miss_publish_eligible(0, false, 8, 10), "T-M 8 tokens allowed (MTP verify window)");
++    CHECK(!miss_publish_eligible(0, false, 9, 10), "T-M 9 tokens refused");
++    CHECK(miss_publish_eligible(0, false, 8, 16), "T-M 8 x 16 = 128 = PMAX allowed");
++    CHECK(!miss_publish_eligible(0, false, 8, 17), "T-M 8 x 17 > PMAX refused");
++
++    // merge eligibility: down projection only (k == 2), a pending publish, the same graph
++    CHECK(miss_merge_eligible(2, true, true), "T-M merge at the down projection of a pending publish");
++    CHECK(!miss_merge_eligible(0, true, true), "T-M merge never at the gate");
++    CHECK(!miss_merge_eligible(1, true, true), "T-M merge never at the up");
++    CHECK(!miss_merge_eligible(2, false, true), "T-M merge never without a pending publish");
++    CHECK(!miss_merge_eligible(2, true, false), "T-M merge never in another graph");
++
++    // the pair scan: ids >= n_slots become -1, the pair index and the bank row are recorded,
++    // the cap stops the scan and leaves the remaining bank ids alone
++    {
++        const int n_slots = 4;
++        int32_t ids[8] = { 0, 5, -1, 3, 4, 7, 2, 9 };   // slots: 0,3,2; skips: -1; bank: 5,4,7,9
++        int32_t pair[8] = {}, bankrow[8] = {};
++        const int n = miss_scan_ids(ids, 8, n_slots, 64, pair, bankrow);
++        CHECK(n == 4, "T-M the scan takes every bank id (%d)", n);
++        CHECK(pair[0] == 1 && pair[1] == 4 && pair[2] == 5 && pair[3] == 7,
++              "T-M the pair indices are the ids' flat positions");
++        CHECK(bankrow[0] == 1 && bankrow[1] == 0 && bankrow[2] == 3 && bankrow[3] == 5,
++              "T-M the bank rows are id - n_slots");
++        CHECK(ids[1] == -1 && ids[4] == -1 && ids[5] == -1 && ids[7] == -1,
++              "T-M the handed-over bank ids become -1 in place");
++        CHECK(ids[0] == 0 && ids[2] == -1 && ids[3] == 3 && ids[6] == 2,
++              "T-M the slot ids and skips are untouched");
++        // the cap: n_cpu_max = 2 stops after the first two bank ids; the rest stay on the card
++        int32_t ids2[8] = { 0, 5, -1, 3, 4, 7, 2, 9 };
++        const int n2 = miss_scan_ids(ids2, 8, n_slots, 2, nullptr, nullptr);
++        CHECK(n2 == 2 && ids2[1] == -1 && ids2[4] == -1 && ids2[5] == 7 && ids2[7] == 9,
++              "T-M the cap stops the scan and leaves later bank ids on the card");
++    }
++
++    // the buffer layouts and the row offsets
++    CHECK(miss_pub_words(2560) == (size_t) (512 + 8 * 2560), "T-M the pub buffer is 512 + 8*ne0 words");
++    CHECK(miss_back_words(2048) == (size_t) (256 + 128 * 2048), "T-M the back buffer is 256 + PMAX*ne_embd words");
++    CHECK(miss_dst_offset(5, 2048) == 5 * 2048, "T-M the dst row is flat * n_embd");
++    CHECK(miss_back_row_offset(3, 2048) == 256 + 3 * 2048, "T-M the back row is 256 + r * n_embd");
++}
++
++// ---- T-S: the source text ----
++static std::string slurp(const char * path) {
++    std::ifstream f(path, std::ios::binary);
++    std::stringstream ss; ss << f.rdbuf();
++    return ss.str();
++}
++static int count(const std::string & s, const std::string & what) {
++    int c = 0;
++    for (size_t pos = s.find(what); pos != std::string::npos; pos = s.find(what, pos + what.size())) ++c;
++    return c;
++}
++
++static void t_source() {
++    const std::string sycl = slurp(GGML_SYCL_SRC_PATH);
++    const std::string ec   = slurp(GGML_SYCL_EC_PATH);
++    const std::string mc   = slurp(GGML_SYCL_MC_PATH);
++    CHECK(!sycl.empty() && !ec.empty() && !mc.empty(), "T-S the sources are readable");
++
++    // the bank stream's hook inside mul_mat_id: ahead of the GEMM arms, with a release guard that
++    // ends after the GEMM, and src0_w feeding every GEMM arm
++    CHECK(count(sycl, "ggml_backend_sycl_bank_stream_begin(src0, ne12, &bs_base, &bs_slot)") == 1,
++          "T-S the bank stream begin is called once in the dispatch");
++    CHECK(sycl.find("struct bs_release_t") != std::string::npos &&
++          sycl.find("ggml_backend_sycl_bank_stream_end(slot, device)") != std::string::npos,
++          "T-S the slot release guard is present");
++    CHECK(count(sycl, "src0_w") >= 8, "T-S the GEMM arms read src0_w (%d)", count(sycl, "src0_w"));
++    CHECK(count(sycl, "ggml_backend_sycl_miss_publish(") == 2,
++          "T-S the miss publish is wired at the decode and multi-token branches (%d)",
++          count(sycl, "ggml_backend_sycl_miss_publish("));
++    CHECK(count(sycl, "ggml_backend_sycl_miss_merge(") == 2,
++          "T-S the miss merge is wired after both fused matvec returns (%d)",
++          count(sycl, "ggml_backend_sycl_miss_merge("));
++    CHECK(sycl.find("\"ggml_backend_sycl_miss_layer\"") != std::string::npos,
++          "T-S the miss_layer proc is registered");
++    CHECK(sycl.find("g_ggml_sycl_graph_gen++") != std::string::npos,
++          "T-S the graph generation is bumped at graph_compute");
++    CHECK(sycl.find("ggml_backend_sycl_sync_flush();") != std::string::npos,
++          "T-S the synchronize flushes the deferred argmax fold");
++    CHECK(sycl.find("ggml_backend_sycl_graph_gen(void) { return g_ggml_sycl_graph_gen; }") != std::string::npos,
++          "T-S the graph generation accessor is present");
++
++    // the bank stream's implementation: the ring depth reported, the adapt queue, the fences
++    CHECK(ec.find("GGML_SYCL_BANK_STREAM_RING") != std::string::npos &&
++          ec.find("GGML_SYCL_BANK_STREAM_MIN_TOK") != std::string::npos &&
++          ec.find("GGML_SYCL_BANK_STREAM\"") != std::string::npos,
++          "T-S the bank stream switches are read");
++    CHECK(ec.find("void ggml_backend_sycl_bank_stream_ring(") != std::string::npos &&
++          ec.find("*ring_bytes += b.bytes;") != std::string::npos &&
++          ec.find("bs.ring[(size_t) slot].used = cq.ext_oneapi_submit_barrier();") != std::string::npos,
++          "T-S the ring reports its slot bytes and records the last reader barrier");
++    CHECK(ec.find("GGML_SYCL_ARGMAX_READ") != std::string::npos &&
++          ec.find("ggml_backend_sycl_sync_flush") != std::string::npos &&
++          ec.find("s.pending.push_back") != std::string::npos,
++          "T-S the deferred argmax fold is present");
++
++    // the CPU-miss implementation: the doorbell kernels, the coordinator, the system-scope atomics
++    CHECK(mc.find("miss_publish_kernel") != std::string::npos &&
++          mc.find("miss_wait_kernel") != std::string::npos &&
++          mc.find("miss_coordinator") != std::string::npos &&
++          mc.find("ggml_backend_sycl_miss_layer(") != std::string::npos,
++          "T-S the CPU-miss doorbell's kernels and coordinator are present");
++    CHECK(mc.find("sycl::memory_scope::system") != std::string::npos &&
++          mc.find("ggml_miss_cpu_rows(") != std::string::npos,
++          "T-S the doorbell uses system-scope atomics and the shared AVX2 rows");
++    CHECK(mc.find("GGML_SYCL_CPU_MISS_MAX") != std::string::npos &&
++          mc.find("GGML_SYCL_CPU_MISS_RED") != std::string::npos,
++          "T-S the CPU-miss switches are read");
++}
++
++int main() {
++    t_bank_stream();
++    t_miss();
++    t_source();
++    std::printf("test-sycl-expert-cache-waveA3: %d ok, %d failed\n", g_ok, g_bad);
++    return g_bad == 0 ? 0 : 1;
++}

@@ -1,0 +1,300 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Tue, 29 Dec 2026 13:45:00 +0100
+Subject: [PATCH] sycl: 0742 - cap oneDNN FA quantized-KV staging on the backing
+ cache; decline its reservation for decode-only graphs
+
+The SYCL FLASH_ATTN_EXT reservation (ggml_sycl_fattn_get_extra in fattn.cpp)
+asks ggml_sycl_flash_attn_ext_onednn_supported with use_shape_limit=false and,
+when the answer is yes and the KV cache is not bound in place (every non-F16
+type), reserves a dense F16 staging copy of the whole cache (need_K = k_nelem,
+need_V = v_nelem). Two consequences at the served 262144-context MTP 5 config
+(Qwen3.8-27B Q4_K_M, q8_0 K / q4_0 V, Arc Pro B60 8086:e211), both measured
+on the 0720 build (measured-here):
+
+ - the MTP draft graph (Q <= 6) reserved 1048 MiB of staging for a kernel that
+   can never execute on it: the launch declines oneDNN below
+   GGML_SYCL_FA_ONEDNN_MIN_Q = 32 (use_shape_limit=true), but the reservation
+   asked with the shape limit off, so the two disagreed (draft/head 1952 MiB
+   against the OpenCL reference's 904 MiB);
+ - the main graph's prefill nodes reserved 994 MiB of staging with no byte cap
+   (GGML_SYCL_FA_ONEDNN_MAX_KV is a length cap, default 0 = unlimited), pushing
+   the guard to 26254 MiB of the card's 24480 MiB (107.2 %): start refused.
+   With --llama-allow-spill 2 the start ran but spilled 1.7 GiB to GTT and
+   decoded at 0.2 t/s (GTT peak 17599 MiB).
+
+The 0720 fix (TILE reads q8_0 / q4_0 in-kernel) cut the TILE branch's own
+staging (DSpark@262144: 2901 -> 1874 MiB) but not this reservation: that model
+carries no indexed bias, so its FA nodes take the oneDNN branch, which reserved
+on its own terms.
+
+What this patch changes:
+
+ - ggml_sycl_fattn_get_extra declines oneDNN for graphs whose Q is below
+   GGML_SYCL_FA_ONEDNN_MIN_Q; the define moves to fattn-onednn.hpp so one
+   constant serves both sides. The oneDNN-only Q/out/scale scratch is declined
+   with it (the TILE and native paths never read it - proven by the A/B leg
+   below, where every graph was declined that way and the full bench +
+   multiturn passed).
+ - ggml_sycl_flash_attn_ext_onednn_supported declines a cache it cannot bind
+   in place when the dense F16 staging copy would exceed
+   GGML_SYCL_FA_ONEDNN_MAX_STAGING_MB (new, default 512 MiB per node,
+   0 = unlimited = the pre-0742 behaviour). A declined graph falls to the
+   next kernel in the dispatch order - the MKL arm at prefill (the served
+   shape: Q >= 32, n_kv >= 1024, gqa >= 2, mask, no sinks/bias;
+   GGML_SYCL_ENABLE_MKL_FA=1 default) and TILE at decode (Q < 32) - both
+   reading q8_0 / q4_0 K/V from the cache with no staging at all. An F16
+   cache binds in place (ggml_sycl_fattn_onednn_binds_kv) and never reaches
+   the cap.
+ - the cap is evaluated on the BACKING cache, not on the graph's K/V window.
+   The reservation graph (memory->init_full()) spans the whole KV pool; a
+   launch graph's K/V is the padded used-cell window. A window-based cap would
+   decline the pool at reservation (1024 MiB > 512 at 262144, so no staging is
+   reserved) yet accept a shorter-window launch (pp32k: 138 MiB <= cap), and
+   oneDNN would then stage into memory the reservation never sized:
+   ggml_gallocr_node_needs_realloc compares the launch graph's get_alloc_size
+   against the reservation's size_max, re-runs the SYCL buffer alloc - which
+   IS BMG-checked - and the spill guard's "start fits" goes stale from the
+   first such reallocation on. The first revision of this patch measured that
+   hole's perf signature (pp4k 798.2 / pp32k 723.3 against the A/B leg's
+   723.7 / 681.8: the oneDNN prefill margin, staged out of the guard's
+   24212 MiB; peak VRAM 24295 MiB, +83 MiB over the guard total). The FA
+   node's K/V is a permute of the cache view (llama-graph.cpp build_attn_mha),
+   whose view_src chain is permute -> window view -> whole-pool storage tensor,
+   so the backing extent is the root of that chain: ggml_nelements of it
+   equals what the reservation graph sees, so reservation and launch reach
+   the same verdict at every depth. With the cap on: a declined cache reserves
+   no staging and no launch stages; an accepted one (pool within the cap)
+   reserves the whole pool, the largest window any launch can stage. The graph
+   is therefore never realloc'd at runtime and the guard's number stays true
+   (GGML_SCHED_DEBUG_REALLOC=1: 0 same-size reallocations at pp4k..pp128k;
+   =2, any reallocation, 0 at pp64k..pp128k).
+
+Cap derivation (code arithmetic over 0720's measured per-node staging):
+staging = (k_nelem + v_nelem) * sizeof(sycl::half) = 4 * n_kv * Hkv * d bytes
+a node (K and V, each copied as F16; Hkv = K->ne[2] is the KV head count, not
+Q->ne[2]). At 262144 with Hkv * d = 1024 that is 4 * 262144 * 1024 = 1024 MiB
+(0720 measured "1024 MiB per global-layer node") -> declined -> direct TILE,
+zero staging. The Cydonia 24B shape at 98k with q8_0 KV - the shape 0702 keeps
+on oneDNN (667 us/layer, 1.67x faster than OpenCL dpas2) - is
+4 * 98304 * 1024 = 384 MiB a node -> kept. 512 MiB separates the two with
+margin; the 256 MiB the initial steer suggested would decline Cydonia too
+(recorded deviation, arithmetic above). The Cydonia figure is derived, not
+re-measured: no Cydonia model is on the card host.
+
+Measured on the B60 (8086:e211), served config, same window (measured-here):
+
+  0720 + GGML_SYCL_FA_ONEDNN=0 (A/B, oneDNN declined - the MKL arm runs at
+    prefill and TILE at decode; GGML_SYCL_ENABLE_MKL_FA=1 is the default and is
+    not gated by GGML_SYCL_FA_ONEDNN): guard
+    24212 MiB (98.9 %) start fits; compute 398 MiB, draft/head 904 MiB;
+    pp4k 723.7 t/s, pp32k 681.8 t/s, tg d0 52.0 t/s, accept 43.6 % (48/110);
+    load 56.9 s; peak VRAM/GTT not sampled (the leg's sampler anchored on the
+    binary copy, not the wrapper's exec path - recorded deviation).
+  0742, first revision, DEFAULT env - SUPERSEDED, kept as the review's
+    evidence: guard 24212 MiB (98.9 %) start fits, identical breakdown; but
+    pp4k 798.2 / pp32k 723.3 / tg d0 53.9 / accept 45.7 % (48/105), peak VRAM
+    24295 MiB (+83 MiB over the guard total: the runtime staging the
+    window-based cap let the launch take and the guard never counted). Binary
+    sha256 0cd98a398e2a1f2276c49749bcfcacab5d48297fcb94125054f77fd04d619845.
+  0742, this revision (backing-cache cap), DEFAULT env (no
+    GGML_SYCL_FA_ONEDNN, no --llama-allow-spill, default BMG check,
+    GGML_SCHED_DEBUG_REALLOC=1 as the detector - it aborts on a same-size graph
+    reallocation, the B1 signature; =2 aborts on any reallocation, size-changing
+    included): guard 24212 MiB (98.9 %) start fits, the identical breakdown;
+    load 10.7 s (warm); pp693 436.0, pp4k 718.4, pp32k 679.5, tg d0 50.9 t/s
+    (accept 43.6 %, 48/110), tg32k 15.1 t/s; multiturn checkpoint resume passes
+    (content='4711'); /props downgrades [], checkpoints on; peak VRAM 24285 MiB
+    (+73 MiB over the guard total - within the 268 MiB headroom, no staging),
+    GTT 919 MiB (the by-design host buffers); 0 same-size reallocations at =1.
+    Deep leg (pp64k + pp128k, same env, GGML_SCHED_DEBUG_REALLOC=2, -v): pp64k
+    567.9, tg64k 8.8, pp128k 399.5, tg128k 5.2 t/s; peak VRAM 24285 MiB, GTT 919
+    MiB, start fits, 0 reallocations at =2; the teardown line prints the runtime
+    compute-buffer size after the deepest request: "SYCL0 compute buffer size is
+    398.0201 MiB, matches expectation of 398.0201 MiB" (llama-context.cpp
+    ~llama_context). Binary sha256
+    8fea20d7bee90059db55c10b127398913f182a1e8c7770e57ef853358ebf7c56, built from
+    the arcint tree at f124a9823cf8ce45f8fd01212ebf8115bfb1f98a with this patch
+    applied in the build tree.
+
+  The detector fired at pp693 on the first-revision binary (0cd98a39, the
+  window-based cap): the leg scripts' ARM_BIN was never exec'd (arcint-sycl-env.sh
+  hardcodes the campaign bin, so the first r3 legs actually ran the first-revision
+  binary - recorded deviation). With the per-leg wrapper the real backing-cache
+  binary runs clean at every depth up to pp128k.
+
+OpenCL 2.0.1-1 paired reference (same card, same config): 24356 MiB (99.5 %)
+fits, pp4k 784.1 t/s, pp32k 700.6 t/s, tg d0 48.6 t/s, accept 45.7 % (48/105).
+With the backing-cache cap the served config declines oneDNN at every depth and
+runs the MKL arm at prefill (GGML_SYCL_MKL_FA_DEBUG=1 dispatch leg on this
+binary: 1139 MKL calls, D=256, n_kv 1280..30464 - the Q >= 32, n_kv >= 1024,
+gqa >= 2, mask, no sinks/bias shape of fattn.cpp's MKL predicate) and TILE at
+decode (2402 calls, Q < 32). Its prefill is therefore the A/B leg's numbers -
+718-732 / 680-681, BELOW the OpenCL reference (the +10 % / +6 % the first
+revision showed was the oneDNN staging the guard never counted; this revision
+gives it up, plainly). Depth-0 decode stays above (51-52 against 48.6); deep
+decode (tg32k 15.1 against 29.0) does not - a TILE-kernel question (decode runs
+TILE), not a capacity one (Xe2 DPAS quantized-KV decode, or chunked oneDNN
+staging under the cap). The guard's 994 MiB (compute) / 1048 MiB (draft/head)
+deltas against the 1024 MiB staging need are the gallocr talloc size_max with
+reuse - the allocator's max over a node's lifetime with overlapping tensors
+(the mask, the K/V staging) - not a raw per-node sum.
+
+Co-Authored-By: pi qwen4-35b-a3b <noreply@example.invalid>
+---
+ ggml/src/ggml-sycl/common.hpp       |  1 +
+ ggml/src/ggml-sycl/fattn-onednn.cpp | 56 +++++++++++++++++++++++++++++++++++--
+ ggml/src/ggml-sycl/fattn-onednn.hpp |  5 ++++
+ ggml/src/ggml-sycl/fattn.cpp        |  9 ++++--
+ ggml/src/ggml-sycl/ggml-sycl.cpp    |  3 ++
+ 5 files changed, 69 insertions(+), 5 deletions(-)
+
+diff --git a/ggml/src/ggml-sycl/common.hpp b/ggml/src/ggml-sycl/common.hpp
+index 76f8bcd..7275bda 100644
+--- a/ggml/src/ggml-sycl/common.hpp
++++ b/ggml/src/ggml-sycl/common.hpp
+@@ -174,6 +174,7 @@ extern int g_ggml_sycl_enable_flash_attention;
+ extern int g_ggml_sycl_dev2dev_memcpy;
+ extern int g_ggml_sycl_fa_onednn;
+ extern int g_ggml_sycl_fa_onednn_max_kv;
++extern int g_ggml_sycl_fa_onednn_max_staging_mb;
+ extern int g_ggml_sycl_enable_mkl_fa;
+ extern int g_ggml_sycl_fa_dpas;
+ extern int g_ggml_sycl_memtrace;
+diff --git a/ggml/src/ggml-sycl/fattn-onednn.cpp b/ggml/src/ggml-sycl/fattn-onednn.cpp
+index 0e28193..8300b85 100644
+--- a/ggml/src/ggml-sycl/fattn-onednn.cpp
++++ b/ggml/src/ggml-sycl/fattn-onednn.cpp
+@@ -12,9 +12,6 @@
+ #include "fattn-tile.hpp"
+ #include "convert.hpp"
+ 
+-// set minimum query length to treat as prefill (32)
+-#define GGML_SYCL_FA_ONEDNN_MIN_Q 32
+-
+ bool ggml_sycl_fattn_onednn_binds_kv(const ggml_tensor * K, const ggml_tensor * V) {
+     if (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) {
+         return false;
+@@ -93,6 +90,59 @@ bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use
+     if (g_ggml_sycl_fa_onednn_max_kv > 0 && n_kv > g_ggml_sycl_fa_onednn_max_kv) {
+         return false;
+     }
++    // 0742: a KV cache oneDNN cannot bind in place (every non-F16 type, and F16 with
++    // unbindable strides) needs a dense F16 staging copy of it. Past
++    // GGML_SYCL_FA_ONEDNN_MAX_STAGING_MB that copy is not worth the VRAM it reserves:
++    // decline, so the graph falls to the next kernel in the dispatch order - the MKL
++    // arm at prefill (the served shape: Q >= 32, n_kv >= 1024, gqa >= 2, mask, no
++    // sinks/bias; GGML_SYCL_ENABLE_MKL_FA=1 default) and TILE at decode (Q < 32) -
++    // both reading q8_0 / q4_0 K/V from the cache with no staging at all. 0 = no cap
++    // (the pre-0742 behaviour).
++    if (g_ggml_sycl_fa_onednn_max_staging_mb > 0 && !ggml_sycl_fattn_onednn_binds_kv(K, V)) {
++        // The cap is evaluated on the BACKING cache, not on this graph's K/V window.
++        // The reservation graph (memory->init_full()) spans the whole KV pool while a
++        // launch graph's K/V is the padded used-cell window; a window-based cap would
++        // decline the pool at reservation (served 262144 config: 1024 MiB > cap, so no
++        // staging is reserved) yet accept a shorter-window launch (pp32k: 138 MiB <= cap,
++        // so oneDNN stages past the reservation -> gallocr realloc -> a fresh
++        // BMG-checked SYCL alloc the spill guard never counted). The FA node's K/V is a
++        // permute of the cache view (llama-graph.cpp build_attn_mha), whose view_src
++        // chain is permute -> window view -> whole-pool storage tensor, so the backing
++        // extent is the root of that chain: ggml_nelements of it equals what the
++        // reservation graph's ggml_nelements(K) sees (same storage, pool extent), so
++        // reservation and launch make the same decision at every depth. With the cap
++        // on, a declined cache reserves no staging and no launch stages; an accepted one
++        // (pool within the cap) reserves the whole pool, the largest window any launch
++        // can stage - the graph is never realloc'd at runtime and the guard's number
++        // stays true. GGML_SCHED_DEBUG_REALLOC is the detector: =1 aborts on a
++        // same-size graph reallocation (the reservation/launch disagreement
++        // signature), =2 on any reallocation. It fired at pp693 on the first
++        // revision of this fix (the window-based cap, which accepted a shorter
++        // window at launch); 0 times on this fix at pp4k..pp128k (also at =2).
++        auto staging_nelems = [](const ggml_tensor * t) -> size_t {
++            const ggml_tensor * p = t;
++            while (p->view_src) {
++                p = p->view_src;
++            }
++            return (size_t) ggml_nelements(p);
++        };
++        size_t k_nelem = staging_nelems(K);
++        size_t v_nelem = staging_nelems(V);
++        if (kv_rows) {
++            const size_t k_gather = (size_t) K->ne[0] * kv_rows->ne[0] * K->ne[2];
++            const size_t v_gather = (size_t) V->ne[0] * kv_rows->ne[0] * V->ne[2];
++            if (k_gather > k_nelem) {
++                k_nelem = k_gather;
++            }
++            if (v_gather > v_nelem) {
++                v_nelem = v_gather;
++            }
++        }
++        if ((k_nelem + v_nelem) * sizeof(sycl::half) >
++                ((size_t) g_ggml_sycl_fa_onednn_max_staging_mb << 20)) {
++            return false;
++        }
++    }
+     // buffer sizing only: a later ubatch can hold the queries of all slices in one slice
+     const bool any_slices = kv_rows && !use_shape_limit && Q->ne[1] >= GGML_SYCL_FA_ONEDNN_MIN_Q;
+     // gate for the following cases
+diff --git a/ggml/src/ggml-sycl/fattn-onednn.hpp b/ggml/src/ggml-sycl/fattn-onednn.hpp
+index 4756b24..e870876 100644
+--- a/ggml/src/ggml-sycl/fattn-onednn.hpp
++++ b/ggml/src/ggml-sycl/fattn-onednn.hpp
+@@ -3,6 +3,11 @@
+ 
+ #include "common.hpp"
+ 
++// set minimum query length to treat as prefill (32). Shared with the reservation side
++// (ggml_sycl_fattn_get_extra in fattn.cpp) so a graph the launch declines as decode-only
++// is also declined for staging reservation (0742).
++#define GGML_SYCL_FA_ONEDNN_MIN_Q 32
++
+ // Static-only check: fused-XMX oneDNN Graph SDPA path==flash-attn op
+ // (f16 KV, no softcap/ALiBi, single stream, tuned head_dim, prefill-sized q.)
+ bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use_shape_limit = true);
+diff --git a/ggml/src/ggml-sycl/fattn.cpp b/ggml/src/ggml-sycl/fattn.cpp
+index 79e16dd..4164664 100644
+--- a/ggml/src/ggml-sycl/fattn.cpp
++++ b/ggml/src/ggml-sycl/fattn.cpp
+@@ -588,8 +588,13 @@ ggml_sycl_fattn_extra ggml_sycl_fattn_get_extra(const ggml_tensor * dst) {
+     const int64_t H = Q->ne[2];
+     const int64_t q = Q->ne[1] * Q->ne[3];
+ 
+-    // calculate the worst-case memory consumption across all kernels
+-    const bool onednn_supported = (!dst->src[5] || ggml_sycl_fattn_can_gather_kv(K, V)) &&
++    // calculate the worst-case memory consumption across all kernels.
++    // 0742: a graph whose Q is shorter than GGML_SYCL_FA_ONEDNN_MIN_Q can never run
++    // oneDNN SDPA - the launch declines decode-only graphs - so its staging must not
++    // be reserved here either. At the served 262144 config the MTP draft graph
++    // (Q <= 6) reserved 1048 MiB of F16 staging for a kernel that could not execute.
++    const bool onednn_supported = Q->ne[1] >= GGML_SYCL_FA_ONEDNN_MIN_Q &&
++        (!dst->src[5] || ggml_sycl_fattn_can_gather_kv(K, V)) &&
+         ggml_sycl_flash_attn_ext_onednn_supported(dst, /* use_shape_limit */ false);
+ 
+     // the TILE kernel reads q8_0 / q4_0 K/V straight from the cache (no F16 staging
+diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
+index 32adf35..1f8fe2a 100644
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -152,6 +152,7 @@ int g_ggml_sycl_enable_graph = 0;
+ int g_ggml_sycl_enable_dnn = 1;
+ int g_ggml_sycl_fa_onednn = 1;
+ int g_ggml_sycl_fa_onednn_max_kv = 0;
++int g_ggml_sycl_fa_onednn_max_staging_mb = 512;
+ int g_ggml_sycl_enable_mkl_fa = 1;
+ int g_ggml_sycl_fa_dpas = 1;
+ int g_ggml_sycl_memtrace = 0;
+@@ -496,6 +497,7 @@ static void ggml_check_sycl() try {
+         g_ggml_sycl_enable_dnn = ggml_sycl_get_env("GGML_SYCL_ENABLE_DNN", 1);
+         g_ggml_sycl_fa_onednn = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN", 1);
+         g_ggml_sycl_fa_onednn_max_kv = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN_MAX_KV", 0);
++        g_ggml_sycl_fa_onednn_max_staging_mb = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN_MAX_STAGING_MB", 512);
+         g_ggml_sycl_enable_mkl_fa = ggml_sycl_get_env("GGML_SYCL_ENABLE_MKL_FA", 1);
+         g_ggml_sycl_fa_dpas = ggml_sycl_get_env("GGML_SYCL_FA_DPAS", 1);
+         g_ggml_sycl_memtrace = ggml_sycl_get_env("GGML_SYCL_MEMTRACE", 0);
+@@ -640,6 +642,7 @@ static void ggml_check_sycl() try {
+         GGML_LOG_INFO("  GGML_SYCL_FA_ONEDNN: %d\n", g_ggml_sycl_fa_onednn);
+ #endif
+         GGML_LOG_INFO("  GGML_SYCL_FA_ONEDNN_MAX_KV: %d\n", g_ggml_sycl_fa_onednn_max_kv);
++        GGML_LOG_INFO("  GGML_SYCL_FA_ONEDNN_MAX_STAGING_MB: %d\n", g_ggml_sycl_fa_onednn_max_staging_mb);
+         GGML_LOG_INFO("  GGML_SYCL_ENABLE_MKL_FA: %d\n", g_ggml_sycl_enable_mkl_fa);
+         GGML_LOG_INFO("  GGML_SYCL_FA_DPAS: %d\n", g_ggml_sycl_fa_dpas);
+         GGML_LOG_INFO("  GGML_SYCL_MEMTRACE: %d\n", g_ggml_sycl_memtrace);

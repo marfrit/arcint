@@ -1,0 +1,1724 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sun, 27 Dec 2026 20:30:00 +0100
+Subject: [PATCH] sycl: 0708 - Add kv_rows support for GGML_OP_FLASH_ATTN_EXT (upstream PR #33487)
+
+Backport of upstream ggml-org/llama.cpp PR #33487
+("sycl: Add kv_rows support for GGML_OP_FLASH_ATTN_EXT on SYCL",
+merged 2026-12-25, merge commit 5595b906da7f, head 9dfc3ed008dc)
+onto the pinned 74e7f44 ggml-sycl tree carrying patches 0700-0707.
+
+Adds the kv_rows (dst->src[5], I32 [n_kv, n_slices]) K/V row-list path to
+the SYCL FA kernels: a KV_rows kernel argument threaded through
+fattn_kernel_t/lauch_kernel, per-slice row indirection in the TILE, VEC
+and DPAS kernels, the n_kv length taken from kv_rows->ne[0] instead of
+K->ne[1], nb13/nb23 zeroed (K/V shared by all slices), the oneDNN/MKL
+per-slice gather, the TILE small-list gather into the reserved FA scratch
+buffer, and the all-padding-slice normalization (fattn_normalize,
+KQ_sum == 0 guards in VEC and MKL and the TILE write-back).
+
+Adapted, not verbatim, because the pinned tree predates three upstream
+features the PR's context assumes:
+ - the indexed-bias support (ggml_flash_attn_ext_bias_is_indexed,
+   src[6]/src[7]): the tree has only ggml_flash_attn_ext_has_bias, which
+   the SYCL supports_op and the kernel selection keep refusing;
+ - the F16 DPAS arm (GGML_SYCL_FA_DPAS_F16_KV, PR #35447): omitted, the
+   DPAS kernel keeps the q4_0/q8_0-only support check;
+ - the upstream tests/test-backend-ops/attention.cpp split: the two new
+   kv_rows cases are added to the single-file tests/test-backend-ops.cpp.
+
+Also fixes the pre-existing DKQ=576,DV=512 gqa_ratio % 4 selection guard
+(upstream head carries it; without it a 576/512 GQA ratio not a multiple
+of 4 reaches the TILE dispatcher's GGML_ABORT), and makes arcint's
+ggml_flash_attn_ext_n_kv() return kv_rows->ne[0] when src[5] is a row
+list: without it ggml_flash_attn_ext_mask_col0() = K->ne[1] - mask->ne[0]
+> 0 sent the CPU reference to the paged path, which widened the mask over
+the whole cache and compared the kernel against a different op.
+
+Co-Authored-By: Antigravity <noreply@google.com>
+---
+diff --git a/ggml/src/ggml-impl.h b/ggml/src/ggml-impl.h
+index b1354f7..576c8ab 100644
+--- a/ggml/src/ggml-impl.h
++++ b/ggml/src/ggml-impl.h
+@@ -285,10 +285,18 @@ static inline bool ggml_flash_attn_ext_is_paged(const struct ggml_tensor * t) {
+     return t->op_params[GGML_FA_PARAM_PAGE_SIZE] > 0 && t->src[GGML_FA_SRC_PAGES] != NULL;
+ }
+ 
+-// the attended K/V length of a GGML_OP_FLASH_ATTN_EXT: the logical rows when paged
++// the attended K/V length of a GGML_OP_FLASH_ATTN_EXT: the logical rows when paged, the
++// row list length when kv_rows (src[5]) picks rows of a shared cache, else K->ne[1]
+ static inline int64_t ggml_flash_attn_ext_n_kv(const struct ggml_tensor * t) {
+     const struct ggml_tensor * pages = t->src[GGML_FA_SRC_PAGES];
+-    return ggml_flash_attn_ext_is_paged(t) ? pages->ne[0]*t->op_params[GGML_FA_PARAM_PAGE_SIZE] : t->src[1]->ne[1];
++    if (ggml_flash_attn_ext_is_paged(t)) {
++        return pages->ne[0]*t->op_params[GGML_FA_PARAM_PAGE_SIZE];
++    }
++    const struct ggml_tensor * rows = t->src[5];
++    if (rows != NULL && rows->type == GGML_TYPE_I32) {
++        return rows->ne[0];
++    }
++    return t->src[1]->ne[1];
+ }
+ 
+ // a mask narrower than the K/V covers its last mask->ne[0] columns; the columns before this one are visible (0)
+diff --git a/ggml/src/ggml-sycl/fattn-common.hpp b/ggml/src/ggml-sycl/fattn-common.hpp
+index c373263..c2a47c8 100644
+--- a/ggml/src/ggml-sycl/fattn-common.hpp
++++ b/ggml/src/ggml-sycl/fattn-common.hpp
+@@ -20,6 +20,11 @@
+ #define SOFTMAX_FTZ_THRESHOLD -20.0f                   // Softmax exp. of values smaller than this are flushed to zero to avoid NaNs.
+ #define FATTN_KQ_MAX_OFFSET (3.0f*0.6931f)
+ 
++// a slice whose rows are all padding has KQ_sum 0: normalize it to 0 instead of 0/0
++static inline float fattn_normalize(float value, float rowsum) {
++    return value == 0.0f && rowsum == 0.0f ? 0.0f : value / rowsum;
++}
++
+ typedef void (*fattn_kernel_t)(
+     const char* Q,
+     const char* K,
+@@ -27,6 +32,7 @@ typedef void (*fattn_kernel_t)(
+     const char* mask,
+     const char* sinks,
+     const int* KV_max,
++    const int32_t* KV_rows,
+     float* dst,
+     sycl::float2* dst_meta,
+     const float scale,
+@@ -829,7 +835,7 @@ static void flash_attn_combine_results(const float * __restrict__ VKQ_parts,
+         VKQ_denominator += KQ_max_scale * meta[l].y();
+     }
+ 
+-    dst[tid] = VKQ_numerator / VKQ_denominator;
++    dst[tid] = fattn_normalize(VKQ_numerator, VKQ_denominator);
+ }
+ 
+ // Carries the sub-group size (and grf_size_automatic when use_large_grf) as
+@@ -867,6 +873,7 @@ static void lauch_kernel(
+     const char* __restrict__ mask,
+     const char* __restrict__ sinks,
+     const int* __restrict__ KV_max,
++    const int32_t* __restrict__ KV_rows,
+     float* __restrict__ dst,
+     sycl::float2* __restrict__ dst_meta,
+     const float scale,
+@@ -906,7 +913,7 @@ static void lauch_kernel(
+ 
+     const auto kernel = [=](sycl::nd_item<3> item_ct1) {
+         GGML_UNUSED(item_ct1);
+-        fattn_kernel(Q, K, V, mask, sinks, KV_max, dst, dst_meta, scale,
++        fattn_kernel(Q, K, V, mask, sinks, KV_max, KV_rows, dst, dst_meta, scale,
+                      max_bias, m0, m1, n_head_log2, logit_softcap, ne00,
+                      ne01, ne02, ne03, nb01, nb02, nb03, ne10, ne11,
+                      ne12, ne13, nb11, nb12, nb13, nb21, nb22, nb23,
+@@ -933,8 +940,12 @@ void launch_fattn(
+ 
+     const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
+ 
+-    const ggml_tensor * mask  = dst->src[3];
+-    const ggml_tensor * sinks = dst->src[4];
++    const ggml_tensor * mask    = dst->src[3];
++    const ggml_tensor * sinks   = dst->src[4];
++    const ggml_tensor * kv_rows = dst->src[5];
++
++    // with kv_rows the kernel iterates over the mask columns and reads K/V rows through kv_rows
++    const int64_t n_kv = kv_rows ? kv_rows->ne[0] : K->ne[1];
+ 
+     ggml_tensor * KQV = dst;
+ 
+@@ -946,6 +957,10 @@ void launch_fattn(
+     GGML_ASSERT(V->nb[0] == ggml_element_size(V));
+ 
+     GGML_ASSERT(!mask || mask->type == GGML_TYPE_F16);
++    if (kv_rows) {
++        GGML_ASSERT(kv_rows->type == GGML_TYPE_I32 && ggml_is_contiguous(kv_rows));
++        GGML_ASSERT(K->ne[3] == 1 && V->ne[3] == 1);
++    }
+ 
+     ggml_sycl_pool & pool = ctx.pool();
+     dpct::queue_ptr  main_stream = ctx.stream();
+@@ -1039,7 +1054,12 @@ void launch_fattn(
+     // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
+     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
+     //     multiple sequences of possibly different lengths.
+-    if (mask && K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1)) {
++    // kv_rows lists of several slices are covered by the latter; the padding of a single list is
++    // shorter than FATTN_KQ_STRIDE, so it has nothing to skip.
++    const bool scan_mask = mask && mask->ne[2] == 1 && mask->ne[1] / ncols1 >= ntiles_x &&
++        (mask->ne[3] == Q->ne[3] || Q->ne[3] == 1) &&
++        n_kv % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1);
++    if (scan_mask) {
+         const int s31 = mask->nb[1] / sizeof(sycl::half2);
+         const int s33 = mask->nb[3] / sizeof(sycl::half2);
+ 
+@@ -1047,7 +1067,7 @@ void launch_fattn(
+         const dpct::dim3 block_dim_KV_max(FATTN_KQ_STRIDE / 2, 1, 1);
+ 
+         const int ne_KV_max = blocks_num_KV_max.x*blocks_num_KV_max.y;
+-        const int iter_k = K->ne[1] / FATTN_KQ_STRIDE;
++        const int iter_k = n_kv / FATTN_KQ_STRIDE;
+ 
+         KV_max.alloc(ne_KV_max);
+         {
+@@ -1071,6 +1091,12 @@ void launch_fattn(
+         SYCL_CHECK(0);
+     }
+ 
++    // K/V are shared by all slices when read through kv_rows
++    if (kv_rows) {
++        nb13 = 0;
++        nb23 = 0;
++    }
++
+     const dpct::dim3 block_dim(warp_size, nwarps, 1);
+ 
+     // Max. number of active blocks limited by occupancy.
+@@ -1091,7 +1117,7 @@ void launch_fattn(
+             dst_tmp_meta.alloc((size_t(blocks_num.x) * ncols * (2 + DV/2)));
+         }
+     } else {
+-        const int ntiles_KQ = (K->ne[1] + nbatch_fa - 1) / nbatch_fa; // Max. number of parallel blocks limited by tensor size.
++        const int ntiles_KQ = (n_kv + nbatch_fa - 1) / nbatch_fa; // Max. number of parallel blocks limited by tensor size.
+ 
+         // parallel_blocks must not be larger than what the tensor size allows:
+         parallel_blocks = std::min(parallel_blocks, ntiles_KQ);
+@@ -1156,9 +1182,10 @@ void launch_fattn(
+     lauch_kernel<fattn_kernel, warp_size, use_large_grf>(
+         blocks_num, block_dim, main_stream, (unsigned int) nbytes_shared, (const char *) Q->data, K_data, V_data,
+         mask ? ((const char *) mask->data) : nullptr, sinks ? ((const char *) sinks->data) : nullptr, KV_max.ptr,
++        kv_rows ? (const int32_t *) kv_rows->data : nullptr,
+         !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, (sycl::float2 *)dst_tmp_meta.ptr, scale, max_bias, m0, m1,
+         n_head_log2, logit_softcap, Q->ne[0], ne01, Q->ne[2], Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3], K->ne[0],
+-        K->ne[1], K->ne[2], K->ne[3], nb11, nb12, nb13, nb21, nb22, nb23, mask ? mask->ne[1] : 0,
++        n_kv, K->ne[2], K->ne[3], nb11, nb12, nb13, nb21, nb22, nb23, mask ? mask->ne[1] : 0,
+         mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0, mask ? mask->nb[1] : 0, mask ? mask->nb[2] : 0,
+         mask ? mask->nb[3] : 0);
+     SYCL_CHECK(0);
+@@ -1174,7 +1201,7 @@ void launch_fattn(
+                 auto Q_ne_ct2             = Q->ne[1];
+                 auto Q_ne_ct3             = Q->ne[2];
+                 auto Q_ne_ct4             = Q->ne[3];
+-                auto K_ne_ct5             = K->ne[1];
++                auto K_ne_ct5             = n_kv;
+                 auto K_ne_ct6             = K->ne[2];
+ 
+                 cgh.parallel_for(sycl::nd_range<3>(blocks_num_combine * block_dim_combine, block_dim_combine),
+diff --git a/ggml/src/ggml-sycl/fattn-dpas.cpp b/ggml/src/ggml-sycl/fattn-dpas.cpp
+index fb0b3a8..fd589a9 100644
+--- a/ggml/src/ggml-sycl/fattn-dpas.cpp
++++ b/ggml/src/ggml-sycl/fattn-dpas.cpp
+@@ -42,11 +42,14 @@ bool ggml_sycl_flash_attn_ext_dpas_supported(int device, const ggml_tensor * dst
+         return false;
+     }
+ 
+-    const ggml_tensor * Q     = dst->src[0];
+-    const ggml_tensor * K     = dst->src[1];
+-    const ggml_tensor * V     = dst->src[2];
+-    const ggml_tensor * mask  = dst->src[3];
+-    const ggml_tensor * sinks = dst->src[4];
++    const ggml_tensor * Q       = dst->src[0];
++    const ggml_tensor * K       = dst->src[1];
++    const ggml_tensor * V       = dst->src[2];
++    const ggml_tensor * mask    = dst->src[3];
++    const ggml_tensor * sinks   = dst->src[4];
++    const ggml_tensor * kv_rows = dst->src[5];
++
++    const int64_t n_kv = kv_rows ? kv_rows->ne[0] : K->ne[1];
+ 
+     if (Q->type != GGML_TYPE_F32 || (K->type != GGML_TYPE_Q4_0 && K->type != GGML_TYPE_Q8_0) || V->type != K->type ||
+         (sinks && sinks->type != GGML_TYPE_F32)) {
+@@ -55,13 +58,18 @@ bool ggml_sycl_flash_attn_ext_dpas_supported(int device, const ggml_tensor * dst
+     if (!fattn_dpas_head_ok(K->ne[0]) || V->ne[0] != K->ne[0] || Q->ne[0] != K->ne[0]) {
+         return false;
+     }
+-    if (Q->ne[1] < 1 || Q->ne[1] > FA_DPAS_MAX_Q || K->ne[1] < 1) {
++    if (Q->ne[1] < 1 || Q->ne[1] > FA_DPAS_MAX_Q || K->ne[1] < 1 || n_kv < 1) {
+         return false;
+     }
+     if (K->ne[2] < 1 || V->ne[2] != K->ne[2] || Q->ne[2] % K->ne[2] != 0 || Q->ne[2] / K->ne[2] > FA_DPAS_MAX_G) {
+         return false;
+     }
+-    if (Q->ne[3] != K->ne[3] || V->ne[3] != K->ne[3]) {
++    if (kv_rows) {
++        if (kv_rows->type != GGML_TYPE_I32 || !ggml_is_contiguous(kv_rows) ||
++            kv_rows->ne[1] != Q->ne[3] || K->ne[3] != 1 || V->ne[3] != 1) {
++            return false;
++        }
++    } else if (Q->ne[3] != K->ne[3] || V->ne[3] != K->ne[3]) {
+         return false;
+     }
+ 
+@@ -74,7 +82,7 @@ bool ggml_sycl_flash_attn_ext_dpas_supported(int device, const ggml_tensor * dst
+     }
+ 
+     if (mask && (mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || mask->nb[0] != sizeof(sycl::half) ||
+-                 mask->ne[0] < K->ne[1] || mask->ne[1] < Q->ne[1])) {
++                 mask->ne[0] < n_kv || mask->ne[1] < Q->ne[1])) {
+         return false;
+     }
+     if (sinks && (sinks->nb[0] != sizeof(float) || sinks->ne[0] < Q->ne[2])) {
+@@ -182,7 +190,8 @@ struct fa_dpas_params {
+     float *        parts;  // per-split partial results, nsplit > 1 only
+     sycl::float2 * meta;   // per-split (max, sum), nsplit > 1 only
+     float          scale;
+-    const float *  sinks;  // per query head softmax sink logit, or null
++    const float *  sinks;    // per query head softmax sink logit, or null
++    const int32_t * kv_rows; // per-slice K/V row list, or null
+     int            G;      // query heads per KV head
+     int            nq;     // query tokens per work-group
+     int            nqc;    // token chunks
+@@ -201,7 +210,8 @@ struct fa_dpas_params {
+ // One work-group = one KV head x nq query tokens x one slice of the keys: S = Q K^T by s8 x s4 / s8 x s8 DPAS on the
+ // raw K blocks, online softmax, O^T += V^T P^T by f16 DPAS. ST: stage K/V tiles in SLM (1: 16-byte, 2: dword loads).
+ // LG: 256-register file (no spills at 32 rows, same occupancy). Q8: K/V are q8_0, else q4_0.
+-template <int D, int NR16, int KG, int TC, int ST, bool LG, bool Q8>
++// KR: K/V rows are read through p.kv_rows; a separate variant so that the kernels without it are unchanged.
++template <int D, int NR16, int KG, int TC, int ST, bool LG, bool Q8, bool KR>
+ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int ne03, dpct::queue_ptr stream) {
+     constexpr int RMAX  = 16 * NR16;
+     constexpr int RTMAX = RMAX / 8;                         // 8-row tiles in Q.K
+@@ -293,6 +303,7 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int
+                 const char * Kh      = p.K + seq * p.nb13 + kvh * p.nb12;
+                 const char * Vh      = p.V + seq * p.nb23 + kvh * p.nb22;
+                 const sycl::half * mrow = p.mask ? (const sycl::half *) (p.mask + (seq % p.ne33) * p.nb33) : nullptr;
++                [[maybe_unused]] const int32_t * rows = KR ? p.kv_rows + (int64_t) seq * p.ne11 : nullptr;
+ 
+                 // O^T: lane = query row, element m = head dim
+                 fa_dpas_float8 o[NR16][XT];
+@@ -304,16 +315,29 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int
+                     }
+                 }
+                 // the dims of this sub-group lie in one V block
+-                const int vb  = (DPS * w) / QK4_0;
+-                const int vd0 = (DPS * w) % QK4_0;
++                [[maybe_unused]] const int vb  = (DPS * w) / QK4_0;
++                [[maybe_unused]] const int vd0 = (DPS * w) % QK4_0;
++
++                // the K/V row of key j and whether it is a real key. Keys past k_end repeat key k_begin
++                // (kv_rows: keys past k_end and padding read row 0); their scores are -inf.
++                auto kv_row = [&](int j, bool & jv) -> int {
++                    if constexpr (KR) {
++                        const int r = j < k_end ? rows[j] : -1;
++                        jv          = r >= 0;
++                        return jv ? r : 0;
++                    } else {
++                        jv = j < k_end;
++                        return jv ? j : k_begin;
++                    }
++                };
+ 
+-                // keys past k_end repeat key k_begin, their scores are -inf
+                 auto stage = [&](const char * base, int64_t nb, int t0) {
+                     if constexpr (ST == 2) {
+                         for (int e = tid; e < TK * RW; e += FA_DPAS_WG) {
+                             const int key = e / RW;
+                             const int q   = e - key * RW;
+-                            const int j   = t0 + key < k_end ? t0 + key : k_begin;
++                            bool      jv;
++                            const int j   = kv_row(t0 + key, jv);
+                             sKV[key * SW + q] = ((const uint32_t *) (base + (int64_t) j * nb))[q];
+                         }
+                         return;
+@@ -328,8 +352,13 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int
+                         if (e < NV) {
+                             const int key = e / RV;
+                             const int q   = e - key * RV;
+-                            const int j   = t0 + key < k_end ? t0 + key : k_begin;
+-                            v[i] = ((const sycl::uint4 *) (base + (int64_t) j * nb))[q];
++                            bool      jv;
++                            const int j   = kv_row(t0 + key, jv);
++                            if constexpr (KR) {
++                                v[i] = jv ? ((const sycl::uint4 *) (base + (int64_t) j * nb))[q] : sycl::uint4(0u, 0u, 0u, 0u);
++                            } else {
++                                v[i] = ((const sycl::uint4 *) (base + (int64_t) j * nb))[q];
++                            }
+                         }
+                     }
+ #pragma unroll
+@@ -348,7 +377,7 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int
+                 };
+ 
+                 // the NQ + 1 dwords of block b: of tile key kk in SLM, or of a row that starts 2 ph bytes into dword row[0]
+-                auto load_block = [&](const uint32_t * row, int ph, int kk, int b, uint32_t * wv) {
++                [[maybe_unused]] auto load_block = [&](const uint32_t * row, int ph, int kk, int b, uint32_t * wv) {
+                     const int wd = (2 * ph + BB * b) / 4;
+                     if constexpr (ST) {
+                         GGML_UNUSED(row);
+@@ -371,8 +400,16 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int
+                     for (int e = tid; e < TK * NL; e += FA_DPAS_WG) {
+                         const int j = t0 + e / NL;
+                         if (j < k_end) {
+-                            char * pa = const_cast<char *>(base) + (int64_t) j * nb + (e % NL) * 64;
+-                            sycl::ext::oneapi::experimental::prefetch(pa, sycl::ext::oneapi::experimental::properties{ sycl::ext::oneapi::experimental::prefetch_hint_L1 });
++                            if constexpr (KR) {
++                                const int jr = rows[j];
++                                if (jr >= 0) {
++                                    char * pa = const_cast<char *>(base) + (int64_t) jr * nb + (e % NL) * 64;
++                                    sycl::ext::oneapi::experimental::prefetch(pa, sycl::ext::oneapi::experimental::properties{ sycl::ext::oneapi::experimental::prefetch_hint_L1 });
++                                }
++                            } else {
++                                char * pa = const_cast<char *>(base) + (int64_t) j * nb + (e % NL) * 64;
++                                sycl::ext::oneapi::experimental::prefetch(pa, sycl::ext::oneapi::experimental::properties{ sycl::ext::oneapi::experimental::prefetch_hint_L1 });
++                            }
+                         }
+                     }
+                 };
+@@ -390,8 +427,9 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int
+                         const int  kg = job % KG;
+                         const int  ch = job / KG;
+                         const int  j  = t0 + kg * 16 + lane;
+-                        const bool jv = j < k_end;
+-                        const char *     kb = Kh + (int64_t) (jv ? j : k_begin) * p.nb11;
++                        bool       jv;
++                        const int  jr = kv_row(j, jv);
++                        const char *     kb = Kh + (int64_t) jr * p.nb11;
+                         const int        kp = (ST || !ODD) ? 0 : (int) (((uintptr_t) kb >> 1) & 1); // row starts 2 bytes into a dword
+                         const uint32_t * kr = (const uint32_t *) (kb - 2 * kp);
+                         fa_dpas_float8 s[TC];
+@@ -492,8 +530,9 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int
+ #pragma unroll 1
+                     for (int kg = 0; kg < ((ALLPV || w < NPV) ? KG : 0); ++kg) {
+                         const int  j  = t0 + kg * 16 + lane;
+-                        const bool jv = j < k_end;
+-                        const char *     vbp = Vh + (int64_t) (jv ? j : k_begin) * p.nb21;
++                        bool       jv;
++                        const int  jr = kv_row(j, jv);
++                        const char *     vbp = Vh + (int64_t) jr * p.nb21;
+                         const int        vp  = (ST || !ODD) ? 0 : (int) (((uintptr_t) vbp >> 1) & 1);
+                         const uint32_t * vr  = (const uint32_t *) (vbp - 2 * vp);
+                         uint32_t wv[NQ + 1];
+@@ -505,6 +544,10 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int
+                         fa_dpas_short8 va[XT];
+ #pragma unroll
+                         for (int x = 0; x < XT; ++x) {
++                            if (!jv) {
++                                va[x] = 0;
++                                continue;
++                            }
+ #pragma unroll
+                             for (int m = 0; m < 8; ++m) {
+                                 const int d = vd0 + x * 8 + m;
+@@ -568,23 +611,25 @@ template <int D, int NR16, int KG, int TC, int ST, bool Q8>
+ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+     constexpr int TK = 16 * KG;
+ 
+-    const ggml_tensor * Q    = dst->src[0];
+-    const ggml_tensor * K    = dst->src[1];
+-    const ggml_tensor * V    = dst->src[2];
+-    const ggml_tensor * mask = dst->src[3];
++    const ggml_tensor * Q       = dst->src[0];
++    const ggml_tensor * K       = dst->src[1];
++    const ggml_tensor * V       = dst->src[2];
++    const ggml_tensor * mask    = dst->src[3];
++    const ggml_tensor * kv_rows = dst->src[5];
+ 
+     const int ne01 = Q->ne[1];
+-    const int ne11 = K->ne[1];
++    const int ne11 = kv_rows ? kv_rows->ne[0] : K->ne[1];
+     const int nkvh = K->ne[2];
+     const int ne03 = Q->ne[3];
+ 
+     fa_dpas_params p;
+-    p.Q    = (const char *) Q->data;
+-    p.K    = (const char *) K->data;
+-    p.V    = (const char *) V->data;
+-    p.mask = mask ? (const char *) mask->data : nullptr;
+-    p.sinks = dst->src[4] ? (const float *) dst->src[4]->data : nullptr;
+-    p.dst  = (float *) dst->data;
++    p.Q       = (const char *) Q->data;
++    p.K       = (const char *) K->data;
++    p.V       = (const char *) V->data;
++    p.mask    = mask ? (const char *) mask->data : nullptr;
++    p.sinks   = dst->src[4] ? (const float *) dst->src[4]->data : nullptr;
++    p.kv_rows = kv_rows ? (const int32_t *) kv_rows->data : nullptr;
++    p.dst     = (float *) dst->data;
+     memcpy(&p.scale, (const float *) dst->op_params + 0, sizeof(float));
+     p.G    = Q->ne[2] / K->ne[2];
+     p.nq   = std::max(1, std::min(ne01, 16 * NR16 / p.G));
+@@ -598,10 +643,10 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst)
+     p.nb03 = Q->nb[3];
+     p.nb11 = K->nb[1];
+     p.nb12 = K->nb[2];
+-    p.nb13 = K->nb[3];
++    p.nb13 = kv_rows ? 0 : K->nb[3];
+     p.nb21 = V->nb[1];
+     p.nb22 = V->nb[2];
+-    p.nb23 = V->nb[3];
++    p.nb23 = kv_rows ? 0 : V->nb[3];
+     p.nb31 = mask ? mask->nb[1] : 0;
+     p.nb33 = mask ? mask->nb[3] : 0;
+ 
+@@ -625,11 +670,23 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst)
+     p.meta  = meta.get();
+ 
+     dpct::queue_ptr stream = ctx.stream();
++    auto launch = [&](auto lg) {
++        constexpr bool LG = decltype(lg)::value;
++        if (kv_rows) {
++            fattn_dpas_kernel<D, NR16, KG, TC, ST, LG, Q8, true>(p, nkvh, ne03, stream);
++        } else {
++            fattn_dpas_kernel<D, NR16, KG, TC, ST, LG, Q8, false>(p, nkvh, ne03, stream);
++        }
++    };
+     // the large register file pays off for 32-row launches from about 4K keys
+-    if (NR16 == 2 && ne11 >= 4096) {
+-        fattn_dpas_kernel<D, NR16, KG, TC, ST, true, Q8>(p, nkvh, ne03, stream);
++    if constexpr (NR16 == 2) {
++        if (ne11 >= 4096) {
++            launch(std::true_type{});
++        } else {
++            launch(std::false_type{});
++        }
+     } else {
+-        fattn_dpas_kernel<D, NR16, KG, TC, ST, false, Q8>(p, nkvh, ne03, stream);
++        launch(std::false_type{});
+     }
+ 
+     if (nsplit > 1) {
+diff --git a/ggml/src/ggml-sycl/fattn-mkl.cpp b/ggml/src/ggml-sycl/fattn-mkl.cpp
+index 09b184c..bac6d47 100644
+--- a/ggml/src/ggml-sycl/fattn-mkl.cpp
++++ b/ggml/src/ggml-sycl/fattn-mkl.cpp
+@@ -228,7 +228,7 @@ static void mkl_fa_normalize_head(
+                 if (jc >= n_queries) return;
+ 
+                 int     ksum_idx = (int)(src_offset / DV) + jc;
+-                float   inv_sum  = 1.0f / KQ_sum[ksum_idx];
++                float   inv_sum  = KQ_sum[ksum_idx] == 0.0f ? 0.0f : 1.0f / KQ_sum[ksum_idx];
+                 const float * __restrict src = VKQ_accum
+                     + src_offset + jc * (int64_t)DV;
+                 // Interleaved dst layout (matching TILE):
+diff --git a/ggml/src/ggml-sycl/fattn-onednn.cpp b/ggml/src/ggml-sycl/fattn-onednn.cpp
+index d9a5a62..ad69f6f 100644
+--- a/ggml/src/ggml-sycl/fattn-onednn.cpp
++++ b/ggml/src/ggml-sycl/fattn-onednn.cpp
+@@ -53,11 +53,14 @@ bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use
+     if (!ggml_sycl_dnnl_has_optimized_gemm(ggml_sycl_get_device())) {
+         return false;
+     }
+-    const ggml_tensor * Q     = dst->src[0];
+-    const ggml_tensor * K     = dst->src[1];
+-    const ggml_tensor * V     = dst->src[2];
+-    const ggml_tensor * mask  = dst->src[3];
+-    const ggml_tensor * sinks = dst->src[4];
++    const ggml_tensor * Q       = dst->src[0];
++    const ggml_tensor * K       = dst->src[1];
++    const ggml_tensor * V       = dst->src[2];
++    const ggml_tensor * mask    = dst->src[3];
++    const ggml_tensor * sinks   = dst->src[4];
++    const ggml_tensor * kv_rows = dst->src[5];
++
++    const int64_t n_kv = kv_rows ? kv_rows->ne[0] : K->ne[1];
+ 
+     // F16 KV: native SDPA at any KV length.
+     // Non-F16: dequant to F16 then SDPA at prefill lengths. Only the
+@@ -75,7 +78,7 @@ bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use
+         if (!k_ok || !v_ok) {
+             return false;
+         }
+-        if (use_shape_limit && (Q->ne[1] < 32 || K->ne[1] < 256)) {
++        if (use_shape_limit && (Q->ne[1] < 32 || n_kv < 256)) {
+             return false;
+         }
+         for (const ggml_tensor * t : {K, V}) {
+@@ -87,15 +90,17 @@ bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use
+     // Optional KV-length ceiling (GGML_SYCL_FA_ONEDNN_MAX_KV, 0 = unlimited). Escape hatch:
+     // very long sequences make the fused SDPA slow enough to risk the xe driver watchdog on
+     // some stacks; past the cap we fall back to the native FA kernel instead.
+-    if (g_ggml_sycl_fa_onednn_max_kv > 0 && K->ne[1] > g_ggml_sycl_fa_onednn_max_kv) {
++    if (g_ggml_sycl_fa_onednn_max_kv > 0 && n_kv > g_ggml_sycl_fa_onednn_max_kv) {
+         return false;
+     }
++    // buffer sizing only: a later ubatch can hold the queries of all slices in one slice
++    const bool any_slices = kv_rows && !use_shape_limit && Q->ne[1] >= GGML_SYCL_FA_ONEDNN_MIN_Q;
+     // gate for the following cases
+     // 1. the mask is optional: without one the SDPA graph has no Add node (e.g. vision encoders)
+     // 2. types other than f16 need different logical_tensor declaration
+     // 3. the mask must be shape [1, 1, q, seq]
+     // 4. sinks: excludes attention sink (Xiao et al., 2024) that can't be modeled by oneDNN graph
+-    if (mask && (mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || mask->ne[3] != 1)) {
++    if (mask && (mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || (mask->ne[3] != 1 && !any_slices))) {
+         return false;
+     }
+     if (sinks) {
+@@ -109,7 +114,7 @@ bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use
+     }
+     // K and V must share head_dim: the SDPA graph uses a single `d` for both.
+     const int64_t d = K->ne[0];
+-    if (V->ne[0] != d || Q->ne[3] != 1) {
++    if (V->ne[0] != d || (Q->ne[3] != 1 && !any_slices)) {
+         return false;
+     }
+     // GQA must divide evenly.
+diff --git a/ggml/src/ggml-sycl/fattn-sparse.cpp b/ggml/src/ggml-sycl/fattn-sparse.cpp
+index 0c56d43..6353041 100644
+--- a/ggml/src/ggml-sycl/fattn-sparse.cpp
++++ b/ggml/src/ggml-sycl/fattn-sparse.cpp
+@@ -55,43 +55,63 @@ static void sparse_fa_compact_mask(sycl::queue * stream,
+         });
+ }
+ 
++bool ggml_sycl_fattn_can_gather_kv(const ggml_tensor * K, const ggml_tensor * V) {
++    // nb[1] may stride over heads (interleaved cache); only ne[0] must be contiguous
++    for (const ggml_tensor * t : { K, V }) {
++        if (t->nb[0] != ggml_type_size(t->type) || ggml_row_size(t->type, t->ne[0]) % sizeof(uint32_t) != 0) {
++            return false;
++        }
++    }
++    return true;
++}
++
+ // Rows along ne[0] are contiguous for every type used as a KV cache, so this is
+-// a plain byte copy and needs no per-type code. Padding slots are zeroed.
+-static void sparse_fa_gather_rows(sycl::queue * stream,
+-                                  const uint8_t * __restrict__ src,
+-                                  uint8_t * __restrict__ dst,
+-                                  const int32_t * __restrict__ indices,
+-                                  const int32_t * __restrict__ count,
+-                                  const size_t row_size,
+-                                  const size_t src_nb1,
+-                                  const size_t src_nb2,
+-                                  const int64_t n_kv_g,
+-                                  const int64_t n_head) {
++// a plain byte copy and needs no per-type code.
++void ggml_sycl_fattn_gather_rows(dpct::queue_ptr stream, const ggml_tensor * src, uint8_t * dst,
++                                 const int32_t * rows, const int32_t * count, const int64_t n_rows, const int64_t n_slices) {
++    const size_t row_size = ggml_row_size(src->type, src->ne[0]);
+     GGML_ASSERT(row_size % sizeof(uint32_t) == 0);
+-    const size_t words = row_size / sizeof(uint32_t);
+ 
++    const size_t    words  = row_size / sizeof(uint32_t);
++    const int64_t   n_head = src->ne[2];
++    const size_t    nb1    = src->nb[1];
++    const size_t    nb2    = src->nb[2];
++    const uint8_t * data   = (const uint8_t *) src->data;
++
++    // slices are looped over: taking slice and head from one flat index needs a 64-bit division per item
+     stream->parallel_for(
+-        sycl::range<3>((size_t) n_head, (size_t) n_kv_g, words),
++        sycl::range<3>((size_t) n_head, (size_t) n_rows, words),
+         [=](sycl::id<3> id) {
+             const int64_t h    = (int64_t) id[0];
+             const int64_t slot = (int64_t) id[1];
+             const size_t  w    = id[2];
++            const bool    pad  = count && slot >= (int64_t) *count;
+ 
+-            uint32_t * dst_row =
+-                (uint32_t *) (dst + ((size_t) (h * n_kv_g + slot)) * row_size);
++            for (int64_t s = 0; s < n_slices; ++s) {
++                uint32_t *    dst_row = (uint32_t *) (dst + ((size_t) ((s * n_head + h) * n_rows + slot)) * row_size);
++                const int32_t r       = pad ? -1 : rows[s * n_rows + slot];
+ 
+-            if (slot >= (int64_t) *count) {
+-                dst_row[w] = 0;
+-                return;
++                dst_row[w] = r < 0 ? 0 : ((const uint32_t *) (data + (size_t) r * nb1 + (size_t) h * nb2))[w];
+             }
+-
+-            const uint32_t * src_row =
+-                (const uint32_t *) (src + (size_t) indices[slot] * src_nb1 +
+-                                    (size_t) h * src_nb2);
+-            dst_row[w] = src_row[w];
+         });
+ }
+ 
++ggml_tensor ggml_sycl_fattn_gathered_view(const ggml_tensor * t, void * data, const int64_t n_rows, const int64_t n_slices) {
++    const size_t row_size = ggml_row_size(t->type, t->ne[0]);
++
++    ggml_tensor res = *t;
++    res.data      = data;
++    res.ne[1]     = n_rows;
++    res.ne[3]     = n_slices;
++    res.nb[0]     = ggml_type_size(t->type);
++    res.nb[1]     = row_size;
++    res.nb[2]     = (size_t) n_rows * row_size;
++    res.nb[3]     = (size_t) t->ne[2] * n_rows * row_size;
++    res.view_src  = nullptr;
++    res.view_offs = 0;
++    return res;
++}
++
+ static void sparse_fa_gather_mask(sycl::queue * stream,
+                                   const sycl::half * __restrict__ mask,
+                                   sycl::half * __restrict__ mask_g,
+@@ -120,7 +140,7 @@ static bool sparse_fa_applicable(const ggml_tensor * dst, int64_t & n_kv_g_out)
+     const ggml_tensor * V    = dst->src[2];
+     const ggml_tensor * mask = dst->src[3];
+ 
+-    if (!Q || !K || !V || !mask) {
++    if (!Q || !K || !V || !mask || dst->src[5] != nullptr || ggml_flash_attn_ext_has_bias(dst)) {
+         return false;
+     }
+ 
+@@ -151,14 +171,7 @@ static bool sparse_fa_applicable(const ggml_tensor * dst, int64_t & n_kv_g_out)
+         return false;
+     }
+ 
+-    // nb[1] may stride over heads (interleaved cache); only ne[0] must be contiguous
+-    if (K->nb[0] != ggml_type_size(K->type) || V->nb[0] != ggml_type_size(V->type)) {
+-        return false;
+-    }
+-
+-    const size_t k_row = ggml_row_size(K->type, K->ne[0]);
+-    const size_t v_row = ggml_row_size(V->type, V->ne[0]);
+-    if (k_row % sizeof(uint32_t) || v_row % sizeof(uint32_t)) {
++    if (!ggml_sycl_fattn_can_gather_kv(K, V)) {
+         return false;
+     }
+ 
+@@ -208,11 +221,8 @@ bool ggml_sycl_flash_attn_ext_sparse(ggml_backend_sycl_context & ctx, ggml_tenso
+     sparse_fa_compact_mask(stream, (const sycl::half *) mask->data,
+                            d_idx, d_cnt, n_kv, n_kv_g);
+ 
+-    sparse_fa_gather_rows(stream, (const uint8_t *) K->data, d_K, d_idx, d_cnt,
+-                          k_row, K->nb[1], K->nb[2], n_kv_g, n_head_k);
+-
+-    sparse_fa_gather_rows(stream, (const uint8_t *) V->data, d_V, d_idx, d_cnt,
+-                          v_row, V->nb[1], V->nb[2], n_kv_g, n_head_k);
++    ggml_sycl_fattn_gather_rows(stream, K, d_K, d_idx, d_cnt, n_kv_g, 1);
++    ggml_sycl_fattn_gather_rows(stream, V, d_V, d_idx, d_cnt, n_kv_g, 1);
+ 
+     sparse_fa_gather_mask(stream, (const sycl::half *) mask->data, d_mask,
+                           d_idx, d_cnt, n_kv_g, n_rows_m,
+@@ -229,23 +239,8 @@ bool ggml_sycl_flash_attn_ext_sparse(ggml_backend_sycl_context & ctx, ggml_tenso
+     }
+ 
+     // shallow copies retargeted at the gathered buffers; kernels are unchanged
+-    ggml_tensor K_g = *K;
+-    K_g.data      = d_K;
+-    K_g.ne[1]     = n_kv_g;
+-    K_g.nb[1]     = k_row;
+-    K_g.nb[2]     = (size_t) n_kv_g * k_row;
+-    K_g.nb[3]     = (size_t) n_head_k * n_kv_g * k_row;
+-    K_g.view_src  = nullptr;
+-    K_g.view_offs = 0;
+-
+-    ggml_tensor V_g = *V;
+-    V_g.data      = d_V;
+-    V_g.ne[1]     = n_kv_g;
+-    V_g.nb[1]     = v_row;
+-    V_g.nb[2]     = (size_t) n_kv_g * v_row;
+-    V_g.nb[3]     = (size_t) V->ne[2] * n_kv_g * v_row;
+-    V_g.view_src  = nullptr;
+-    V_g.view_offs = 0;
++    ggml_tensor K_g = ggml_sycl_fattn_gathered_view(K, d_K, n_kv_g, 1);
++    ggml_tensor V_g = ggml_sycl_fattn_gathered_view(V, d_V, n_kv_g, 1);
+ 
+     ggml_tensor M_g = *mask;
+     M_g.data      = d_mask;
+diff --git a/ggml/src/ggml-sycl/fattn-sparse.hpp b/ggml/src/ggml-sycl/fattn-sparse.hpp
+index 98b06bd..3555e83 100644
+--- a/ggml/src/ggml-sycl/fattn-sparse.hpp
++++ b/ggml/src/ggml-sycl/fattn-sparse.hpp
+@@ -7,4 +7,15 @@
+ // kernels onto them. Returns false if the caller should use the dense path.
+ bool ggml_sycl_flash_attn_ext_sparse(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
+ 
++// K and V can be gathered by ggml_sycl_fattn_gather_rows
++bool ggml_sycl_fattn_can_gather_kv(const ggml_tensor * K, const ggml_tensor * V);
++
++// Copy rows of src into dst as [ne0, n_rows, ne2, n_slices]. Slice s reads rows[s*n_rows ... s*n_rows + n_rows - 1].
++// Padding is zeroed: a row < 0, or a slot at or past *count if count is not null.
++void ggml_sycl_fattn_gather_rows(dpct::queue_ptr stream, const ggml_tensor * src, uint8_t * dst,
++                                 const int32_t * rows, const int32_t * count, int64_t n_rows, int64_t n_slices);
++
++// Shallow copy of t that points to a buffer filled by ggml_sycl_fattn_gather_rows
++ggml_tensor ggml_sycl_fattn_gathered_view(const ggml_tensor * t, void * data, int64_t n_rows, int64_t n_slices);
++
+ #endif // GGML_SYCL_FATTN_SPARSE_HPP
+diff --git a/ggml/src/ggml-sycl/fattn-tile.hpp b/ggml/src/ggml-sycl/fattn-tile.hpp
+index efd7fdc..c4cd7a7 100644
+--- a/ggml/src/ggml-sycl/fattn-tile.hpp
++++ b/ggml/src/ggml-sycl/fattn-tile.hpp
+@@ -190,11 +190,15 @@ static constexpr int ggml_sycl_fattn_tile_get_nbatch_K(const int DKQ, const int
+     return (ggml_sycl_fattn_tile_get_config(DKQ, DV, ncols) >> 23) & ((1 << 9) - 1);
+ }
+ 
+-template <int warp_size, int nwarps, int I, int J, int J_padding, bool oob_check>
++// use_rows: tile row i is K/V row rows_tile[i] of KV; padding (-1) and rows past i_sup read zeros.
++// Without it tile row i is row i of KV. A template parameter, so that the kernels without kv_rows
++// keep the compile-time bounds checks and 32-bit offsets of the plain path.
++template <int warp_size, int nwarps, int I, int J, int J_padding, bool oob_check, bool use_rows>
+ static __dpct_inline__ void flash_attn_tile_load_tile(const sycl::half2 * const __restrict__ KV,
+                                                       sycl::half2 * const __restrict__ tile_KV,
+                                                       const int stride_KV,
+-                                                      const int i_sup) {
++                                                      const int i_sup,
++                                                      const int32_t * const __restrict__ rows_tile) {
+     auto      item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+     constexpr int cpy_nb = ggml_sycl_get_max_cpy_bytes();
+     constexpr int cpy_ne = cpy_nb / 4;
+@@ -220,6 +224,12 @@ static __dpct_inline__ void flash_attn_tile_load_tile(const sycl::half2 * const
+                           (stride_j == warp_size ? 0 : item_ct1.get_local_id(2) / stride_j);
+ 
+             if (i0 + nwarps*stride_i <= I || i < I) {
++                [[maybe_unused]] int row_i = -1;
++                if constexpr (use_rows) {
++                    row_i = !oob_check || i < i_sup ? rows_tile[i] : -1;
++                } else {
++                    GGML_UNUSED(rows_tile);
++                }
+ #pragma unroll
+                 for (int j0 = j0_start; j0 < j0_stop; j0 += stride_j) {
+                     const int j = j0 * cpy_ne + (stride_j == warp_size ? item_ct1.get_local_id(2) :
+@@ -229,9 +239,15 @@ static __dpct_inline__ void flash_attn_tile_load_tile(const sycl::half2 * const
+                     const __dpct_align__(16) sycl::half2 zero[cpy_ne] = {
+                         { 0.0f, 0.0f }
+                     };
+-                    ggml_sycl_memcpy_1<cpy_nb>(
+-                        tile_KV + i*(J/2 + J_padding) + j,
+-                        !oob_check || i < i_sup ? KV + i*stride_KV + j : zero);
++                    if constexpr (use_rows) {
++                        ggml_sycl_memcpy_1<cpy_nb>(
++                            tile_KV + i*(J/2 + J_padding) + j,
++                            row_i >= 0 ? KV + int64_t(row_i)*stride_KV + j : zero);
++                    } else {
++                        ggml_sycl_memcpy_1<cpy_nb>(
++                            tile_KV + i*(J/2 + J_padding) + j,
++                            !oob_check || i < i_sup ? KV + i*stride_KV + j : zero);
++                    }
+                 }
+             }
+         }
+@@ -248,11 +264,12 @@ static __dpct_inline__ void flash_attn_tile_load_tile(const sycl::half2 * const
+     ggml_sycl_unroll<7>{}(load);
+ }
+ 
+-template <int warp_size, int nwarps, int I, int J, int J_padding, bool oob_check>
++template <int warp_size, int nwarps, int I, int J, int J_padding, bool oob_check, bool use_rows>
+ static __dpct_inline__ void flash_attn_tile_load_tile(const sycl::half2 * const __restrict__ KV,
+                                                       float * const __restrict__ tile_KV,
+                                                       const int stride_KV,
+-                                                      const int i_sup) {
++                                                      const int i_sup,
++                                                      const int32_t * const __restrict__ rows_tile) {
+     constexpr int cpy_nb = ggml_sycl_get_max_cpy_bytes();
+     constexpr int cpy_ne = cpy_nb / 4;
+ 
+@@ -278,6 +295,12 @@ static __dpct_inline__ void flash_attn_tile_load_tile(const sycl::half2 * const
+                           (stride_j == warp_size ? 0 : item_ct1.get_local_id(2) / stride_j);
+ 
+             if (i0 + nwarps*stride_i <= I || i < I) {
++                [[maybe_unused]] int row_i = -1;
++                if constexpr (use_rows) {
++                    row_i = !oob_check || i < i_sup ? rows_tile[i] : -1;
++                } else {
++                    GGML_UNUSED(rows_tile);
++                }
+ #pragma unroll
+                 for (int j0 = j0_start; j0 < j0_stop; j0 += stride_j) {
+                     const int j = j0 * (cpy_ne / 2) + (stride_j == warp_size ? item_ct1.get_local_id(2) :
+@@ -288,8 +311,13 @@ static __dpct_inline__ void flash_attn_tile_load_tile(const sycl::half2 * const
+                         { 0.0f, 0.0f }
+                     };
+                     __dpct_align__(16) sycl::half2 tmp_h2[cpy_ne / 2];
+-                    ggml_sycl_memcpy_1<sizeof(tmp_h2)>(
+-                        tmp_h2, !oob_check || i < i_sup ? KV + i*stride_KV + j : zero);
++                    if constexpr (use_rows) {
++                        ggml_sycl_memcpy_1<sizeof(tmp_h2)>(
++                            tmp_h2, row_i >= 0 ? KV + int64_t(row_i)*stride_KV + j : zero);
++                    } else {
++                        ggml_sycl_memcpy_1<sizeof(tmp_h2)>(
++                            tmp_h2, !oob_check || i < i_sup ? KV + i*stride_KV + j : zero);
++                    }
+ 
+                     __dpct_align__(16) sycl::float2 tmp_f2[cpy_ne / 2];
+ #pragma unroll
+@@ -321,6 +349,7 @@ template <int  warp_size,
+           int  nbatch_K,
+           bool use_logit_softcap,
+           bool oob_check,
++          bool use_rows,
+           typename T_vec_dot>
+ static __dpct_inline__ void flash_attn_tile_iter_KQ(T_vec_dot * const Q_tmp,
+                                                     const sycl::half2 * const __restrict__ K_h2,
+@@ -329,7 +358,8 @@ static __dpct_inline__ void flash_attn_tile_iter_KQ(T_vec_dot * const Q_tmp,
+                                                     const int         k_VKQ_0,
+                                                     const int         k_VKQ_sup,
+                                                     const int         k_KQ_0,
+-                                                    float *           KQ_acc) {
++                                                    float *           KQ_acc,
++                                                    const int32_t * const __restrict__ rows) {
+     auto          item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+     constexpr int cpy_nb   = ggml_sycl_get_max_cpy_bytes();
+     constexpr int cpy_ne = cpy_nb / 4;
+@@ -338,8 +368,14 @@ static __dpct_inline__ void flash_attn_tile_iter_KQ(T_vec_dot * const Q_tmp,
+     constexpr int cpw   = ncols > nwarps ? ncols/nwarps : 1; // Q columns per warp
+     constexpr int np    = nwarps > ncols ? nwarps/ncols : 1; // number of parallel warps per Q column
+ 
+-    flash_attn_tile_load_tile<warp_size, nwarps, nbatch_fa, nbatch_K, cpy_ne, oob_check>
+-        (K_h2 + int64_t(k_VKQ_0)*stride_K2 + k_KQ_0/2, KV_tmp, stride_K2, k_VKQ_sup);
++    if constexpr (use_rows) {
++        flash_attn_tile_load_tile<warp_size, nwarps, nbatch_fa, nbatch_K, cpy_ne, oob_check, true>(
++            K_h2 + k_KQ_0/2, KV_tmp, stride_K2, k_VKQ_sup, rows + k_VKQ_0);
++    } else {
++        GGML_UNUSED(rows);
++        flash_attn_tile_load_tile<warp_size, nwarps, nbatch_fa, nbatch_K, cpy_ne, oob_check, false>(
++            K_h2 + int64_t(k_VKQ_0)*stride_K2 + k_KQ_0/2, KV_tmp, stride_K2, k_VKQ_sup, nullptr);
++    }
+     item_ct1.barrier(sycl::access::fence_space::local_space);
+ 
+ #ifdef SYCL_FAST_FP16
+@@ -405,6 +441,7 @@ template <int  warp_size,
+           int  nbatch_K,
+           bool use_logit_softcap,
+           bool oob_check,
++          bool use_rows,
+           typename T_vec_dot,
+           typename T_KQ,
+           typename T_acc>
+@@ -429,7 +466,8 @@ static __dpct_inline__ void flash_attn_tile_iter(T_vec_dot * const Q_tmp,
+                                                  const int         k_VKQ_0,
+                                                  const int         k_VKQ_max,
+                                                  const int         col_Q_0,
+-                                                 float *           KQ_max_new_shared) {
++                                                 float *           KQ_max_new_shared,
++                                                 const int32_t * const __restrict__ rows) {
+     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+     constexpr int cpy_nb   = ggml_sycl_get_max_cpy_bytes();
+     constexpr int cpy_ne = cpy_nb / 4;
+@@ -460,13 +498,13 @@ static __dpct_inline__ void flash_attn_tile_iter(T_vec_dot * const Q_tmp,
+     constexpr int nbatch_K_last = DKQ % nbatch_K;
+ #pragma unroll
+     for (int k_KQ_0 = 0; k_KQ_0 < DKQ - nbatch_K_last; k_KQ_0 += nbatch_K) {
+-        flash_attn_tile_iter_KQ<warp_size, nwarps, ncols1, ncols2, DKQ, nbatch_fa, nbatch_K, use_logit_softcap, oob_check>(
+-            Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc);
++        flash_attn_tile_iter_KQ<warp_size, nwarps, ncols1, ncols2, DKQ, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, use_rows>(
++            Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc, rows);
+     }
+     if (nbatch_K_last > 0) {
+         constexpr int k_KQ_0 = DKQ - nbatch_K_last;
+-        flash_attn_tile_iter_KQ<warp_size, nwarps, ncols1, ncols2, DKQ, nbatch_fa, nbatch_K_last, use_logit_softcap, oob_check>(
+-            Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc);
++        flash_attn_tile_iter_KQ<warp_size, nwarps, ncols1, ncols2, DKQ, nbatch_fa, nbatch_K_last, use_logit_softcap, oob_check, use_rows>(
++            Q_tmp, K_h2, KV_tmp, stride_K2, k_VKQ_0, k_VKQ_sup, k_KQ_0, KQ_acc, rows);
+     }
+ 
+     // Apply logit softcap + mask, update KQ_max:
+@@ -580,8 +618,13 @@ static __dpct_inline__ void flash_attn_tile_iter(T_vec_dot * const Q_tmp,
+     static_assert(nbatch_V % np == 0, "bad nbatch_V");
+ #pragma unroll
+     for (int k0 = 0; k0 < nbatch_fa; k0 += nbatch_V) {
+-        flash_attn_tile_load_tile<warp_size, nwarps, nbatch_V, DV, 0, oob_check>
+-            (V_h2 + int64_t(k_VKQ_0 + k0)*stride_V2, KV_tmp, stride_V2, k_VKQ_sup - k0);
++        if constexpr (use_rows) {
++            flash_attn_tile_load_tile<warp_size, nwarps, nbatch_V, DV, 0, oob_check, true>(
++                V_h2, KV_tmp, stride_V2, k_VKQ_sup - k0, rows + k_VKQ_0 + k0);
++        } else {
++            flash_attn_tile_load_tile<warp_size, nwarps, nbatch_V, DV, 0, oob_check, false>(
++                V_h2 + int64_t(k_VKQ_0 + k0)*stride_V2, KV_tmp, stride_V2, k_VKQ_sup - k0, nullptr);
++        }
+         item_ct1.barrier(sycl::access::fence_space::local_space);
+ 
+ #ifdef SYCL_FAST_FP16
+@@ -654,7 +697,8 @@ static __dpct_inline__ void flash_attn_tile_iter(T_vec_dot * const Q_tmp,
+     }
+ }
+ 
+-template <int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, int warp_size>  // D == head size
++// use_kv_rows: K/V rows are read through KV_rows (src[5]); a separate variant so that the kernels without it are unchanged
++template <int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, int warp_size, bool use_kv_rows>  // D == head size
+ /*
+ The total declared local variable size in device function flash_attn_tile exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure.
+ */
+@@ -664,6 +708,7 @@ static void flash_attn_tile(const char *  Q,
+                             const char *  mask,
+                             const char *  sinks,
+                             const int *  KV_max,
++                            const int32_t * KV_rows,
+                             float *  dst,
+                             sycl::float2 *  dst_meta,
+                             const float          scale,
+@@ -699,7 +744,7 @@ static void flash_attn_tile(const char *  Q,
+     // Skip unused kernel variants for faster compilation:
+     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+     if ((use_logit_softcap && !(DV == 128 || DV == 256))) {
+-        GGML_UNUSED_VARS(Q, K, V, mask, sinks, KV_max, dst, dst_meta, scale,
++        GGML_UNUSED_VARS(Q, K, V, mask, sinks, KV_max, KV_rows, dst, dst_meta, scale,
+             max_bias, m0, m1, n_head_log2, logit_softcap,
+             ne00, ne01, ne02, ne03,
+                   nb01, nb02, nb03,
+@@ -860,6 +905,7 @@ static void flash_attn_tile(const char *  Q,
+     item_ct1.barrier(sycl::access::fence_space::local_space);
+ 
+     // Main loop over KV cache:
++    const int32_t * rows = use_kv_rows ? KV_rows + int64_t(sequence) * ne11 : nullptr;
+     const int k_VKQ_max = KV_max ? KV_max[sequence * item_ct1.get_group_range(2) + item_ct1.get_group(2)] : ne11;
+     if (ncols2 == 1) {
+         // Branch with out-of-bounds checks.
+@@ -867,17 +913,17 @@ static void flash_attn_tile(const char *  Q,
+         while (k_VKQ_0 < k_VKQ_max - nbatch_fa) {
+             constexpr bool oob_check = false;
+             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap,
+-                                 oob_check>(Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp, stride_K2,
++                                 oob_check, use_kv_rows>(Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp, stride_K2,
+                                             stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0,
+-                                            KQ_max_new_shared);
++                                            KQ_max_new_shared, rows);
+             k_VKQ_0 += item_ct1.get_group_range(1) * nbatch_fa;
+         }
+         if (k_VKQ_0 < k_VKQ_max) {
+             constexpr bool oob_check = true;
+             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap,
+-                                 oob_check>(Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp, stride_K2,
++                                 oob_check, use_kv_rows>(Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp, stride_K2,
+                                             stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0,
+-                                            KQ_max_new_shared);
++                                            KQ_max_new_shared, rows);
+         }
+     } else {
+         // Branch without out-of-bounds checks for full chunks; the trailing partial
+@@ -887,17 +933,17 @@ static void flash_attn_tile(const char *  Q,
+         while (k_VKQ_0 < k_VKQ_max - nbatch_fa) {
+             constexpr bool oob_check = false;
+             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap,
+-                                 oob_check>(Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp, stride_K2,
++                                 oob_check, use_kv_rows>(Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp, stride_K2,
+                                             stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0,
+-                                            KQ_max_new_shared);
++                                            KQ_max_new_shared, rows);
+             k_VKQ_0 += item_ct1.get_group_range(1) * nbatch_fa;
+         }
+         if (k_VKQ_0 < k_VKQ_max) {
+             constexpr bool oob_check = true;
+             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap,
+-                                 oob_check>(Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp, stride_K2,
++                                 oob_check, use_kv_rows>(Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp, stride_K2,
+                                             stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max, col_Q_0,
+-                                            KQ_max_new_shared);
++                                            KQ_max_new_shared, rows);
+         }
+     }
+ 
+@@ -1020,7 +1066,7 @@ static void flash_attn_tile(const char *  Q,
+             return;
+         }
+ 
+-        const float scale = item_ct1.get_group_range(1) == 1 ? 1.0f / KQ_sum[jc0] : 1.0f;
++        const float scale = item_ct1.get_group_range(1) == 1 ? (KQ_sum[jc0] == 0.0f ? 0.0f : 1.0f / KQ_sum[jc0]) : 1.0f;
+ 
+         const int j_dst_unrolled =
+             ((sequence * int(ne01.z()) + col_Q_0 + j) * ne02 + head0 + c) * item_ct1.get_group_range(1) +
+@@ -1065,7 +1111,7 @@ static void flash_attn_tile(const char *  Q,
+         }
+     }
+ #else
+-    GGML_UNUSED_VARS(Q, K, V, mask, sinks, KV_max, dst, dst_meta, scale,
++    GGML_UNUSED_VARS(Q, K, V, mask, sinks, KV_max, KV_rows, dst, dst_meta, scale,
+         max_bias, m0, m1, n_head_log2, logit_softcap,
+         ne00, ne01, ne02, ne03,
+               nb01, nb02, nb03,
+@@ -1077,7 +1123,7 @@ static void flash_attn_tile(const char *  Q,
+ #endif // SYCL_FLASH_ATTN
+ }
+ 
+-template <int DKQ, int DV, int ncols2, bool use_logit_softcap>
++template <int DKQ, int DV, int ncols2, bool use_logit_softcap, bool use_kv_rows>
+ static void launch_fattn_tile_switch_ncols1(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+     const ggml_tensor * Q = dst->src[0];
+ 
+@@ -1094,7 +1140,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_sycl_context & ctx, ggm
+                 const int nwarps    = ggml_sycl_fattn_tile_get_nthreads (DKQ, DV, cols_per_block, cc) / warp_size;
+                 const int nbatch_fa = ggml_sycl_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
+                 launch_fattn<DV, cols_per_block/ncols2, ncols2,
+-                    flash_attn_tile<DKQ, DV, cols_per_block / ncols2, ncols2, use_logit_softcap, warp_size>, warp_size>
++                    flash_attn_tile<DKQ, DV, cols_per_block / ncols2, ncols2, use_logit_softcap, warp_size, use_kv_rows>, warp_size>
+                     (ctx, dst, nwarps, nbytes_shared, nbatch_fa, true, true, false);
+                 return;
+             }
+@@ -1105,7 +1151,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_sycl_context & ctx, ggm
+                 const int nwarps    = ggml_sycl_fattn_tile_get_nthreads (DKQ, DV, cols_per_block, cc) / warp_size;
+                 const int nbatch_fa = ggml_sycl_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
+                 launch_fattn<DV, cols_per_block/ncols2, ncols2,
+-                    flash_attn_tile<DKQ, DV, cols_per_block / ncols2, ncols2, use_logit_softcap, warp_size>, warp_size>
++                    flash_attn_tile<DKQ, DV, cols_per_block / ncols2, ncols2, use_logit_softcap, warp_size, use_kv_rows>, warp_size>
+                     (ctx, dst, nwarps, nbytes_shared, nbatch_fa, true, true, false);
+                 return;
+             }
+@@ -1116,7 +1162,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_sycl_context & ctx, ggm
+                 const int nwarps    = ggml_sycl_fattn_tile_get_nthreads (DKQ, DV, cols_per_block, cc) / warp_size;
+                 const int nbatch_fa = ggml_sycl_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
+                 launch_fattn<DV, cols_per_block/ncols2, ncols2,
+-                    flash_attn_tile<DKQ, DV, cols_per_block / ncols2, ncols2, use_logit_softcap, warp_size>, warp_size>
++                    flash_attn_tile<DKQ, DV, cols_per_block / ncols2, ncols2, use_logit_softcap, warp_size, use_kv_rows>, warp_size>
+                     (ctx, dst, nwarps, nbytes_shared, nbatch_fa, true, true, false);
+                 return;
+             }
+@@ -1129,7 +1175,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_sycl_context & ctx, ggm
+             const int nwarps    = ggml_sycl_fattn_tile_get_nthreads (DKQ, DV, cols_per_block, cc) / warp_size;
+             const int nbatch_fa = ggml_sycl_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
+             launch_fattn<DV, cols_per_block/ncols2, ncols2,
+-                flash_attn_tile<DKQ, DV, cols_per_block / ncols2, ncols2, use_logit_softcap, warp_size>, warp_size>
++                flash_attn_tile<DKQ, DV, cols_per_block / ncols2, ncols2, use_logit_softcap, warp_size, use_kv_rows>, warp_size>
+                 (ctx, dst, nwarps, nbytes_shared, nbatch_fa, true, true, false);
+             return;
+         }
+@@ -1140,7 +1186,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_sycl_context & ctx, ggm
+         const int nwarps    = ggml_sycl_fattn_tile_get_nthreads (DKQ, DV, cols_per_block, cc) / warp_size;
+         const int nbatch_fa = ggml_sycl_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
+         launch_fattn<DV, cols_per_block/ncols2, ncols2,
+-            flash_attn_tile<DKQ, DV, cols_per_block / ncols2, ncols2, use_logit_softcap, warp_size>, warp_size>
++            flash_attn_tile<DKQ, DV, cols_per_block / ncols2, ncols2, use_logit_softcap, warp_size, use_kv_rows>, warp_size>
+             (ctx, dst, nwarps, nbytes_shared, nbatch_fa, true, true, false);
+         return;
+     }
+@@ -1150,7 +1196,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_sycl_context & ctx, ggm
+         const int nwarps    = ggml_sycl_fattn_tile_get_nthreads (DKQ, DV, cols_per_block, cc) / warp_size;
+         const int nbatch_fa = ggml_sycl_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
+         launch_fattn<DV, cols_per_block/ncols2, ncols2,
+-            flash_attn_tile<DKQ, DV, cols_per_block / ncols2, ncols2, use_logit_softcap, warp_size>, warp_size>
++            flash_attn_tile<DKQ, DV, cols_per_block / ncols2, ncols2, use_logit_softcap, warp_size, use_kv_rows>, warp_size>
+             (ctx, dst, nwarps, nbytes_shared, nbatch_fa, true, true, false);
+         return;
+     }
+@@ -1158,7 +1204,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_sycl_context & ctx, ggm
+     GGML_ABORT("fatal error");
+ }
+ 
+-template <int DKQ, int DV, bool use_logit_softcap>
++template <int DKQ, int DV, bool use_logit_softcap, bool use_kv_rows>
+ static void launch_fattn_tile_switch_ncols2(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+     const ggml_tensor * KQV  = dst;
+     const ggml_tensor * Q    = dst->src[0];
+@@ -1179,50 +1225,50 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_sycl_context & ctx, ggm
+     // partial chunk with the out-of-bounds checked iteration.
+     const bool use_gqa_opt = mask && max_bias == 0.0f && Q->ne[1] <= gqa_limit;
+     GGML_SYCL_FA_TILE_DEBUG("[FA-TILE] DKQ=%d DV=%d gqa=%d q=%lld n_kv=%lld gqa_opt=%d\n",
+-                            DKQ, DV, gqa_ratio, (long long) Q->ne[1], (long long) K->ne[1], (int) use_gqa_opt);
++                            DKQ, DV, gqa_ratio, (long long) Q->ne[1], (long long) (use_kv_rows ? dst->src[5]->ne[0] : K->ne[1]), (int) use_gqa_opt);
+ 
+     if constexpr (DV == 512) {
+         if (use_gqa_opt && gqa_ratio % 16 == 0) {
+-            launch_fattn_tile_switch_ncols1<DKQ, DV, 16, use_logit_softcap>(ctx, dst);
++            launch_fattn_tile_switch_ncols1<DKQ, DV, 16, use_logit_softcap, use_kv_rows>(ctx, dst);
+             return;
+         }
+         if (use_gqa_opt && gqa_ratio % 8 == 0) {
+-            launch_fattn_tile_switch_ncols1<DKQ, DV, 8, use_logit_softcap>(ctx, dst);
++            launch_fattn_tile_switch_ncols1<DKQ, DV, 8, use_logit_softcap, use_kv_rows>(ctx, dst);
+             return;
+         }
+         if (use_gqa_opt && gqa_ratio % 4 == 0) {
+-            launch_fattn_tile_switch_ncols1<DKQ, DV, 4, use_logit_softcap>(ctx, dst);
++            launch_fattn_tile_switch_ncols1<DKQ, DV, 4, use_logit_softcap, use_kv_rows>(ctx, dst);
+             return;
+         }
+         // ncols2=2 and ncols2=1 fallbacks only for cases where ncols=2 config exists (DKQ == DV).
+         // For DKQ == 576, DV == 512 only GQA-optimized variants are implemented.
+         if constexpr (DKQ == DV) {
+             if (use_gqa_opt && gqa_ratio % 2 == 0) {
+-                launch_fattn_tile_switch_ncols1<DKQ, DV, 2, use_logit_softcap>(ctx, dst);
++                launch_fattn_tile_switch_ncols1<DKQ, DV, 2, use_logit_softcap, use_kv_rows>(ctx, dst);
+                 return;
+             }
+-            launch_fattn_tile_switch_ncols1<DKQ, DV, 1, use_logit_softcap>(ctx, dst);
++            launch_fattn_tile_switch_ncols1<DKQ, DV, 1, use_logit_softcap, use_kv_rows>(ctx, dst);
+             return;
+         }
+     }
+ 
+     if constexpr (DV <= 256) {
+         if (use_gqa_opt && gqa_ratio % 8 == 0) {
+-            launch_fattn_tile_switch_ncols1<DKQ, DV, 8, use_logit_softcap>(ctx, dst);
++            launch_fattn_tile_switch_ncols1<DKQ, DV, 8, use_logit_softcap, use_kv_rows>(ctx, dst);
+             return;
+         }
+ 
+         if (use_gqa_opt && gqa_ratio % 4 == 0) {
+-            launch_fattn_tile_switch_ncols1<DKQ, DV, 4, use_logit_softcap>(ctx, dst);
++            launch_fattn_tile_switch_ncols1<DKQ, DV, 4, use_logit_softcap, use_kv_rows>(ctx, dst);
+             return;
+         }
+ 
+         if (use_gqa_opt && gqa_ratio % 2 == 0) {
+-            launch_fattn_tile_switch_ncols1<DKQ, DV, 2, use_logit_softcap>(ctx, dst);
++            launch_fattn_tile_switch_ncols1<DKQ, DV, 2, use_logit_softcap, use_kv_rows>(ctx, dst);
+             return;
+         }
+ 
+-        launch_fattn_tile_switch_ncols1<DKQ, DV, 1, use_logit_softcap>(ctx, dst);
++        launch_fattn_tile_switch_ncols1<DKQ, DV, 1, use_logit_softcap, use_kv_rows>(ctx, dst);
+         return;
+     }
+     GGML_ABORT("fatal error");
+@@ -1235,12 +1281,22 @@ void ggml_sycl_flash_attn_ext_tile_case(ggml_backend_sycl_context & ctx, ggml_te
+     float logit_softcap;
+     memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
+ 
++    const bool use_kv_rows = dst->src[5] != nullptr;
++
+     if (logit_softcap == 0.0f) {
+         constexpr bool use_logit_softcap = false;
+-        launch_fattn_tile_switch_ncols2<DKQ, DV, use_logit_softcap>(ctx, dst);
++        if (use_kv_rows) {
++            launch_fattn_tile_switch_ncols2<DKQ, DV, use_logit_softcap, true>(ctx, dst);
++        } else {
++            launch_fattn_tile_switch_ncols2<DKQ, DV, use_logit_softcap, false>(ctx, dst);
++        }
+     } else {
+         constexpr bool use_logit_softcap = true;
+-        launch_fattn_tile_switch_ncols2<DKQ, DV, use_logit_softcap>(ctx, dst);
++        if (use_kv_rows) {
++            launch_fattn_tile_switch_ncols2<DKQ, DV, use_logit_softcap, true>(ctx, dst);
++        } else {
++            launch_fattn_tile_switch_ncols2<DKQ, DV, use_logit_softcap, false>(ctx, dst);
++        }
+     }
+ }
+ 
+diff --git a/ggml/src/ggml-sycl/fattn-vec.hpp b/ggml/src/ggml-sycl/fattn-vec.hpp
+index 5e40c88..1ebb2a9 100644
+--- a/ggml/src/ggml-sycl/fattn-vec.hpp
++++ b/ggml/src/ggml-sycl/fattn-vec.hpp
+@@ -29,19 +29,22 @@ static int ggml_sycl_fattn_vec_get_nthreads_device(gpu_arch arch) {
+ #pragma clang diagnostic ignored "-Wpass-failed"
+ #endif // __clang__
+ 
++// use_kv_rows: K/V rows are read through KV_rows (src[5]); a separate variant so that the kernels without it are unchanged
+ template <int D,
+           int ncols,
+           int type_K,
+           int type_V,
+           bool use_logit_softcap,
+           int warp_size,
+-          int nthreads>  // D == head size
++          int nthreads,
++          bool use_kv_rows>  // D == head size
+ static void flash_attn_ext_vec(const char* __restrict__ Q,
+                         const char* __restrict__ K,
+                         const char* __restrict__ V,
+                         const char* __restrict__ mask,
+                         const char* __restrict__ sinks,
+                         const int* __restrict__ KV_max,
++                        const int32_t* __restrict__ KV_rows,
+                         float* __restrict__ dst,
+                         sycl::float2* __restrict__ dst_meta,
+                         const float scale,
+@@ -79,7 +82,7 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
+ 
+     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+     if (use_logit_softcap && !(D == 128 || D == 256)) {
+-        GGML_UNUSED_VARS(Q, K, V, mask, sinks, KV_max, dst, dst_meta, scale,
++        GGML_UNUSED_VARS(Q, K, V, mask, sinks, KV_max, KV_rows, dst, dst_meta, scale,
+             max_bias, m0, m1, n_head_log2, logit_softcap,
+             ne00, ne01, ne02, ne03,
+                   nb01, nb02, nb03,
+@@ -288,15 +291,20 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
+ #endif // GGML_SYCL_F16
+     }
+ 
++    // with kv_rows K and V stay at row 0: each row is read at its listed index, -1 marks padding
++    [[maybe_unused]] const int32_t * rows = use_kv_rows ? KV_rows + int64_t(sequence) * ne11 : nullptr;
+     const int k_VKQ_max = KV_max ? KV_max[sequence * item_ct1.get_group_range(2) + item_ct1.get_group(2)] : ne11;
+-    K += item_ct1.get_group(1) * nthreads * nb11;
+-    V += item_ct1.get_group(1) * nthreads * nb21;
++    if constexpr (!use_kv_rows) {
++        K += item_ct1.get_group(1) * nthreads * nb11;
++        V += item_ct1.get_group(1) * nthreads * nb21;
++    }
+     maskh += item_ct1.get_group(1) * nthreads;
+     for (int k_VKQ_0 = item_ct1.get_group(1) * nthreads; k_VKQ_0 < k_VKQ_max;
+          k_VKQ_0 += item_ct1.get_group_range(1) * nthreads,
+              // Increment pointers after each loop:
+-         K += item_ct1.get_group_range(1) * nthreads * nb11, V += item_ct1.get_group_range(1) * nthreads * nb21,
+-             maskh += item_ct1.get_group_range(1) * nthreads) {
++         K += use_kv_rows ? 0 : item_ct1.get_group_range(1) * nthreads * nb11,
++         V += use_kv_rows ? 0 : item_ct1.get_group_range(1) * nthreads * nb21,
++         maskh += item_ct1.get_group_range(1) * nthreads) {
+         // Calculate KQ tile and keep track of new maximum KQ values:
+         float KQ_reg[ncols]={}; // KQ in registers.
+         float KQ_max_new[ncols]={};
+@@ -312,9 +320,18 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
+             const int i_KQ = item_ct1.get_local_id(1) * warp_size +
+                              (nthreads_KQ == warp_size ? 0 : (item_ct1.get_local_id(2) & ~(nthreads_KQ - 1))) + i_KQ_0;
+ 
++            [[maybe_unused]] int r = -1;
++            if constexpr (use_kv_rows) {
++                r = rows[k_VKQ_0 + i_KQ];
++            }
+ #pragma unroll
+             for (int j = 0; j < ncols; ++j) {
+-                float sum = vec_dot_KQ(K + i_KQ*nb11, Q_reg[j], Q_i32[j], Q_ds[j]);
++                float sum;
++                if constexpr (use_kv_rows) {
++                    sum = r >= 0 ? vec_dot_KQ(K + int64_t(r) * nb11, Q_reg[j], Q_i32[j], Q_ds[j]) : 0.0f;
++                } else {
++                    sum = vec_dot_KQ(K + i_KQ*nb11, Q_reg[j], Q_i32[j], Q_ds[j]);
++                }
+                 sum = warp_reduce_sum<nthreads_KQ>(sum);
+ 
+                 if (use_logit_softcap) {
+@@ -375,6 +392,13 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
+         for (int k0 = 0; k0 < warp_size; k0 += V_cols_per_iter) {
+             const int k = item_ct1.get_local_id(1) * warp_size + k0 +
+                           (nthreads_V == warp_size ? 0 : item_ct1.get_local_id(2) / nthreads_V);
++            [[maybe_unused]] int r = -1;
++            if constexpr (use_kv_rows) {
++                r = rows[k_VKQ_0 + k];
++                if (r < 0) {
++                    continue;
++                }
++            }
+ 
+ #ifdef GGML_SYCL_F16
+             sycl::half2 KQ_k[ncols];
+@@ -385,7 +409,7 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
+ #pragma unroll
+             for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V*V_rows_per_thread/2) {
+                 sycl::half2 tmp[V_rows_per_thread / 2];
+-                dequantize_V(V + k * nb21, tmp,
++                dequantize_V(use_kv_rows ? V + int64_t(r) * nb21 : V + k * nb21, tmp,
+                              2 * i_VKQ_0 + (nthreads_V == warp_size ? item_ct1.get_local_id(2) :
+                                                                       item_ct1.get_local_id(2) % nthreads_V) *
+                                                V_rows_per_thread);
+@@ -406,7 +430,7 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
+ #pragma unroll
+             for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V*V_rows_per_thread/2) {
+                 sycl::float2 tmp[V_rows_per_thread/2];
+-                dequantize_V(V + k*nb21, tmp,
++                dequantize_V(use_kv_rows ? V + int64_t(r) * nb21 : V + k*nb21, tmp,
+                     2*i_VKQ_0 + (nthreads_V == warp_size ? item_ct1.get_local_id(2) : item_ct1.get_local_id(2) % nthreads_V)*V_rows_per_thread);
+ #pragma unroll
+                 for (int i_VKQ_1 = 0; i_VKQ_1 < V_rows_per_thread/2; ++i_VKQ_1) {
+@@ -542,7 +566,7 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
+                     }
+                 }
+                 if (item_ct1.get_group_range(1) == 1) {
+-                    dst_val /= KQ_sum[j_VKQ];
++                    dst_val = fattn_normalize(dst_val, KQ_sum[j_VKQ]);
+                 }
+                 dst[(((sequence * int(ne01.z()) + ic0 + j_VKQ) * ne02 + head) * item_ct1.get_group_range(1) +
+                      item_ct1.get_group(1)) *
+@@ -562,7 +586,7 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
+                  item_ct1.get_group(1)] = make_float2(KQ_max[tid], KQ_sum[tid]);
+     }
+ #else
+-    GGML_UNUSED_VARS(Q, K, V, mask, sinks, KV_max, dst, dst_meta, scale,
++    GGML_UNUSED_VARS(Q, K, V, mask, sinks, KV_max, KV_rows, dst, dst_meta, scale,
+         max_bias, m0, m1, n_head_log2, logit_softcap,
+         ne00, ne01, ne02, ne03,
+               nb01, nb02, nb03,
+@@ -580,7 +604,7 @@ static void flash_attn_ext_vec(const char* __restrict__ Q,
+ 
+ 
+ 
+-template <int D, int cols_per_block, int type_K, int type_V, bool use_logit_softcap>
++template <int D, int cols_per_block, int type_K, int type_V, bool use_logit_softcap, bool use_kv_rows>
+ void ggml_sycl_flash_attn_ext_vec_case_impl(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+ 
+     constexpr int warp_size = WARP_16_SIZE; //better performance than WARP_32_SIZE
+@@ -600,7 +624,7 @@ void ggml_sycl_flash_attn_ext_vec_case_impl(ggml_backend_sycl_context & ctx, ggm
+             constexpr int nwarps = nthreads_hw / warp_size;
+             launch_fattn<D, cols_per_block, 1,
+                          flash_attn_ext_vec<D, cols_per_block, type_K, type_V,
+-                                            use_logit_softcap, warp_size, nthreads_hw>, warp_size, use_large_grf>(
++                                            use_logit_softcap, warp_size, nthreads_hw, use_kv_rows>, warp_size, use_large_grf>(
+                 ctx, dst, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false);
+             return;
+         }
+@@ -610,7 +634,7 @@ void ggml_sycl_flash_attn_ext_vec_case_impl(ggml_backend_sycl_context & ctx, ggm
+     constexpr int nwarps = nthreads_hw / warp_size;
+     launch_fattn<D, cols_per_block, 1,
+                  flash_attn_ext_vec<D, cols_per_block, type_K, type_V,
+-                                    use_logit_softcap, warp_size, nthreads_hw>, warp_size, use_large_grf>(
++                                    use_logit_softcap, warp_size, nthreads_hw, use_kv_rows>, warp_size, use_large_grf>(
+         ctx, dst, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false);
+ }
+ 
+@@ -622,14 +646,21 @@ void ggml_sycl_flash_attn_ext_vec_case(ggml_backend_sycl_context & ctx, ggml_ten
+     float logit_softcap;
+     memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
+ 
++    // the kv_rows variant exists for one query per sequence without softcap, see ggml_sycl_get_best_fattn_kernel
++    if (dst->src[5] != nullptr) {
++        GGML_ASSERT(Q->ne[1] == 1 && logit_softcap == 0.0f);
++        ggml_sycl_flash_attn_ext_vec_case_impl<D, 1, type_K, type_V, false, true>(ctx, dst);
++        return;
++    }
++
+     if (Q->ne[1] == 1) {
+         constexpr int cols_per_block = 1;
+         if (logit_softcap == 0.0f) {
+             constexpr bool use_logit_softcap = false;
+-            ggml_sycl_flash_attn_ext_vec_case_impl<D, cols_per_block, type_K, type_V, use_logit_softcap>(ctx, dst);
++            ggml_sycl_flash_attn_ext_vec_case_impl<D, cols_per_block, type_K, type_V, use_logit_softcap, false>(ctx, dst);
+         } else {
+             constexpr bool use_logit_softcap = true;
+-            ggml_sycl_flash_attn_ext_vec_case_impl<D, cols_per_block, type_K, type_V, use_logit_softcap>(ctx, dst);
++            ggml_sycl_flash_attn_ext_vec_case_impl<D, cols_per_block, type_K, type_V, use_logit_softcap, false>(ctx, dst);
+         }
+         return;
+     }
+@@ -637,10 +668,10 @@ void ggml_sycl_flash_attn_ext_vec_case(ggml_backend_sycl_context & ctx, ggml_ten
+     constexpr int cols_per_block = 2;
+     if (logit_softcap == 0.0f) {
+         constexpr bool use_logit_softcap = false;
+-        ggml_sycl_flash_attn_ext_vec_case_impl<D, cols_per_block, type_K, type_V, use_logit_softcap>(ctx, dst);
++        ggml_sycl_flash_attn_ext_vec_case_impl<D, cols_per_block, type_K, type_V, use_logit_softcap, false>(ctx, dst);
+     } else {
+         constexpr bool use_logit_softcap = true;
+-        ggml_sycl_flash_attn_ext_vec_case_impl<D, cols_per_block, type_K, type_V, use_logit_softcap>(ctx, dst);
++        ggml_sycl_flash_attn_ext_vec_case_impl<D, cols_per_block, type_K, type_V, use_logit_softcap, false>(ctx, dst);
+     }
+ }
+ 
+diff --git a/ggml/src/ggml-sycl/fattn.cpp b/ggml/src/ggml-sycl/fattn.cpp
+index 693fa86..a8137d1 100644
+--- a/ggml/src/ggml-sycl/fattn.cpp
++++ b/ggml/src/ggml-sycl/fattn.cpp
+@@ -21,6 +21,7 @@
+ #include "fattn-onednn.hpp"
+ #include "fattn-sparse.hpp"
+ #include "fattn-dpas.hpp"
++#include "fattn-sparse.hpp"
+ 
+ #define FATTN_VEC_CASE(D, type_K, type_V)                                                                        \
+     {                                                                                                            \
+@@ -133,12 +134,25 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
+ 
+     if(!g_ggml_sycl_enable_flash_attention) return BEST_FATTN_KERNEL_NONE;
+ 
+-    const ggml_tensor * KQV   = dst;
+-    const ggml_tensor * Q     = dst->src[0];
+-    const ggml_tensor * K     = dst->src[1];
+-    const ggml_tensor * V     = dst->src[2];
+-    const ggml_tensor * mask  = dst->src[3];
+-    const ggml_tensor * sinks = dst->src[4];
++    const ggml_tensor * KQV     = dst;
++    const ggml_tensor * Q       = dst->src[0];
++    const ggml_tensor * K       = dst->src[1];
++    const ggml_tensor * V       = dst->src[2];
++    const ggml_tensor * mask    = dst->src[3];
++    const ggml_tensor * sinks   = dst->src[4];
++    const ggml_tensor * kv_rows = dst->src[5];
++
++    if (kv_rows) {
++        // no kernel implements kv_rows together with the indexed bias
++        if (ggml_flash_attn_ext_has_bias(dst) || kv_rows->type != GGML_TYPE_I32 || !ggml_is_contiguous(kv_rows) ||
++            !mask || mask->ne[0] != kv_rows->ne[0] ||
++            kv_rows->ne[1] != Q->ne[3] || K->ne[3] != 1 || V->ne[3] != 1) {
++            return BEST_FATTN_KERNEL_NONE;
++        }
++    }
++
++    const int64_t n_kv = kv_rows ? kv_rows->ne[0] : K->ne[1];
++    const bool kv_rows_gather_ok = !kv_rows || ggml_sycl_fattn_can_gather_kv(K, V);
+ 
+     const int gqa_ratio = Q->ne[2] / K->ne[2];
+     GGML_ASSERT(Q->ne[2] % K->ne[2] == 0);
+@@ -156,7 +170,7 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
+     // XMX-accelerated path: oneDNN SDPA (native F16 and dequant+non-F16).
+     // ONEDNN requires min 32 query tokens — short-circuit decode to avoid
+     // calling _supported() on every decode FA call.
+-    if (Q->ne[1] >= 32 && !ggml_sycl_flash_attn_ext_onednn_failed(device)
++    if (Q->ne[1] >= 32 && kv_rows_gather_ok && !ggml_sycl_flash_attn_ext_onednn_failed(device)
+         && ggml_sycl_flash_attn_ext_onednn_supported(dst)) {
+         return BEST_FATTN_KERNEL_ONEDNN;
+     }
+@@ -184,8 +198,9 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
+         K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16;
+ 
+     if (g_ggml_sycl_enable_mkl_fa == 1 && mask && !sinks && gqa_ratio >= 2 &&
++        kv_rows_gather_ok &&
+         (standard_shape || glm_mla_shape) &&
+-        Q->ne[1] >= 32 && K->ne[1] >= 1024 &&
++        Q->ne[1] >= 32 && n_kv >= 1024 &&
+         max_bias == 0.0f && logit_softcap == 0.0f &&
+         (Q->ne[3] == K->ne[3] || K->ne[3] == 1)) {
+         // F16 K/V strides must be a multiple of ne[0]*2 (the natural row size
+@@ -236,7 +251,8 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
+             if (V->ne[0] != 512) {
+                 return BEST_FATTN_KERNEL_NONE;
+             }
+-            if (!gqa_opt_applies) {
++            // TILE only supports DKQ=576, DV=512 when gqa_ratio is a multiple of 4
++            if (!gqa_opt_applies || gqa_ratio % 4 != 0) {
+                 return BEST_FATTN_KERNEL_NONE;
+             }
+             break;
+@@ -262,12 +278,14 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
+     // For small batch sizes the vector kernel may be preferable over the kernels optimized for large batch sizes.
+     // BF16 is excluded: the VEC kernel has no BF16 template (it needs GGML_SYCL_FA_ALL_QUANTS for non-F16/Q4_0/Q8_0).
+     const bool has_bf16 = (K->type == GGML_TYPE_BF16 || V->type == GGML_TYPE_BF16);
+-    const bool can_use_vector_kernel = Q->ne[0] <= 512 && Q->ne[0] % 64 == 0 && K->ne[1] % FATTN_KQ_STRIDE == 0
+-        && !has_bf16;
++    // kv_rows: the vector kernel has a kv_rows variant only for one query per sequence without softcap (as CUDA),
++    // the other cases take TILE.
++    const bool can_use_vector_kernel = Q->ne[0] <= 512 && Q->ne[0] % 64 == 0 && n_kv % FATTN_KQ_STRIDE == 0
++        && !has_bf16 && (!kv_rows || (Q->ne[1] == 1 && logit_softcap == 0.0f));
+ 
+     // Fused-XMX path: oneDNN Graph SDPA (flash attention). Strictly
+     // additive -- taken only when statically supported, otherwise falls through to VEC/TILE below.
+-    if (!ggml_sycl_flash_attn_ext_onednn_failed(device) && ggml_sycl_flash_attn_ext_onednn_supported(dst)) {
++    if (kv_rows_gather_ok && !ggml_sycl_flash_attn_ext_onednn_failed(device) && ggml_sycl_flash_attn_ext_onednn_supported(dst)) {
+         return BEST_FATTN_KERNEL_ONEDNN;
+     }
+ 
+@@ -334,7 +352,7 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
+         static int64_t last_nkv_d256 = 0, last_nkv_d512 = 0;
+         static int fa_call_seq = 0;
+         fa_call_seq++;
+-        int64_t cur_nkv = K_dbg->ne[1];
++        int64_t cur_nkv = dst->src[5] ? dst->src[5]->ne[0] : K_dbg->ne[1];
+         int Dk = (int)K_dbg->ne[0];
+         const char * kname = "TILE";
+         best_fattn_kernel k = ggml_sycl_get_best_fattn_kernel(ctx.device, dst);
+@@ -359,48 +377,126 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
+ 
+     const best_fattn_kernel fk = ggml_sycl_get_best_fattn_kernel(ggml_sycl_get_device(), dst);
+     extern thread_local const char * g_sycl_ftrace_kernel;
+-    switch (fk) {
+-        case BEST_FATTN_KERNEL_NONE:
+-            GGML_ABORT("Not support Flash-Attention");
+-        case BEST_FATTN_KERNEL_ONEDNN:
+-            g_sycl_ftrace_kernel = "sycl_fa_onednn";
+-            // guarded: ggml_sycl_flash_attn_ext_onednn() is only defined under GGML_SYCL_DNNL;
+-            // the reference must be compiled out here or the GGML_SYCL_DNNL=0 build fails to link.
++    // oneDNN and MKL cannot read K/V through kv_rows: copy the listed rows to contiguous K/V one
++    // slice at a time so the pool holds a single copy
++    if (dst->src[5] != nullptr && (fk == BEST_FATTN_KERNEL_ONEDNN || fk == BEST_FATTN_KERNEL_MKL)) {
++        const ggml_tensor * mask     = dst->src[3];
++        const ggml_tensor * kv_rows  = dst->src[5];
++        const int64_t       n_kv     = kv_rows->ne[0];
++        const int64_t       n_slices = kv_rows->ne[1];
++
++        dpct::queue_ptr stream = ctx.stream();
++        ggml_sycl_pool_alloc<uint8_t> k_alloc(ctx.pool(), (size_t) K->ne[2] * n_kv * ggml_row_size(K->type, K->ne[0]));
++        ggml_sycl_pool_alloc<uint8_t> v_alloc(ctx.pool(), (size_t) V->ne[2] * n_kv * ggml_row_size(V->type, V->ne[0]));
++
++        ggml_tensor K_g = ggml_sycl_fattn_gathered_view(K, k_alloc.get(), n_kv, 1);
++        ggml_tensor V_g = ggml_sycl_fattn_gathered_view(V, v_alloc.get(), n_kv, 1);
++
++        ggml_tensor Q_s    = *Q;
++        ggml_tensor mask_s = *mask;
++        ggml_tensor dst_s  = *dst;
++        Q_s.ne[3]    = 1;
++        mask_s.ne[3] = 1;
++        dst_s.ne[3]  = 1;
++        dst_s.src[0] = &Q_s;
++        dst_s.src[1] = &K_g;
++        dst_s.src[2] = &V_g;
++        dst_s.src[3] = &mask_s;
++        dst_s.src[5] = nullptr;
++
++        for (int64_t s = 0; s < n_slices; ++s) {
++            const int32_t * rows = (const int32_t *) kv_rows->data + s * n_kv;
++            ggml_sycl_fattn_gather_rows(stream, K, k_alloc.get(), rows, nullptr, n_kv, 1);
++            ggml_sycl_fattn_gather_rows(stream, V, v_alloc.get(), rows, nullptr, n_kv, 1);
++
++            Q_s.data    = (char *) Q->data + s * Q->nb[3];
++            mask_s.data = (char *) mask->data + (s % mask->ne[3]) * mask->nb[3];
++            dst_s.data  = (char *) dst->data + s * dst->nb[3];
++
++            if (fk == BEST_FATTN_KERNEL_ONEDNN) {
++                g_sycl_ftrace_kernel = "sycl_fa_onednn";
+ #if GGML_SYCL_DNNL
+-            ggml_sycl_flash_attn_ext_onednn(ctx, dst);
++                ggml_sycl_flash_attn_ext_onednn(ctx, &dst_s);
+ #endif
+-            break;
+-        case BEST_FATTN_KERNEL_TILE: {
+-            g_sycl_ftrace_kernel = "sycl_fa_tile";
+-            const ggml_tensor * Q_dg = dst->src[0];
+-            const ggml_tensor * K_dg = dst->src[1];
+-            if (Q_dg && K_dg && Q_dg->ne[1] >= 32 && K_dg->ne[1] >= 256) {
+-                ggml_sycl_downgrade("op=FLASH_ATTN_EXT type_k=%s hsk=%d path=tile reason=onednn-declined",
+-                                    ggml_type_name(K_dg->type), (int) K_dg->ne[0]);
++            } else {
++                g_sycl_ftrace_kernel = "sycl_fa_mkl";
++                ggml_sycl_flash_attn_ext_mkl(ctx, &dst_s);
+             }
+-            ggml_sycl_flash_attn_ext_tile(ctx, dst);
+-            break;
+         }
+-        case BEST_FATTN_KERNEL_VEC: {
+-            g_sycl_ftrace_kernel = "sycl_fa_vec";
+-            const ggml_tensor * Q_dg = dst->src[0];
+-            const ggml_tensor * K_dg = dst->src[1];
+-            if (Q_dg && K_dg && Q_dg->ne[1] == 1 && K_dg->ne[0] == 128 &&
+-                (K_dg->type == GGML_TYPE_Q8_0 || K_dg->type == GGML_TYPE_F16)) {
+-                ggml_sycl_downgrade("op=FLASH_ATTN_EXT type_k=%s hsk=128 path=vec reason=dpas-declined",
+-                                    ggml_type_name(K_dg->type));
++    } else {
++        switch (fk) {
++            case BEST_FATTN_KERNEL_NONE:
++                GGML_ABORT("Not support Flash-Attention");
++            case BEST_FATTN_KERNEL_ONEDNN:
++                g_sycl_ftrace_kernel = "sycl_fa_onednn";
++                // guarded: ggml_sycl_flash_attn_ext_onednn() is only defined under GGML_SYCL_DNNL;
++                // the reference must be compiled out here or the GGML_SYCL_DNNL=0 build fails to link.
++#if GGML_SYCL_DNNL
++                ggml_sycl_flash_attn_ext_onednn(ctx, dst);
++#endif
++                break;
++            case BEST_FATTN_KERNEL_TILE: {
++                g_sycl_ftrace_kernel = "sycl_fa_tile";
++                const ggml_tensor * Q_dg = dst->src[0];
++                const ggml_tensor * K_dg = dst->src[1];
++                if (Q_dg && K_dg && Q_dg->ne[1] >= 32 && K_dg->ne[1] >= 256) {
++                    ggml_sycl_downgrade("op=FLASH_ATTN_EXT type_k=%s hsk=%d path=tile reason=onednn-declined",
++                                        ggml_type_name(K_dg->type), (int) K_dg->ne[0]);
++                }
++                // TILE converts all of a non-F16 K/V to F16: when few rows are listed, copy only those first.
++                // The copies are placed behind their own F16 staging, inside the memory reserved for dst.
++                const ggml_tensor * kv_rows = dst->src[5];
++                if (kv_rows != nullptr && K->type != GGML_TYPE_F16 && V->type == K->type && V->data != K->data &&
++                    3 * ggml_nelements(kv_rows) <= std::min(K->ne[1], V->ne[1]) && ggml_sycl_fattn_can_gather_kv(K, V)) {
++                    const int32_t * rows     = (const int32_t *) kv_rows->data;
++                    const int64_t   n_kv     = kv_rows->ne[0];
++                    const int64_t   n_slices = kv_rows->ne[1];
++
++                    ggml_tensor K_g = ggml_sycl_fattn_gathered_view(K, nullptr, n_kv, n_slices);
++                    ggml_tensor V_g = ggml_sycl_fattn_gathered_view(V, nullptr, n_kv, n_slices);
++
++                    ggml_tensor dst_g = *dst;
++                    dst_g.src[1] = &K_g;
++                    dst_g.src[2] = &V_g;
++                    dst_g.src[5] = nullptr;
++
++                    const uintptr_t k_ptr = GGML_PAD(ggml_sycl_fattn_get_extra(&dst_g).end, SYCL_BUFFER_ALIGNMENT);
++                    const uintptr_t v_ptr = GGML_PAD(k_ptr + ggml_nbytes(&K_g), SYCL_BUFFER_ALIGNMENT);
++                    if (v_ptr + ggml_nbytes(&V_g) <= ggml_sycl_fattn_get_extra(dst).end) {
++                        K_g.data = (void *) k_ptr;
++                        V_g.data = (void *) v_ptr;
++
++                        dpct::queue_ptr stream = ctx.stream();
++                        ggml_sycl_fattn_gather_rows(stream, K, (uint8_t *) k_ptr, rows, nullptr, n_kv, n_slices);
++                        ggml_sycl_fattn_gather_rows(stream, V, (uint8_t *) v_ptr, rows, nullptr, n_kv, n_slices);
++                        ggml_sycl_flash_attn_ext_tile(ctx, &dst_g);
++                        break;
++                    }
++                }
++                ggml_sycl_flash_attn_ext_tile(ctx, dst);
++                break;
+             }
+-            ggml_sycl_flash_attn_ext_vec(ctx, dst);
+-            break;
++            case BEST_FATTN_KERNEL_VEC: {
++                g_sycl_ftrace_kernel = "sycl_fa_vec";
++                const ggml_tensor * Q_dg = dst->src[0];
++                const ggml_tensor * K_dg = dst->src[1];
++                if (Q_dg && K_dg && Q_dg->ne[1] == 1 && K_dg->ne[0] == 128 &&
++                    (K_dg->type == GGML_TYPE_Q8_0 || K_dg->type == GGML_TYPE_F16)) {
++                    ggml_sycl_downgrade("op=FLASH_ATTN_EXT type_k=%s hsk=128 path=vec reason=dpas-declined",
++                                        ggml_type_name(K_dg->type));
++                }
++                ggml_sycl_flash_attn_ext_vec(ctx, dst);
++                break;
++            }
++            case BEST_FATTN_KERNEL_DPAS:
++                g_sycl_ftrace_kernel = "sycl_fa_dpas";
++                ggml_sycl_flash_attn_ext_dpas(ctx, dst);
++                break;
++            case BEST_FATTN_KERNEL_MKL:
++                g_sycl_ftrace_kernel = "sycl_fa_mkl";
++                ggml_sycl_flash_attn_ext_mkl(ctx, dst);
++                break;
+         }
+-        case BEST_FATTN_KERNEL_DPAS:
+-            g_sycl_ftrace_kernel = "sycl_fa_dpas";
+-            ggml_sycl_flash_attn_ext_dpas(ctx, dst);
+-            break;
+-        case BEST_FATTN_KERNEL_MKL:
+-            g_sycl_ftrace_kernel = "sycl_fa_mkl";
+-            ggml_sycl_flash_attn_ext_mkl(ctx, dst);
+-            break;
+     }
+ 
+     // --- Output fingerprint (GGML_SYCL_MKL_FA_DIAG=1) ---
+@@ -413,8 +509,9 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
+         const ggml_tensor * K_diag = dst->src[1];
+         const ggml_tensor * V_diag = dst->src[2];
+         const ggml_tensor * Q_diag = dst->src[0];
++        const int64_t n_kv_diag = dst->src[5] ? dst->src[5]->ne[0] : K_diag->ne[1];
+         dpct::queue_ptr q = ctx.stream();
+-        if (K_diag->ne[1] >= 1024 && q->ext_oneapi_get_state() != sycl::ext::oneapi::experimental::queue_state::recording) {
++        if (n_kv_diag >= 1024 && q->ext_oneapi_get_state() != sycl::ext::oneapi::experimental::queue_state::recording) {
+             fa_diag_count++;
+             float diag_buf[64];
+             q->memcpy(diag_buf, dst->data, 64 * sizeof(float));
+@@ -430,7 +527,7 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
+                     "n_qh=%lld n_kvh=%lld K=%s V=%s "
+                     "nb1=%zu nb2=%zu first 64 floats:\n",
+                     fa_diag_count, kname,
+-                    (int)K_diag->ne[0], (long long)K_diag->ne[1],
++                    (int)K_diag->ne[0], (long long)n_kv_diag,
+                     (long long)Q_diag->ne[1],
+                     (long long)Q_diag->ne[2], (long long)K_diag->ne[2],
+                     ggml_type_name(K_diag->type),
+@@ -485,10 +582,11 @@ ggml_sycl_fattn_extra ggml_sycl_fattn_get_extra(const ggml_tensor * dst) {
+ 
+     const int64_t d = K->ne[0];
+     const int64_t H = Q->ne[2];
+-    const int64_t q = Q->ne[1];
++    const int64_t q = Q->ne[1] * Q->ne[3];
+ 
+     // calculate the worst-case memory consumption across all kernels
+-    const bool onednn_supported = ggml_sycl_flash_attn_ext_onednn_supported(dst, /* use_shape_limit */ false);
++    const bool onednn_supported = (!dst->src[5] || ggml_sycl_fattn_can_gather_kv(K, V)) &&
++        ggml_sycl_flash_attn_ext_onednn_supported(dst, /* use_shape_limit */ false);
+ 
+     const bool tile_needs_K = K->type != GGML_TYPE_F16;
+     const bool tile_needs_V = V->type != GGML_TYPE_F16;
+@@ -496,6 +594,13 @@ ggml_sycl_fattn_extra ggml_sycl_fattn_get_extra(const ggml_tensor * dst) {
+     const bool V_is_K_view = V->view_src &&
+         (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
+ 
++    // gathered K/V is staged by oneDNN (Q->ne[3] == 1) and by TILE when small enough to fit in this buffer
++    const ggml_tensor * kv_rows = dst->src[5];
++    const size_t k_nelem = std::max((size_t) ggml_nelements(K),
++        kv_rows ? (size_t) K->ne[0] * kv_rows->ne[0] * K->ne[2] : 0);
++    const size_t v_nelem = std::max((size_t) ggml_nelements(V),
++        kv_rows ? (size_t) V->ne[0] * kv_rows->ne[0] * V->ne[2] : 0);
++
+     size_t need_K = 0, need_V = 0, need_Q = 0, need_out = 0, need_scale = 0;
+     if (onednn_supported) {
+         need_Q     = (size_t) H * q * d;
+@@ -503,15 +608,15 @@ ggml_sycl_fattn_extra ggml_sycl_fattn_get_extra(const ggml_tensor * dst) {
+         need_scale = 1;
+         // an f16 cache is bound in place, so it needs no staging copy
+         if (!ggml_sycl_fattn_onednn_binds_kv(K, V)) {
+-            need_K = (size_t) ggml_nelements(K);
+-            need_V = (size_t) ggml_nelements(V);
++            need_K = k_nelem;
++            need_V = v_nelem;
+         }
+     }
+     if (tile_needs_K) {
+-        need_K = std::max(need_K, (size_t) ggml_nelements(K));
++        need_K = std::max(need_K, k_nelem);
+     }
+     if (tile_needs_V) {
+-        need_V = std::max(need_V, (size_t) ggml_nelements(V));
++        need_V = std::max(need_V, v_nelem);
+     }
+ 
+     extra.Q_buffer_ptr = ggml_sycl_fattn_reserve_halves(extra, need_Q);
+diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
+index ec608d8..e19208e 100644
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -8256,8 +8256,8 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+         case GGML_OP_SOLVE_TRI:
+             return op->src[0]->ne[0] <= SYCL_SOLVE_TRI_MAX_N && op->src[1]->ne[0] <= SYCL_SOLVE_TRI_MAX_K;
+         case GGML_OP_FLASH_ATTN_EXT:
+-            // K/V row lists and bias are not supported
+-            return op->src[5] == nullptr && !ggml_flash_attn_ext_has_bias(op) && ggml_sycl_flash_attn_ext_supported(device, op);
++            // K/V row lists are supported; dense bias is not
++            return !ggml_flash_attn_ext_has_bias(op) && ggml_sycl_flash_attn_ext_supported(device, op);
+         default:
+             return false;
+     }
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index b3721c7..8b16b95 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -21718,6 +21718,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     // flash attention over a list of K/V rows per slice (unified KV cache)
+     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 1000, 257, 3, 2, GGML_TYPE_F16, true));
+     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(64, 2, 1, 1000, 257, 256, 2, GGML_TYPE_F16, true));
++    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 1, 4096, 256, 1, 2, GGML_TYPE_F16, true));
++    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 8, 4, 4096, 1024, 64, 2, GGML_TYPE_F16, true));
+     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 1000, 256, 8, 2, GGML_TYPE_BF16));
+     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 1000, 256, 256, 2, GGML_TYPE_BF16));
+     for (int64_t nb : {1, 3, 8, 64, 512}) {

@@ -1,0 +1,140 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Subject: [PATCH] dflash2: the selector softcap placement string enum + the inkling2_loop DFlash2 feature-tap check (0787, TQ #557)
+
+Origin: arcint
+Author: Markus Fritsche
+Co-Authored-By: Antigravity <noreply@example.invalid>
+
+0787 teaches the pinned llama.cpp to read the DFlash2 selector softcap placement
+as the magnitudedev string enum (`dflash.selector_softcap_mode`) - the contract
+the magnitudedev Inkling-2-Mini-DFlash2 GGUF carries instead of the bool the pin
+reads - and documents the DFlash2 feature tap in inkling2-loop.
+
+The pin (74e7f44) reads one key for the selector softcap placement: the bool
+`dflash.selector_softcap_after_correction` (src/models/dflash.cpp, the
+VARIANT_DFLASH2 branch of load_arch_hparams). The magnitudedev GGUF
+Inkling-2-Mini-DFlash2-BF16.gguf (SHA256 605d384c...) instead writes
+`dflash.selector_softcap_mode = "after_correction"` together with
+`dflash.final_logit_softcapping = 30.0` and no bool. Silently ignored, the 30.0
+softcap would be applied to the draft's logits (the `before_correction`
+placement, dflash.cpp's build_logits) instead of to the selector scores after
+the candidate correction (dflash2.cpp's score_run, `dflash_softcap_post`) - the
+exact wrong place for the model's contract. (The upstream converter maps the
+same config key onto the bool; the magnitudedev conversion carries the string.)
+
+Fix (loader-side tolerance, no behavior change for upstream files): read both
+keys in the VARIANT_DFLASH2 branch. The bool is the upstream contract and wins
+when present, exactly the pin's existing behavior; the string is the fallback
+when it is absent. When both are present and disagree, the bool wins and a
+warning is logged. An unknown string is a hard error with the same posture as
+the hidden activation.
+
+The inkling2-loop graph is checked for the DFlash2 feature tap: the graph already
+captures every visit index 0..n_visits of the target layers it names (the same
+t_layer_inp mechanism the DSpark tap uses - pre-layer inputs for the loop model,
+the final norm output at the last index via build_output), and the last
+target_layer_id the Inkling-2-Mini drafter names (48) is exactly n_visits - the
+final-norm tap. The pin comment is widened to say so; no graph code changes.
+
+Runtime BF16 conversion paths are deliberately NOT added: the BF16 drafter is
+handled offline (see below).
+
+OFFLINE RECIPE (not part of the patch; run once before serving): quantize the
+2D weights to Q4_K_M with positional type and losslessly cast the remaining 32
+1D/3D BF16 norm and conv_base tensors to F32 (uint16 << 16 in GGUF), keeping
+the served drafter 100% laminar on the card (0780's fused dflash2-conv stays in
+the graph, zero runtime BF16 conversions):
+  llama-quantize --allow-requantize Inkling-2-Mini-DFlash2-BF16.gguf \
+    raw.gguf Q4_K_M
+  # then cast the 32 remaining BF16 norm/conv_base tensors to F32 ->
+  # verified 275.04 MiB (32 F32 norms/conv_bases, 45 Q4_K, 4 Q6_K, 0 BF16).
+
+Verification (evidence class: `code`) - the string lookup (llama-arch.h/.cpp),
+the get_key<std::string> template (llama-model-loader.h) and the two placements
+(dflash.cpp's build_logits, dflash2.cpp's score_run) were read at the pin; the
+inkling2-loop graph's visit-indexed taps and build_output's final-norm tap were
+read at the pin. No runtime path changes.
+
+---
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index 99ad1e4..38f580a 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -504,6 +504,7 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
+     { LLM_KV_DFLASH_SELECTOR_RANK,                     "%s.selector_rank"                     },
+     { LLM_KV_DFLASH_SELECTOR_TOP_K,                    "%s.selector_top_k"                    },
+     { LLM_KV_DFLASH_SELECTOR_SOFTCAP_AFTER_CORRECTION, "%s.selector_softcap_after_correction" },
++    { LLM_KV_DFLASH_SELECTOR_SOFTCAP_MODE,            "%s.selector_softcap_mode"            },
+     { LLM_KV_DFLASH_HAS_MARKOV_CONTEXT,                "%s.has_markov_context"                },
+     { LLM_KV_DFLASH_TARGET_FEATURE,                   "%s.target_feature"                   },
+     { LLM_KV_DFLASH_TARGET_FEATURE_SOURCE,            "%s.target.feature_source"            },
+diff --git a/src/llama-arch.h b/src/llama-arch.h
+index 4ab1fb4..a489c8a 100644
+--- a/src/llama-arch.h
++++ b/src/llama-arch.h
+@@ -549,6 +549,7 @@ enum llm_kv {
+     LLM_KV_DFLASH_SELECTOR_RANK,
+     LLM_KV_DFLASH_SELECTOR_TOP_K,
+     LLM_KV_DFLASH_SELECTOR_SOFTCAP_AFTER_CORRECTION,
++    LLM_KV_DFLASH_SELECTOR_SOFTCAP_MODE,
+     LLM_KV_DFLASH_HAS_MARKOV_CONTEXT,
+     LLM_KV_DFLASH_TARGET_FEATURE,
+     LLM_KV_DFLASH_TARGET_FEATURE_SOURCE,
+diff --git a/src/models/dflash.cpp b/src/models/dflash.cpp
+index 0e27d5e..52ddd99 100644
+--- a/src/models/dflash.cpp
++++ b/src/models/dflash.cpp
+@@ -49,7 +49,29 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
+         }
+     } else if (has_selector) {
+         variant = VARIANT_DFLASH2;
+-        ml.get_key(LLM_KV_DFLASH_SELECTOR_SOFTCAP_AFTER_CORRECTION, hparams.dflash_softcap_post, false);
++        // magnitudedev/RedHatAI DFlash2 GGUFs carry the selector softcap placement as a string enum
++        // ("selector_softcap_mode": "before_correction"/"after_correction"); the pin read only the bool
++        // "selector_softcap_after_correction" and silently ignored the string, so those files got
++        // f_final_logit_softcapping applied to the logits (before the selector correction) instead of to
++        // the selector scores after it. The bool is the upstream contract and wins when present; the
++        // string is the fallback when it is absent. An unknown string is a hard error, the same posture
++        // as the hidden activation.
++        std::string softcap_mode;
++        bool        bool_value = false;
++        const bool  string_present = ml.get_key(LLM_KV_DFLASH_SELECTOR_SOFTCAP_MODE, softcap_mode, false);
++        const bool  bool_present   = ml.get_key(LLM_KV_DFLASH_SELECTOR_SOFTCAP_AFTER_CORRECTION, bool_value, false);
++        if (bool_present) {
++            hparams.dflash_softcap_post = bool_value;
++            if (string_present && softcap_mode != (bool_value ? "after_correction" : "before_correction")) {
++                LLAMA_LOG_WARN("%s: DFlash2 softcap declared both 'selector_softcap_mode' (%s) and 'selector_softcap_after_correction' (%s) and they disagree; the bool wins\n",
++                               __func__, softcap_mode.c_str(), bool_value ? "true" : "false");
++            }
++        } else if (string_present) {
++            if (softcap_mode == "after_correction")       hparams.dflash_softcap_post = true;
++            else if (softcap_mode == "before_correction") hparams.dflash_softcap_post = false;
++            else throw std::runtime_error("unknown DFlash2 selector_softcap_mode '" + softcap_mode +
++                                           "' (expected 'before_correction' or 'after_correction')");
++        }
+     } else if (has_lilicorr) {
+         variant = VARIANT_LILICORR;
+         load_hparams_lilicorr(ml);
+diff --git a/src/models/inkling2-loop.cpp b/src/models/inkling2-loop.cpp
+index fd48a03..2fb9e2a 100644
+--- a/src/models/inkling2-loop.cpp
++++ b/src/models/inkling2-loop.cpp
+@@ -81,11 +81,15 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
+     auto * cur = build_inputs();
+     std::vector<ggml_tensor *> blocks;
+ 
+-    // DSpark target features are indexed by layer visit, not by cache slot
++    // DSpark and DFlash2 target features are indexed by layer visit, not by cache slot
+     int visit = 0;
+ 
+-    // Inkling-2-Mini DSpark taps pre-layer inputs; Neutrino-2 FV51 EAGLE-3 v2
+-    // (core_exit_post_l17_plus_final_norm, target_layers=[17,29,41,48]) taps post-layer outputs.
++    // Inkling-2-Mini DFlash2 and DSpark tap pre-layer inputs (and, at the last visit, the final norm
++    // output via build_output); Neutrino-2 FV51 EAGLE-3 v2 (core_exit_post_l17_plus_final_norm,
++    // target_layers=[17,29,41,48]) taps post-layer outputs. The DFlash2 selector reads the same
++    // t_layer_inp mechanism through the pin's llama_set_embeddings_layer_inp + the device buffer, so
++    // the visit-indexed capture here is the whole DFlash2 feature-tap hook: every visit index 0..n_visits
++    // (the last one is the final norm) is written before build_output.
+     const bool post_layer_taps = m.hparams.is_fv51;
+     for (int il = 0; il < start; ++il) {
+         if (!post_layer_taps) {

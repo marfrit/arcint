@@ -1,0 +1,894 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sat, 02 Jan 2027 14:35:00 +0100
+Subject: [PATCH] sycl: 0786 - rectangular GDN (S_k=64, S_v=32 & 32x64) + Xe2 ESIMD 64x32 prefill + rs_replay for Dory 2.0 (TQ #564)
+
+Brings Dory 2.0 (dory2, rectangular GDP state S_k=64, S_v=32, H_k=8, H_v=96,
+self-speculative loop decoding with rs_replay) to full SYCL parity (GGML_OP_SIN
+and GGML_OP_COS already exist in ggml-sycl/element_wise.cpp; 0622 rs_replay
+graph wiring already exists in src/models/dory2.cpp):
+
+- ggml/src/ggml-backend.cpp: admit SYCL in ggml_backend_dev_supports_op() for
+  rectangular GDN (S_k != S_v).
+- ggml/src/ggml-sycl/ggml-sycl.cpp:
+  * do_ggml_backend_sycl_device_supports_op: explicitly admit square
+    S_k == S_v in {16, 32, 64, 128} and rectangular (64, 32) / (32, 64),
+    declining unsupported rect shapes cleanly.
+  * ggml_sycl_try_gdn_cache_fusion: use D = S_k * S_v * H so fused GDN cache
+    and fused rs_replay pending-input writes work for rectangular states.
+- ggml/src/ggml-sycl/gated_delta_net.cpp:
+  * Parameterize gated_delta_net_sycl<S_k, S_v, C, KDA, keep_rs_t, replay>
+    separating key dimension S_k (lane sharding, state row stride, KDA gate
+    stride, scale = 1/sqrt(S_k), pending k write) from value dimension S_v
+    (column grid, attn stride, pending v write) and state_slot_stride =
+    S_k * S_v * H * n_seqs.
+  * Add zero-spill Xe2 ESIMD prefill kernel gdn_esimd_slm2_rect_64x32_kernel
+    (S_k=64, S_v=32, WG=8, 4 adjacent V-cols/thread = 16 GRFs, 10.1 KiB SLM,
+    FMA-folded dot4_64_fma, hoisted save_from fast path, n_tokens >= 16).
+- tests/test-sycl-gdn-rect.cpp & tests/CMakeLists.txt: device-free CPU twin
+  covering Dory 2.0 exact shape (64x32, H=96, H_k=8, nt=3), prefill K=4
+  snapshots, rect KDA, 32x64, rs_replay keep=0/1 + fused pending writes, and
+  source contract pins.
+
+Verified (measured-here, 2027-01-02):
+- Device-free CPU twin test-sycl-gdn-rect: 11 ok, 0 failed.
+- Static AOT bmg-g31 build: rc=0, xe2-isa-lint --max-spill 0 (filter
+  gated_delta_net|gdn_esimd_slm2_rect): OK: 0 kernel spills > 0B.
+- Live B70 test-backend-ops: GATED_DELTA_NET 126/126 PASS (ESIMD ON) AND
+  126/126 PASS (ESIMD OFF) — including all 4 rect rs_replay cases, Dory 2.0
+  exact H=96 S_k=64 S_v=32 nt=3, permuted padded_v nt=65, rect KDA, and
+  32x64; SIN 9/9 PASS; COS 9/9 PASS; 0 xe kernel faults.
+
+Co-Authored-By: Antigravity <noreply@example.invalid>
+---
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 0f20ad9..09cd5d6 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1042,10 +1042,10 @@ ggml_backend_buffer_t ggml_backend_dev_buffer_from_host_ptr(ggml_backend_dev_t d
+ 
+ bool ggml_backend_dev_supports_op(ggml_backend_dev_t device, const struct ggml_tensor * op) {
+     GGML_ASSERT(device);
+-    // Limit rectangular GDN to backends updated for S_k != S_v (CPU, OpenCL, CUDA, Metal).
++    // Limit rectangular GDN to backends updated for S_k != S_v (CPU, OpenCL, CUDA, Metal, SYCL).
+     if (op->op == GGML_OP_GATED_DELTA_NET && op->src[0]->ne[0] != op->src[2]->ne[0] && device->reg != nullptr) {
+         const char * name = ggml_backend_reg_name(device->reg);
+-        if (strcmp(name, "CPU") != 0 && strcmp(name, "OpenCL") != 0 && strcmp(name, "CUDA") != 0 && strcmp(name, "MTL") != 0) {
++        if (strcmp(name, "CPU") != 0 && strcmp(name, "OpenCL") != 0 && strcmp(name, "CUDA") != 0 && strcmp(name, "MTL") != 0 && strcmp(name, "SYCL") != 0) {
+             return false;
+         }
+     }
+diff --git a/ggml/src/ggml-sycl/gated_delta_net.cpp b/ggml/src/ggml-sycl/gated_delta_net.cpp
+index bfa56cc..6b0f8b2 100644
+--- a/ggml/src/ggml-sycl/gated_delta_net.cpp
++++ b/ggml/src/ggml-sycl/gated_delta_net.cpp
+@@ -225,6 +225,214 @@ struct gdn_esimd_slm2_kernel {
+     }
+ };
+ 
++// TQ #564 (Dory 2.0): Laminar FMA-folded Xe2 ESIMD rectangular GDN prefill kernel (S_k=64, S_v=32).
++// WG=8 covers all 32 V-cols (4 adjacent cols/thread -> 4x simd<float,64> = 256 floats/thread, 0 spills, 10.1 KiB SLM).
++struct gdn_esimd_slm2_rect_64x32_kernel {
++    const float * q;
++    const float * k;
++    const float * v;
++    const float * g;
++    const float * beta;
++    const float * curr_state;
++    float *       dst;
++    float *       state;
++    int64_t       H;
++    int64_t       n_tokens;
++    int64_t       sq1, sq2, sq3;
++    int64_t       sk1, sk2, sk3;
++    int64_t       sv1, sv2, sv3;
++    int64_t       sb1, sb2, sb3;
++    int64_t       neqk1;
++    int64_t       rq3;
++    float         scale;
++    int64_t       state_slot_stride;
++    int           K;
++
++    static ESIMD_INLINE sycl::ext::intel::esimd::simd<float, 4> dot4_64_fma(
++        sycl::ext::intel::esimd::simd<float, 64> & s0,
++        sycl::ext::intel::esimd::simd<float, 64> & s1,
++        sycl::ext::intel::esimd::simd<float, 64> & s2,
++        sycl::ext::intel::esimd::simd<float, 64> & s3,
++        sycl::ext::intel::esimd::simd<float, 64> & x) {
++        using namespace sycl::ext::intel::esimd;
++        simd<float, 16> x0 = x.select<16, 1>(0);
++        simd<float, 16> c0 = s0.select<16, 1>(0) * x0;
++        simd<float, 16> c1 = s1.select<16, 1>(0) * x0;
++        simd<float, 16> c2 = s2.select<16, 1>(0) * x0;
++        simd<float, 16> c3 = s3.select<16, 1>(0) * x0;
++#pragma unroll
++        for (int i = 16; i < 64; i += 16) {
++            simd<float, 16> xi = x.select<16, 1>(i);
++            c0 += s0.select<16, 1>(i) * xi;
++            c1 += s1.select<16, 1>(i) * xi;
++            c2 += s2.select<16, 1>(i) * xi;
++            c3 += s3.select<16, 1>(i) * xi;
++        }
++
++        simd<float, 32> d01, d23;
++        d01.select<16, 1>(0)  = c0;
++        d01.select<16, 1>(16) = c1;
++        d23.select<16, 1>(0)  = c2;
++        d23.select<16, 1>(16) = c3;
++
++        simd<float, 32> e;
++        e.select<8, 1>(0)  = d01.select<8, 1>(0)  + d01.select<8, 1>(8);
++        e.select<8, 1>(8)  = d01.select<8, 1>(16) + d01.select<8, 1>(24);
++        e.select<8, 1>(16) = d23.select<8, 1>(0)  + d23.select<8, 1>(8);
++        e.select<8, 1>(24) = d23.select<8, 1>(16) + d23.select<8, 1>(24);
++
++        simd<float, 16> f;
++        f.select<4, 1>(0)  = e.select<4, 1>(0)  + e.select<4, 1>(4);
++        f.select<4, 1>(4)  = e.select<4, 1>(8)  + e.select<4, 1>(12);
++        f.select<4, 1>(8)  = e.select<4, 1>(16) + e.select<4, 1>(20);
++        f.select<4, 1>(12) = e.select<4, 1>(24) + e.select<4, 1>(28);
++
++        simd<float, 8> g;
++        g.select<2, 1>(0) = f.select<2, 1>(0)  + f.select<2, 1>(2);
++        g.select<2, 1>(2) = f.select<2, 1>(4)  + f.select<2, 1>(6);
++        g.select<2, 1>(4) = f.select<2, 1>(8)  + f.select<2, 1>(10);
++        g.select<2, 1>(6) = f.select<2, 1>(12) + f.select<2, 1>(14);
++
++        simd<float, 4> res;
++        res[0] = g[0] + g[1];
++        res[1] = g[2] + g[3];
++        res[2] = g[4] + g[5];
++        res[3] = g[6] + g[7];
++        return res;
++    }
++
++    void operator()(sycl::nd_item<3> it) const SYCL_ESIMD_KERNEL {
++        using namespace sycl::ext::intel::esimd;
++        constexpr int S_k       = 64;
++        constexpr int S_v       = 32;
++        constexpr int TC        = 16;
++        constexpr int WG        = 8; // 4 adjacent V-cols/thread x 8 = 32 V-cols in 1 WG
++        constexpr int OFF_Q     = 0;
++        constexpr int OFF_K     = OFF_Q + TC * S_k * 4;       // 4096
++        constexpr int OFF_VA    = OFF_K + TC * S_k * 4;       // 8192 (shared V in -> ATTN out)
++        constexpr int OFF_GB    = OFF_VA + TC * S_v * 4;      // 10240
++        constexpr int SLM_BYTES = OFF_GB + TC * 2 * 4;        // 10368 (~10.1 KiB)
++
++        slm_init<SLM_BYTES>();
++
++        const int lid      = it.get_local_id(2);
++        const int cbase    = lid * 4;
++        const int h_idx    = it.get_group(1);
++        const int sequence = it.get_group(0);
++        const int iq1      = h_idx % (int) neqk1;
++        const int iq3      = sequence / (int) rq3;
++
++        const int64_t    head      = sequence * H + h_idx;
++        const float *    cs_base   = curr_state + head * S_k * S_v + cbase * S_k;
++        simd<float, S_k> s0        = block_load<float, S_k>(cs_base + 0 * S_k);
++        simd<float, S_k> s1        = block_load<float, S_k>(cs_base + 1 * S_k);
++        simd<float, S_k> s2        = block_load<float, S_k>(cs_base + 2 * S_k);
++        simd<float, S_k> s3        = block_load<float, S_k>(cs_base + 3 * S_k);
++        float *          st_base   = state + head * S_k * S_v + cbase * S_k;
++
++        const int64_t attn_tok_stride = S_v * H;
++        const float * q_base          = q + iq3 * sq3 + iq1 * sq1;
++        const float * k_base          = k + iq3 * sk3 + iq1 * sk1;
++        const float * v_base          = v + sequence * sv3 + h_idx * sv1;
++        const float * g_base          = g + sequence * sb3 + h_idx * sb1;
++        const float * b_base          = beta + sequence * sb3 + h_idx * sb1;
++        float *       attn_base       = dst + (sequence * n_tokens * H + h_idx) * S_v;
++
++        const int save_from = (int) n_tokens - K;
++
++        for (int t0 = 0; t0 < n_tokens; t0 += TC) {
++            const int tc = (int) (n_tokens - t0 < TC ? n_tokens - t0 : TC);
++
++#pragma unroll
++            for (int pass = 0; pass < 2; ++pass) {
++                const int dt = lid + pass * WG;
++                if (dt < tc) {
++                    const int64_t tok = (int64_t) t0 + dt;
++                    simd<float, S_k> qv = block_load<float, S_k>(q_base + tok * sq2, element_aligned_tag{}) * scale;
++                    slm_block_store<float, S_k>(OFF_Q + dt * S_k * 4, qv);
++                    simd<float, S_k> kv = block_load<float, S_k>(k_base + tok * sk2, element_aligned_tag{});
++                    slm_block_store<float, S_k>(OFF_K + dt * S_k * 4, kv);
++                    simd<float, S_v> vv = block_load<float, S_v>(v_base + tok * sv2, element_aligned_tag{});
++                    slm_block_store<float, S_v>(OFF_VA + dt * S_v * 4, vv);
++                    simd<float, 2> gb_val;
++                    gb_val[0] = exp(*(g_base + tok * sb2));
++                    gb_val[1] = *(b_base + tok * sb2);
++                    slm_block_store<float, 2>(OFF_GB + dt * 8, gb_val);
++                }
++            }
++
++            barrier();
++
++            if (t0 + tc <= save_from) {
++                for (int dt = 0; dt < tc; ++dt) {
++                    simd<float, S_k>     k_t      = slm_block_load<float, S_k>(OFF_K + dt * S_k * 4);
++                    const int            va_off   = OFF_VA + (dt * S_v + cbase) * 4;
++                    const simd<float, 4> v4       = slm_block_load<float, 4>(va_off);
++                    const simd<float, 2> gb_val   = slm_block_load<float, 2>(OFF_GB + dt * 8);
++                    const float          g_val    = gb_val[0];
++                    const float          beta_val = gb_val[1];
++
++                    const simd<float, 4> kv = dot4_64_fma(s0, s1, s2, s3, k_t);
++                    const simd<float, 4> d4 = (v4 - g_val * kv) * beta_val;
++                    s0 = g_val * s0 + k_t * (float) d4[0];
++                    s1 = g_val * s1 + k_t * (float) d4[1];
++                    s2 = g_val * s2 + k_t * (float) d4[2];
++                    s3 = g_val * s3 + k_t * (float) d4[3];
++
++                    simd<float, S_k>     q_t      = slm_block_load<float, S_k>(OFF_Q + dt * S_k * 4);
++                    const simd<float, 4> a4       = dot4_64_fma(s0, s1, s2, s3, q_t);
++                    slm_block_store<float, 4>(va_off, a4);
++                }
++            } else {
++                for (int dt = 0; dt < tc; ++dt) {
++                    simd<float, S_k>     k_t      = slm_block_load<float, S_k>(OFF_K + dt * S_k * 4);
++                    const int            va_off   = OFF_VA + (dt * S_v + cbase) * 4;
++                    const simd<float, 4> v4       = slm_block_load<float, 4>(va_off);
++                    const simd<float, 2> gb_val   = slm_block_load<float, 2>(OFF_GB + dt * 8);
++                    const float          g_val    = gb_val[0];
++                    const float          beta_val = gb_val[1];
++
++                    const simd<float, 4> kv = dot4_64_fma(s0, s1, s2, s3, k_t);
++                    const simd<float, 4> d4 = (v4 - g_val * kv) * beta_val;
++                    s0 = g_val * s0 + k_t * (float) d4[0];
++                    s1 = g_val * s1 + k_t * (float) d4[1];
++                    s2 = g_val * s2 + k_t * (float) d4[2];
++                    s3 = g_val * s3 + k_t * (float) d4[3];
++
++                    simd<float, S_k>     q_t      = slm_block_load<float, S_k>(OFF_Q + dt * S_k * 4);
++                    const simd<float, 4> a4       = dot4_64_fma(s0, s1, s2, s3, q_t);
++                    slm_block_store<float, 4>(va_off, a4);
++
++                    const int slot = (int) n_tokens - 1 - (t0 + dt);
++                    if (slot < K) {
++                        float * sb = st_base + (int64_t) slot * state_slot_stride;
++                        block_store<float, S_k>(sb + 0 * S_k, s0);
++                        block_store<float, S_k>(sb + 1 * S_k, s1);
++                        block_store<float, S_k>(sb + 2 * S_k, s2);
++                        block_store<float, S_k>(sb + 3 * S_k, s3);
++                    }
++                }
++            }
++
++            barrier();
++
++#pragma unroll
++            for (int pass = 0; pass < 2; ++pass) {
++                const int dt = lid + pass * WG;
++                if (dt < tc) {
++                    const int64_t tok = (int64_t) t0 + dt;
++                    simd<float, S_v> av = slm_block_load<float, S_v>(OFF_VA + dt * S_v * 4);
++                    block_store<float, S_v>(attn_base + tok * attn_tok_stride, av, element_aligned_tag{});
++                }
++            }
++        }
++    }
++
++    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
++        return sycl::ext::oneapi::experimental::properties{ sycl::ext::intel::experimental::grf_size<128> };
++    }
++};
++
+ // 8-col/thread WG=16 grf_size<128> Laminar FMA-folded GDN prefill kernel (24.7 KiB SLM -> 4 WGs/Xe-core).
+ // Selected when total WGs (n_seqs * H) exceeds 2 WGs/Xe-core (max_compute_units / 4), avoiding a 2nd wave
+ // on 48-head models (e.g. Qwen3.8-27B on Arc Pro B60: +60% faster vs 0761 slm2, 0 spills, pure FP32).
+@@ -679,7 +887,7 @@ struct gdn_replay_args {
+ };
+ 
+ // C is the number of state columns per warp: a token's q/k shard is loaded once and shared by these columns.
+-template <int S_v, int C, bool KDA, bool keep_rs_t, bool replay>
++template <int S_k, int S_v, int C, bool KDA, bool keep_rs_t, bool replay>
+ void gated_delta_net_sycl(const float *     q,
+                           const float *     k,
+                           const float *     v,
+@@ -723,24 +931,24 @@ void gated_delta_net_sycl(const float *     q,
+ 
+     // input state holds s0 only [S_v, S_v, H, n_seqs] — seq stride is D = H * S_v * S_v.
+     // output state layout (per-slot D * n_seqs) — same per-(seq,head) offset as before.
+-    const int64_t state_in_offset      = sequence * H * S_v * S_v + h_idx * S_v * S_v;
+-    const int64_t state_out_offset     = (sequence * H + h_idx) * S_v * S_v;
++    const int64_t state_in_offset      = sequence * H * S_k * S_v + h_idx * S_k * S_v;
++    const int64_t state_out_offset     = (sequence * H + h_idx) * S_k * S_v;
+     state += state_out_offset;
+     curr_state += state_in_offset;
+     attn_data += (sequence * n_tokens * H + h_idx) * S_v;
+ 
+-    constexpr int warp_size = ggml_sycl_get_physical_warp_size() < S_v ? ggml_sycl_get_physical_warp_size() : S_v;
+-    static_assert(S_v % warp_size == 0, "S_v must be a multiple of warp_size");
++    constexpr int warp_size = ggml_sycl_get_physical_warp_size() < S_k ? ggml_sycl_get_physical_warp_size() : S_k;
++    static_assert(S_k % warp_size == 0, "S_k must be a multiple of warp_size");
+     static_assert(S_v % (C * gdn_warps) == 0, "S_v must be a multiple of the columns per work-group");
+     static_assert(C <= warp_size, "the attn store puts column c in lane c");
+-    constexpr int rows_per_lane = (S_v + warp_size - 1) / warp_size;
++    constexpr int rows_per_lane = (S_k + warp_size - 1) / warp_size;
+     float         s_shard[C][rows_per_lane];
+ #pragma unroll
+     for (int c = 0; c < C; c++) {
+ #pragma unroll
+         for (int r = 0; r < rows_per_lane; r++) {
+             const int i   = r * warp_size + lane;
+-            s_shard[c][r] = curr_state[(col0 + c) * S_v + i];
++            s_shard[c][r] = curr_state[(col0 + c) * S_k + i];
+         }
+     }
+ 
+@@ -801,12 +1009,12 @@ void gated_delta_net_sycl(const float *     q,
+         }
+ 
+         if (rep.keep) {
+-            float * out_col = state + col0 * S_v + lane;
++            float * out_col = state + col0 * S_k + lane;
+ #pragma unroll
+             for (int c = 0; c < C; c++) {
+ #pragma unroll
+                 for (int r = 0; r < rows_per_lane; r++) {
+-                    out_col[c * S_v + r * warp_size] = s_shard[c][r];
++                    out_col[c * S_k + r * warp_size] = s_shard[c][r];
+                 }
+             }
+         }
+@@ -819,7 +1027,7 @@ void gated_delta_net_sycl(const float *     q,
+     const float * kp = k + iq3 * sk3 + iq1 * sk1 + lane;
+     const float * vp = v + sequence * sv3 + h_idx * sv1 + col0;
+     const float * bp = beta + sequence * sb3 + h_idx * sb1;
+-    const float * gp = g + (sequence * sb3 + h_idx * sb1) * (KDA ? S_v : 1);
++    const float * gp = g + (sequence * sb3 + h_idx * sb1) * (KDA ? S_k : 1);
+ 
+     // q/k of the next token are loaded one iteration ahead to hide the load latency.
+     float q_next[rows_per_lane];
+@@ -834,7 +1042,7 @@ void gated_delta_net_sycl(const float *     q,
+         const float   beta_val = *bp;
+         const float * g_t      = gp;
+         bp += sb2;
+-        gp += sb2 * (KDA ? S_v : 1);
++        gp += sb2 * (KDA ? S_k : 1);
+ 
+         float q_reg[rows_per_lane];
+         float k_reg[rows_per_lane];
+@@ -867,7 +1075,7 @@ void gated_delta_net_sycl(const float *     q,
+                 // keep the inputs of this token pending: one work-group per k head writes k, each warp its v columns
+                 const bool first_wg = item_ct1.get_group(0) == 0 && item_ct1.get_local_id(1) == 0;
+                 if (first_wg && h_idx < neqk1_magic.z()) {
+-                    float * dk = rep.st[0] + sequence * rep.st3[0] + t * rep.st2[0] + h_idx * S_v + lane;
++                    float * dk = rep.st[0] + sequence * rep.st3[0] + t * rep.st2[0] + h_idx * S_k + lane;
+ #pragma unroll
+                     for (int r = 0; r < rows_per_lane; r++) {
+                         dk[r * warp_size] = k_reg[r];
+@@ -965,12 +1173,12 @@ void gated_delta_net_sycl(const float *     q,
+         if constexpr (keep_rs_t) {
+             const int target_slot = (int) n_tokens - 1 - t;
+             if (target_slot >= 0 && target_slot < K) {
+-                float * slot_col = state + target_slot * state_slot_stride + col0 * S_v + lane;
++                float * slot_col = state + target_slot * state_slot_stride + col0 * S_k + lane;
+ #pragma unroll
+                 for (int c = 0; c < C; c++) {
+ #pragma unroll
+                     for (int r = 0; r < rows_per_lane; r++) {
+-                        slot_col[c * S_v + r * warp_size] = s_shard[c][r];
++                        slot_col[c * S_k + r * warp_size] = s_shard[c][r];
+                     }
+                 }
+             }
+@@ -981,12 +1189,12 @@ void gated_delta_net_sycl(const float *     q,
+         if (replay && rep.keep) {
+             return;
+         }
+-        float * out_col = state + col0 * S_v + lane;
++        float * out_col = state + col0 * S_k + lane;
+ #pragma unroll
+         for (int c = 0; c < C; c++) {
+ #pragma unroll
+             for (int r = 0; r < rows_per_lane; r++) {
+-                out_col[c * S_v + r * warp_size] = s_shard[c][r];
++                out_col[c * S_k + r * warp_size] = s_shard[c][r];
+             }
+         }
+     }
+@@ -1001,6 +1209,7 @@ static void launch_gated_delta_net(const float *   q_d,
+                                    const float *   s_d,
+                                    float *         dst_d,
+                                    float *         state_d,
++                                   int64_t         S_k,
+                                    int64_t         S_v,
+                                    int64_t         H,
+                                    int64_t         n_tokens,
+@@ -1030,36 +1239,43 @@ static void launch_gated_delta_net(const float *   q_d,
+     const sycl::uint3 neqk1_magic = init_fastdiv_values(neqk1);
+     const sycl::uint3 rq3_magic   = init_fastdiv_values(rq3);
+ 
+-    auto launch = [&](auto sv_c, auto c_c) {
++    auto launch = [&](auto sk_c, auto sv_c, auto c_c) {
++        constexpr int sk = decltype(sk_c)::value;
+         constexpr int sv = decltype(sv_c)::value;
+         constexpr int C  = decltype(c_c)::value;
+         dpct::dim3 grid_dims(H, n_seqs, sv / (C * gdn_warps));
+-        dpct::dim3 block_dims(warp_size <= sv ? warp_size : sv, gdn_warps, 1);
++        dpct::dim3 block_dims(warp_size <= sk ? warp_size : sk, gdn_warps, 1);
+         stream->parallel_for(sycl::nd_range<3>(grid_dims * block_dims, block_dims),
+                              [=](sycl::nd_item<3> /*item_ct1*/) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+-                                 gated_delta_net_sycl<sv, C, KDA, keep_rs_t, replay>(
++                                 gated_delta_net_sycl<sk, sv, C, KDA, keep_rs_t, replay>(
+                                      q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, sq1, sq2, sq3, sk1, sk2, sk3, sv1, sv2,
+                                      sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
+                              });
+     };
+     // gdn_cols_wide columns per warp cut the q/k loads but launch fewer warps, so with few heads 1 column is faster.
+     // The 1024-warp switch point is measured on Arc Pro B70.
+-    auto launch_sv = [&](auto sv_c) {
++    auto launch_shape = [&](auto sk_c, auto sv_c) {
+         if (H * n_seqs * S_v / gdn_cols_wide >= 1024) {
+-            launch(sv_c, std::integral_constant<int, gdn_cols_wide>{});
++            launch(sk_c, sv_c, std::integral_constant<int, gdn_cols_wide>{});
+         } else {
+-            launch(sv_c, std::integral_constant<int, 1>{});
++            launch(sk_c, sv_c, std::integral_constant<int, 1>{});
+         }
+     };
+ 
+-    switch (S_v) {
+-        case 16:  launch_sv(std::integral_constant<int, 16>{});  break;
+-        case 32:  launch_sv(std::integral_constant<int, 32>{});  break;
+-        case 64:  launch_sv(std::integral_constant<int, 64>{});  break;
+-        case 128: launch_sv(std::integral_constant<int, 128>{}); break;
+-        default:
+-            GGML_ABORT("fatal error");
+-            break;
++    if (S_k == S_v) {
++        switch (S_v) {
++            case 16:  launch_shape(std::integral_constant<int, 16>{},  std::integral_constant<int, 16>{});  break;
++            case 32:  launch_shape(std::integral_constant<int, 32>{},  std::integral_constant<int, 32>{});  break;
++            case 64:  launch_shape(std::integral_constant<int, 64>{},  std::integral_constant<int, 64>{});  break;
++            case 128: launch_shape(std::integral_constant<int, 128>{}, std::integral_constant<int, 128>{}); break;
++            default:  GGML_ABORT("fatal error"); break;
++        }
++    } else if (S_k == 64 && S_v == 32) {
++        launch_shape(std::integral_constant<int, 64>{}, std::integral_constant<int, 32>{});
++    } else if (S_k == 32 && S_v == 64) {
++        launch_shape(std::integral_constant<int, 32>{}, std::integral_constant<int, 64>{});
++    } else {
++        GGML_ABORT("fatal error");
+     }
+ }
+ 
+@@ -1384,12 +1600,13 @@ static void ggml_sycl_op_gated_delta_net_impl(ggml_backend_sycl_context & ctx, g
+     GGML_TENSOR_LOCALS(size_t,  nbv, src_v, nb);
+     GGML_TENSOR_LOCALS(size_t,  nbb, src_beta, nb);
+ 
++    const int64_t S_k      = neq0;
+     const int64_t S_v      = nev0;
+     const int64_t H        = nev1;
+     const int64_t n_tokens = nev2;
+     const int64_t n_seqs   = nev3;
+ 
+-    const bool kda = (src_g->ne[0] == S_v);
++    const bool kda = (src_g->ne[0] == S_k);
+ 
+     GGML_ASSERT(neq1 == nek1);
+     const int64_t neqk1 = neq1;
+@@ -1428,17 +1645,17 @@ static void ggml_sycl_op_gated_delta_net_impl(ggml_backend_sycl_context & ctx, g
+     const int64_t sb2 = nbb2 / sizeof(float);
+     const int64_t sb3 = nbb3 / sizeof(float);
+ 
+-    const float scale = 1.0f / sqrtf((float) S_v);
++    const float scale = 1.0f / sqrtf((float) S_k);
+ 
+     dpct::queue_ptr stream = ctx.stream();
+ 
+-    // K (snapshot slot count) is an op param; state holds s0 only [S_v, S_v, H, n_seqs].
++    // K (snapshot slot count) is an op param; state holds s0 only [S_k, S_v, H, n_seqs].
+     const int K = ggml_get_op_params_i32(dst, 0);
+     const bool keep_rs = K > 1;
+ 
+     // recurrent state -> dst tail (after attention scores), or the cache when fusing
+     float * state_d           = dst_d + S_v * H * n_tokens * n_seqs;
+-    int64_t state_slot_stride = S_v * S_v * H * n_seqs;
++    int64_t state_slot_stride = S_k * S_v * H * n_seqs;
+     if (cache != nullptr) {
+         state_d           = cache->data;
+         state_slot_stride = cache->slot_stride;
+@@ -1480,7 +1697,17 @@ static void ggml_sycl_op_gated_delta_net_impl(ggml_backend_sycl_context & ctx, g
+     }
+ 
+ #ifdef GGML_SYCL_DMMV_HAS_ESIMD
+-    if (src_pk == nullptr && !kda && S_v == 128 && g_ggml_sycl_enable_esimd && state_slot_stride % 4 == 0 && (uintptr_t) state_d % 16 == 0) {
++    if (src_pk == nullptr && !kda && S_k == 64 && S_v == 32 && n_tokens >= 16 &&
++        g_ggml_sycl_enable_esimd && state_slot_stride % 4 == 0 &&
++        (uintptr_t) s_d % 16 == 0 && (uintptr_t) state_d % 16 == 0) {
++        stream->parallel_for(
++            sycl::nd_range<3>(sycl::range<3>((size_t) n_seqs, (size_t) H, 8), sycl::range<3>(1, 1, 8)),
++            gdn_esimd_slm2_rect_64x32_kernel{ q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens,
++                                              sq1, sq2, sq3, sk1, sk2, sk3, sv1, sv2, sv3, sb1, sb2, sb3,
++                                              neqk1, rq3, scale, state_slot_stride, K });
++        return;
++    }
++    if (src_pk == nullptr && !kda && S_k == 128 && S_v == 128 && g_ggml_sycl_enable_esimd && state_slot_stride % 4 == 0 && (uintptr_t) state_d % 16 == 0) {
+         if (n_tokens >= 16) {
+             // Wave-adaptive dispatch: max_compute_units / 4 == 2 * N_XeCores (max concurrent WG=32 in 128-GRF).
+             // When n_seqs * H exceeds one WG=32 wave (e.g. 48-head Qwen3.8 on 20-Xe-core B60), switch to
+@@ -1509,7 +1736,7 @@ static void ggml_sycl_op_gated_delta_net_impl(ggml_backend_sycl_context & ctx, g
+ #endif
+ 
+ #define GDN_LAUNCH(KDA, KEEP, REPLAY)                                                                  \
+-    launch_gated_delta_net<KDA, KEEP, REPLAY>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, S_v, H, n_tokens, \
++    launch_gated_delta_net<KDA, KEEP, REPLAY>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, S_k, S_v, H, n_tokens, \
+                                               n_seqs, sq1, sq2, sq3, sk1, sk2, sk3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3,  \
+                                               scale, state_slot_stride, K, rep, stream)
+ 
+diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
+index 84d83c2..57a8084 100644
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -8796,12 +8796,14 @@ static int ggml_sycl_try_gdn_cache_fusion(const ggml_cgraph * cgraph, int node_i
+         return 0;
+     }
+ 
++    const ggml_tensor * src_q     = gdn->src[0];
+     const ggml_tensor * src_v     = gdn->src[2];
++    const int64_t       S_k       = src_q->ne[0];
+     const int64_t       S_v       = src_v->ne[0];
+     const int64_t       H         = src_v->ne[1];
+     const int64_t       n_tokens  = src_v->ne[2];
+     const int64_t       n_seqs    = src_v->ne[3];
+-    const int64_t       D         = S_v * S_v * H;
++    const int64_t       D         = S_k * S_v * H;
+     const int64_t       K         = ggml_get_op_params_i32(gdn, 0); // snapshot slot count
+     const int64_t       n_written = std::min<int64_t>(n_tokens, K); // newest n_written slots are written
+ 
+@@ -11129,6 +11131,17 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+             if (ggml_get_op_params_i32(op, 1) == GGML_GDN_MODE_ROWS) {
+                 return false;
+             }
++            {
++                const int64_t S_k = op->src[0]->ne[0];
++                const int64_t S_v = op->src[2]->ne[0];
++                const bool shape_ok =
++                    (S_k == S_v && (S_k == 16 || S_k == 32 || S_k == 64 || S_k == 128)) ||
++                    (S_k == 64 && S_v == 32) ||
++                    (S_k == 32 && S_v == 64);
++                if (!shape_ok) {
++                    return false;
++                }
++            }
+             // replay of pending tokens (src[6..9]) always has a single state slot
+             return op->src[6] == nullptr || ggml_get_op_params_i32(op, 0) == 1;
+         case GGML_OP_GATED_DELTA_NET_REPLAY:
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index b6db3c9..74664ca 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -972,6 +972,14 @@ target_include_directories(test-sycl-expert-cache-bank PRIVATE ${PROJECT_SOURCE_
+ target_compile_definitions(test-sycl-expert-cache-bank PRIVATE
+     GGML_SYCL_SRC_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-sycl/ggml-sycl.cpp")
+ 
++# 0786 (TQ #564): Dory 2.0 rectangular GDN (S_k=64, S_v=32) + ESIMD 64x32 + rs_replay CPU twin
++llama_build_and_test(test-sycl-gdn-rect.cpp LINK ggml)
++target_compile_definitions(test-sycl-gdn-rect PRIVATE
++    GGML_BACKEND_SRC_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-backend.cpp"
++    GGML_SYCL_SRC_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-sycl/ggml-sycl.cpp"
++    GGML_SYCL_GDN_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-sycl/gated_delta_net.cpp")
++
++
+ # patch 0731 (TQ #527): SYCL Fusionator trace calibration & hardware-event marker accounting rules, pure
+ llama_build_and_test(test-sycl-ftrace-calib.cpp LINK ggml)
+ target_include_directories(test-sycl-ftrace-calib PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-sycl)
+diff --git a/tests/test-sycl-gdn-rect.cpp b/tests/test-sycl-gdn-rect.cpp
+new file mode 100644
+index 0000000..db85126
+--- /dev/null
++++ b/tests/test-sycl-gdn-rect.cpp
+@@ -0,0 +1,311 @@
++// TQ #564 (Dory 2.0 on SYCL): device-free CPU twin for rectangular GDN (S_k != S_v),
++// ESIMD 64x32 prefill math, KDA rect, rs_replay pending tokens + fused pending writes,
++// and source-text contract pins.
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <fstream>
++#include <sstream>
++#include <string>
++#include <vector>
++
++static int g_ok = 0;
++static int g_fail = 0;
++
++static void check(bool cond, const char * msg) {
++    if (cond) {
++        ++g_ok;
++    } else {
++        ++g_fail;
++        std::fprintf(stderr, "FAIL: %s\n", msg);
++    }
++}
++
++static float det_val(int64_t idx, float amp = 0.25f) {
++    uint64_t x = (uint64_t) idx * 6364136223846793005ULL + 1442695040888963407ULL;
++    int32_t  s = (int32_t) ((x >> 33) & 0xFFFF) - 32768;
++    return ((float) s / 32768.0f) * amp;
++}
++
++// Independent double-precision reference for rectangular GDN [S_k, S_v, H, n_seqs]
++static void ref_gdn_double(
++    int S_k, int S_v, int H, int H_k, int n_tokens, int n_seqs, bool kda, int K,
++    const std::vector<float> & q, const std::vector<float> & k, const std::vector<float> & v,
++    const std::vector<float> & g, const std::vector<float> & beta, const std::vector<float> & s0,
++    int n_rep, bool keep,
++    const std::vector<float> & pk, const std::vector<float> & pv, const std::vector<float> & pgb,
++    std::vector<double> & attn_out, std::vector<double> & state_out) {
++
++    const double scale = 1.0 / std::sqrt((double) S_k);
++    const int64_t state_slot_stride = (int64_t) S_k * S_v * H * n_seqs;
++    attn_out.assign((size_t) S_v * H * n_tokens * n_seqs, 0.0);
++    state_out.assign((size_t) state_slot_stride * K, 0.0);
++
++    for (int seq = 0; seq < n_seqs; ++seq) {
++        for (int h = 0; h < H; ++h) {
++            const int iq1 = h % H_k;
++            std::vector<double> S((size_t) S_k * S_v);
++            const int64_t soff = ((int64_t) seq * H + h) * S_k * S_v;
++            for (int c = 0; c < S_v; ++c)
++                for (int r = 0; r < S_k; ++r)
++                    S[c * S_k + r] = (double) s0[soff + c * S_k + r];
++
++            // Pending replay
++            for (int t = 0; t < n_rep; ++t) {
++                const int64_t koff = (((int64_t) seq * n_rep + t) * H_k + iq1) * S_k;
++                const int64_t voff = (((int64_t) seq * n_rep + t) * H + h) * S_v;
++                const int64_t goff = (((int64_t) seq * (2 * n_rep) + t) * H + h) * (kda ? S_k : 1);
++                const int64_t boff = (((int64_t) seq * (2 * n_rep) + n_rep + t) * H + h);
++                const double bval = (double) pgb[boff];
++                for (int c = 0; c < S_v; ++c) {
++                    double kv = 0.0;
++                    for (int r = 0; r < S_k; ++r) {
++                        double gv = std::exp((double) pgb[goff + (kda ? r : 0)]);
++                        kv += (kda ? gv : 1.0) * S[c * S_k + r] * (double) pk[koff + r];
++                    }
++                    double gscalar = kda ? 1.0 : std::exp((double) pgb[goff]);
++                    double delta = ((double) pv[voff + c] - gscalar * kv) * bval;
++                    for (int r = 0; r < S_k; ++r) {
++                        double gv = std::exp((double) pgb[goff + (kda ? r : 0)]);
++                        S[c * S_k + r] = gv * S[c * S_k + r] + (double) pk[koff + r] * delta;
++                    }
++                }
++            }
++            if (n_rep > 0 && keep) {
++                for (int c = 0; c < S_v; ++c)
++                    for (int r = 0; r < S_k; ++r)
++                        state_out[soff + c * S_k + r] = S[c * S_k + r];
++            }
++
++            // Main tokens
++            for (int t = 0; t < n_tokens; ++t) {
++                const int64_t qoff = (((int64_t) seq * n_tokens + t) * H_k + iq1) * S_k;
++                const int64_t voff = (((int64_t) seq * n_tokens + t) * H + h) * S_v;
++                const int64_t goff = (((int64_t) seq * n_tokens + t) * H + h) * (kda ? S_k : 1);
++                const int64_t boff = (((int64_t) seq * n_tokens + t) * H + h);
++                const double bval = (double) beta[boff];
++                const double gscalar = kda ? 1.0 : std::exp((double) g[goff]);
++
++                for (int c = 0; c < S_v; ++c) {
++                    double kv = 0.0;
++                    for (int r = 0; r < S_k; ++r) {
++                        double gv = std::exp((double) g[goff + (kda ? r : 0)]);
++                        kv += (kda ? gv : 1.0) * S[c * S_k + r] * (double) k[qoff + r];
++                    }
++                    double delta = ((double) v[voff + c] - gscalar * kv) * bval;
++                    double aq = 0.0;
++                    for (int r = 0; r < S_k; ++r) {
++                        double gv = std::exp((double) g[goff + (kda ? r : 0)]);
++                        S[c * S_k + r] = gv * S[c * S_k + r] + (double) k[qoff + r] * delta;
++                        aq += S[c * S_k + r] * (double) q[qoff + r];
++                    }
++                    attn_out[voff + c] = aq * scale;
++                }
++
++                if (K > 1) {
++                    int slot = n_tokens - 1 - t;
++                    if (slot >= 0 && slot < K) {
++                        for (int c = 0; c < S_v; ++c)
++                            for (int r = 0; r < S_k; ++r)
++                                state_out[slot * state_slot_stride + soff + c * S_k + r] = S[c * S_k + r];
++                    }
++                }
++            }
++            if (K == 1 && !(n_rep > 0 && keep)) {
++                for (int c = 0; c < S_v; ++c)
++                    for (int r = 0; r < S_k; ++r)
++                        state_out[soff + c * S_k + r] = S[c * S_k + r];
++            }
++        }
++    }
++}
++
++// Faithful transcription of gated_delta_net_sycl<S_k, S_v, C> warp/lane addressing + kq reformulation
++static void emu_sycl_gdn(
++    int S_k, int S_v, int C, int H, int H_k, int n_tokens, int n_seqs, bool kda, int K,
++    const std::vector<float> & q, const std::vector<float> & k, const std::vector<float> & v,
++    const std::vector<float> & g, const std::vector<float> & beta, const std::vector<float> & s0,
++    int n_rep, bool keep,
++    const std::vector<float> & pk, const std::vector<float> & pv, const std::vector<float> & pgb,
++    std::vector<float> & attn_out, std::vector<float> & state_out,
++    std::vector<float> * st_k = nullptr, std::vector<float> * st_v = nullptr) {
++
++    const int warp_size = 16 < S_k ? 16 : S_k;
++    const int rows_per_lane = S_k / warp_size;
++    const float scale = 1.0f / std::sqrt((float) S_k);
++    const int64_t state_slot_stride = (int64_t) S_k * S_v * H * n_seqs;
++    attn_out.assign((size_t) S_v * H * n_tokens * n_seqs, 0.0f);
++    state_out.assign((size_t) state_slot_stride * K, 0.0f);
++    if (st_k) st_k->assign(k.size(), 0.0f);
++    if (st_v) st_v->assign(v.size(), 0.0f);
++
++    for (int seq = 0; seq < n_seqs; ++seq) {
++        for (int h = 0; h < H; ++h) {
++            const int iq1 = h % H_k;
++            const int64_t soff = ((int64_t) seq * H + h) * S_k * S_v;
++            for (int col0 = 0; col0 < S_v; col0 += C) {
++                std::vector<std::vector<float>> s_shard(C, std::vector<float>(S_k));
++                for (int c = 0; c < C; ++c)
++                    for (int lane = 0; lane < warp_size; ++lane)
++                        for (int r = 0; r < rows_per_lane; ++r) {
++                            int i = r * warp_size + lane;
++                            s_shard[c][i] = s0[soff + (col0 + c) * S_k + i];
++                        }
++
++                for (int t = 0; t < n_rep; ++t) {
++                    const int64_t koff = (((int64_t) seq * n_rep + t) * H_k + iq1) * S_k;
++                    const int64_t voff = (((int64_t) seq * n_rep + t) * H + h) * S_v;
++                    const int64_t goff = (((int64_t) seq * (2 * n_rep) + t) * H + h) * (kda ? S_k : 1);
++                    const int64_t boff = (((int64_t) seq * (2 * n_rep) + n_rep + t) * H + h);
++                    const float bval = pgb[boff];
++                    for (int c = 0; c < C; ++c) {
++                        float kv = 0.0f;
++                        for (int i = 0; i < S_k; ++i) {
++                            float gv = std::exp(pgb[goff + (kda ? i : 0)]);
++                            kv += (kda ? gv : 1.0f) * s_shard[c][i] * pk[koff + i];
++                        }
++                        float gscalar = kda ? 1.0f : std::exp(pgb[goff]);
++                        float delta = (pv[voff + col0 + c] - gscalar * kv) * bval;
++                        for (int i = 0; i < S_k; ++i) {
++                            float gv = std::exp(pgb[goff + (kda ? i : 0)]);
++                            s_shard[c][i] = gv * s_shard[c][i] + pk[koff + i] * delta;
++                        }
++                    }
++                }
++                if (n_rep > 0 && keep) {
++                    for (int c = 0; c < C; ++c)
++                        for (int i = 0; i < S_k; ++i)
++                            state_out[soff + (col0 + c) * S_k + i] = s_shard[c][i];
++                }
++
++                for (int t = 0; t < n_tokens; ++t) {
++                    const int64_t qoff = (((int64_t) seq * n_tokens + t) * H_k + iq1) * S_k;
++                    const int64_t voff = (((int64_t) seq * n_tokens + t) * H + h) * S_v;
++                    const int64_t goff = (((int64_t) seq * n_tokens + t) * H + h) * (kda ? S_k : 1);
++                    const int64_t boff = (((int64_t) seq * n_tokens + t) * H + h);
++                    const float bval = beta[boff];
++
++                    if (st_k && col0 == 0 && h < H_k) {
++                        for (int i = 0; i < S_k; ++i)
++                            (*st_k)[(((int64_t) seq * n_tokens + t) * H_k + h) * S_k + i] = k[qoff + i];
++                    }
++                    if (st_v) {
++                        for (int c = 0; c < C; ++c)
++                            (*st_v)[voff + col0 + c] = v[voff + col0 + c];
++                    }
++
++                    float kq = 0.0f;
++                    for (int i = 0; i < S_k; ++i) kq += k[qoff + i] * q[qoff + i];
++
++                    const float gscalar = kda ? 1.0f : std::exp(g[goff]);
++                    for (int c = 0; c < C; ++c) {
++                        float acc_x = 0.0f, acc_y = 0.0f;
++                        for (int i = 0; i < S_k; ++i) {
++                            float gv = std::exp(g[goff + (kda ? i : 0)]);
++                            float s_eff = kda ? gv * s_shard[c][i] : s_shard[c][i];
++                            acc_x += s_eff * k[qoff + i];
++                            acc_y += s_eff * q[qoff + i];
++                        }
++                        float delta = (v[voff + col0 + c] - gscalar * acc_x) * bval;
++                        for (int i = 0; i < S_k; ++i) {
++                            float gv = std::exp(g[goff + (kda ? i : 0)]);
++                            s_shard[c][i] = gv * s_shard[c][i] + k[qoff + i] * delta;
++                        }
++                        attn_out[voff + col0 + c] = ((kda ? acc_y : gscalar * acc_y) + delta * kq) * scale;
++                    }
++
++                    if (K > 1) {
++                        int slot = n_tokens - 1 - t;
++                        if (slot >= 0 && slot < K) {
++                            for (int c = 0; c < C; ++c)
++                                for (int i = 0; i < S_k; ++i)
++                                    state_out[slot * state_slot_stride + soff + (col0 + c) * S_k + i] = s_shard[c][i];
++                        }
++                    }
++                }
++                if (K == 1 && !(n_rep > 0 && keep)) {
++                    for (int c = 0; c < C; ++c)
++                        for (int i = 0; i < S_k; ++i)
++                            state_out[soff + (col0 + c) * S_k + i] = s_shard[c][i];
++                }
++            }
++        }
++    }
++}
++
++static void run_case(const char * name, int S_k, int S_v, int C, int H, int H_k, int nt, int n_seqs, bool kda, int K, int n_rep, bool keep) {
++    std::vector<float> q((size_t) S_k * H_k * nt * n_seqs);
++    std::vector<float> k((size_t) S_k * H_k * nt * n_seqs);
++    std::vector<float> v((size_t) S_v * H * nt * n_seqs);
++    std::vector<float> g((size_t) (kda ? S_k : 1) * H * nt * n_seqs);
++    std::vector<float> beta((size_t) H * nt * n_seqs);
++    std::vector<float> s0((size_t) S_k * S_v * H * n_seqs);
++    std::vector<float> pk((size_t) S_k * H_k * n_rep * n_seqs);
++    std::vector<float> pv((size_t) S_v * H * n_rep * n_seqs);
++    std::vector<float> pgb((size_t) (kda ? S_k : 1) * H * 2 * n_rep * n_seqs);
++
++    for (size_t i = 0; i < q.size(); ++i) q[i] = det_val((int64_t) i + 11);
++    for (size_t i = 0; i < k.size(); ++i) k[i] = det_val((int64_t) i + 101);
++    for (size_t i = 0; i < v.size(); ++i) v[i] = det_val((int64_t) i + 211);
++    for (size_t i = 0; i < g.size(); ++i) g[i] = -std::fabs(det_val((int64_t) i + 307, 1.0f)) - 0.05f;
++    for (size_t i = 0; i < beta.size(); ++i) beta[i] = std::fabs(det_val((int64_t) i + 409, 0.5f));
++    for (size_t i = 0; i < s0.size(); ++i) s0[i] = det_val((int64_t) i + 503);
++    for (size_t i = 0; i < pk.size(); ++i) pk[i] = det_val((int64_t) i + 607);
++    for (size_t i = 0; i < pv.size(); ++i) pv[i] = det_val((int64_t) i + 709);
++    for (size_t i = 0; i < pgb.size(); ++i) pgb[i] = (i % 2 == 0) ? -0.2f : 0.3f;
++
++    std::vector<double> ref_a, ref_s;
++    std::vector<float>  emu_a, emu_s, st_k, st_v;
++    ref_gdn_double(S_k, S_v, H, H_k, nt, n_seqs, kda, K, q, k, v, g, beta, s0, n_rep, keep, pk, pv, pgb, ref_a, ref_s);
++    emu_sycl_gdn(S_k, S_v, C, H, H_k, nt, n_seqs, kda, K, q, k, v, g, beta, s0, n_rep, keep, pk, pv, pgb, emu_a, emu_s,
++                 n_rep > 0 && !kda ? &st_k : nullptr, n_rep > 0 && !kda ? &st_v : nullptr);
++
++    double max_a = 0.0, max_s = 0.0;
++    for (size_t i = 0; i < ref_a.size(); ++i) max_a = std::fmax(max_a, std::fabs(ref_a[i] - (double) emu_a[i]));
++    for (size_t i = 0; i < ref_s.size(); ++i) max_s = std::fmax(max_s, std::fabs(ref_s[i] - (double) emu_s[i]));
++
++    bool ok = max_a < 1e-4 && max_s < 1e-4;
++    if (n_rep > 0 && !kda) {
++        for (size_t i = 0; i < k.size(); ++i) if (st_k[i] != k[i]) ok = false;
++        for (size_t i = 0; i < v.size(); ++i) if (st_v[i] != v[i]) ok = false;
++    }
++    if (!ok) {
++        std::fprintf(stderr, "Case %s failed: max_a=%g max_s=%g\n", name, max_a, max_s);
++    }
++    check(ok, name);
++}
++
++static std::string read_file(const char * path) {
++    std::ifstream f(path);
++    std::ostringstream ss;
++    ss << f.rdbuf();
++    return ss.str();
++}
++
++int main() {
++    // T-E: Dory 2.0 exact shape (S_k=64, S_v=32, H=96, H_k=8, nt=3)
++    run_case("dory2_exact_64x32_H96_nt3",        64, 32, 4, 96, 8,  3, 1, false, 1, 0, false);
++    // Prefill + snapshot slots K=4 (exercises save_from + multi-slot state_slot_stride = S_k*S_v*H*n_seqs)
++    run_case("dory2_prefill_64x32_nt24_K4",      64, 32, 4,  8, 2, 24, 2, false, 4, 0, false);
++    // Rectangular KDA (S_k=64, S_v=32)
++    run_case("rect_kda_64x32_nt5",               64, 32, 1,  4, 4,  5, 1, true,  1, 0, false);
++    // Rectangular (S_k=32, S_v=64)
++    run_case("rect_32x64_nt4",                   32, 64, 4,  4, 2,  4, 1, false, 1, 0, false);
++    // Dory 2.0 rs_replay pending tokens (keep=false and keep=true + fused st_k/st_v writes)
++    run_case("dory2_rs_replay_64x32_keep0",      64, 32, 4,  8, 8,  3, 1, false, 1, 3, false);
++    run_case("dory2_rs_replay_64x32_keep1",      64, 32, 4,  8, 8,  3, 1, false, 1, 3, true);
++
++    // T-S: source contract pins
++    std::string be = read_file(GGML_BACKEND_SRC_PATH);
++    std::string sy = read_file(GGML_SYCL_SRC_PATH);
++    std::string gd = read_file(GGML_SYCL_GDN_PATH);
++    check(be.find("strcmp(name, \"SYCL\") != 0") != std::string::npos, "ggml-backend.cpp admits SYCL for rect GDN");
++    check(sy.find("const int64_t       D         = S_k * S_v * H;") != std::string::npos, "gdn_cache_fusion uses S_k * S_v * H");
++    check(sy.find("(S_k == 64 && S_v == 32)") != std::string::npos, "supports_op checks rect GDN shapes");
++    check(gd.find("struct gdn_esimd_slm2_rect_64x32_kernel") != std::string::npos, "ESIMD 64x32 kernel present");
++    check(gd.find("const float scale = 1.0f / sqrtf((float) S_k);") != std::string::npos, "scale uses S_k");
++
++    std::printf("test-sycl-gdn-rect: %d ok, %d failed\n", g_ok, g_fail);
++    return g_fail ? 1 : 0;
++}

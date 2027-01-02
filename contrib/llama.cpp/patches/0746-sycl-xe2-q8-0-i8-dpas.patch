@@ -1,0 +1,537 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Wed, 30 Dec 2026 16:00:00 +0100
+Subject: [PATCH] sycl: 0746 - Xe2 INT8 DPAS dense Q8_0 ESIMD GEMM (reordered weights)
+
+Add an Xe2-only ESIMD INT8 DPAS (s8 x s8 -> int32) dense Q8_0 prefill GEMM in
+ggml/src/ggml-sycl/dense-gemm-q8-0-i8-xe2.cpp, on the 0704 tile (one ESIMD
+thread owns 16 weight rows x 32 tokens; the activations stay row-major int8
+and are the DPAS A operand, the 16 weight rows the VNNI-4 B operand):
+
+- Q8_0 is the simplest format on this tile: one 32-value block with one f16
+  scale and no minimum, the 32 codes signed int8 in k order. A block is one
+  DPAS repeat depth, its int32 product is converted once and scaled by
+  (d * dx) in f32; 0704's per-256 int16 scale accumulation and its FP16
+  constant-term DPAS are not needed. The codes reach -127..127 against
+  activations of -127..127, so one 32-term product reaches 516,128 and the
+  int32 accumulator is used directly.
+- The activations are q8_1-quantized per 32-value block in registers (one
+  scale a block, code = round(x / d) clamped to [-127, 127]) into a row-major
+  [Npad][K] int8 surface and [K/32][Npad] f32 scales; no FP16 weight staging.
+- The reorder (SoA) weight layout only: the qs stream is [row][K] bytes and is
+  read with one transposed 2D block load per block and row group; d is one f16
+  scale a block. The canonical block_q8_0 layout (qs at 2 mod 4 in a 34-byte
+  block) is declined: measured on B60 its shifted dword gather is 1.01-1.31x
+  the FP16 oneDNN dequant GEMM, while the reorder layout is 1.70-1.74x it.
+- Two token tile widths, picked by N: 32 tokens (0704's tile) below N = 512,
+  64 tokens (two 32-row activation block loads; halves the weight re-read per
+  token tile) from N = 512.
+- Controlled by GGML_SYCL_DENSE_Q8_0_I8_DPAS (default 1),
+  GGML_SYCL_DENSE_Q8_0_I8_MAX_COLS (default 1024) and
+  GGML_SYCL_DENSE_Q8_0_I8_MIN_WEIGHTS (default 4M values); tags ggml-ftrace as
+  sycl_mm_dense_q8_0_i8_dpas. The dispatch gate mirrors 0704/0745: a dense
+  product, N > MMVQ_MAX_BATCH_SIZE, f32 activations and destination,
+  contiguous operands, the reorder layout, and the Xe2 INT8 XMX combination on
+  the device; anything else falls back to the existing path.
+- tests/test-backend-ops.cpp: q8_0 joins the reorder-then-big-batch cases (a
+  small-batch mul_mat installs the reorder, the wide one reads it), plus one
+  case wide enough for the arm's gate (n=256, m=16384) so the reordered path
+  is covered at the shipped defaults.
+
+Measured on Arc Pro B60 (8086:e211, measured-here 2026-12-30):
+- test-backend-ops MUL_MAT type_a=q8_0: 326/328, the two pre-existing big=1
+  NaNs (the FP16 oneDNN overflow) and no new FAIL; the same count with the arm
+  off. ADD type=q8_0 (the reorder-then-big-batch cases): 3/3 OK.
+- test-backend-ops perf MUL_MAT type_a=q8_0 times canonical weights (the
+  battery does not install the reorder): the arm is 1.01-1.31x slower there,
+  so the dispatch admits reordered weights only. On the reordered (SoA)
+  weights the served Fusionator trace shows M=3072 K=2304 N=1024 at
+  9.19 -> 5.39 ms (1.70x) and M=2304 K=3072 N=1024 at 4.41 -> 2.53 ms (1.74x),
+  144 launches per 1024-row prefill graph.
+- Inkling-2-Mini served prefill (262144 ctx, q8_0:q4_0 KV, ub1024): the q8_0
+  dense MUL_MAT is 2.2 % of a 1024-row prefill graph (34 ms of 1524 ms); 92.4 %
+  is the f32 relative-position-bias matmul. End to end the arm is neutral today:
+  on-vs-off is inside the run-to-run spread on all five served metrics
+  (pp693/pp4k/pp32k, tg d0/tg32k). The shipping rationale is the kernel-level
+  1.70x/1.74x on the two weights above the 4M gate and keeping q8_0-dense
+  models on the DPAS path.
+- KL gate (llama-perplexity -c 4096 -b 512 --chunks 4, q8_0:q4_0 KV, CPU f32
+  reference, the final build): candidate mean KL 0.0103 against the twin 0.0103
+  (twin runs read 0.0105 / 0.0100, the tool's spread 0.0004), +0.0001 nats,
+  argmax +0.0017 (0.9695 -> 0.9712); inside the bar.
+
+Co-Authored-By: DeepSeek V4.1 Flash <noreply@example.invalid>
+---
+diff --git a/ggml/src/ggml-sycl/common.hpp b/ggml/src/ggml-sycl/common.hpp
+index a4a9933..68ffef4 100644
+--- a/ggml/src/ggml-sycl/common.hpp
++++ b/ggml/src/ggml-sycl/common.hpp
+@@ -85,6 +85,9 @@ extern int g_ggml_sycl_dense_iq4nl_i8_dpas;
+ extern int g_ggml_sycl_dense_iq4nl_i8_max_cols;
+ extern int64_t g_ggml_sycl_dense_iq4nl_i8_min_weights;
+ extern int g_ggml_sycl_mmid_iq4nl_i8_dpas;
++extern int g_ggml_sycl_dense_q8_0_i8_dpas;
++extern int g_ggml_sycl_dense_q8_0_i8_max_cols;
++extern int64_t g_ggml_sycl_dense_q8_0_i8_min_weights;
+ 
+ // ARC-LAB 0705: record a backend downgrade (logged once per distinct key, counted for /props).
+ void ggml_sycl_downgrade(const char * fmt, ...) GGML_ATTRIBUTE_FORMAT(1, 2);
+diff --git a/ggml/src/ggml-sycl/dense-gemm-i8.hpp b/ggml/src/ggml-sycl/dense-gemm-i8.hpp
+index 72a24b9..cb33fcb 100644
+--- a/ggml/src/ggml-sycl/dense-gemm-i8.hpp
++++ b/ggml/src/ggml-sycl/dense-gemm-i8.hpp
+@@ -47,4 +47,14 @@ bool ggml_sycl_grouped_gemm_iq4nl_i8_xe2_supported(ggml_type src0_type, int64_t
+                                                    size_t expert_stride, int64_t src1_ne1, int64_t dst_ne1,
+                                                    dpct::queue_ptr stream);
+ 
++// Dense Xe2 INT8 DPAS (s8 x s8 -> int32) ESIMD GEMM for Q8_0, on the same tile as the Q4_K kernel above:
++// 16 weight rows x TMM tokens (32, or 64 from N >= 512), the activations q8_1-quantized per 32-value
++// block, the 16 rows' 32 int8 codes as the VNNI-4 B operand, each block's int32 product scaled by
++// (d * dx) in f32. The reorder (SoA) weight layout only (the dispatch admits reordered weights; the
++// canonical layout measures slower than the existing path). Returns false when the device, layout, or
++// shape is not covered so callers fall back.
++bool ggml_sycl_dense_gemm_q8_0_i8_xe2(ggml_type src0_type, const void * src0, const float * src1,
++                                      float * dst, int64_t M, int64_t N, int64_t K, bool reordered,
++                                      ggml_sycl_pool & pool, dpct::queue_ptr stream);
++
+ #endif // GGML_SYCL_DENSE_GEMM_I8_HPP
+diff --git a/ggml/src/ggml-sycl/dense-gemm-q8-0-i8-xe2.cpp b/ggml/src/ggml-sycl/dense-gemm-q8-0-i8-xe2.cpp
+new file mode 100644
+index 0000000..d9d22e6
+--- /dev/null
++++ b/ggml/src/ggml-sycl/dense-gemm-q8-0-i8-xe2.cpp
+@@ -0,0 +1,350 @@
++#include "dense-gemm-i8.hpp"
++
++#include "fused-gemm-esimd.hpp"
++#include "grouped-gemm-core.hpp"
++
++#include <sycl/ext/intel/esimd.hpp>
++#include <sycl/ext/intel/esimd/xmx/dpas.hpp>
++#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
++
++#include <algorithm>
++#include <climits>
++#include <cstdint>
++#include <mutex>
++#include <unordered_map>
++
++// Q8_0 on the Xe2 INT8 DPAS of 0704 (dense-gemm-i8-xe2.cpp), dense MUL_MAT, reordered (SoA) weights.
++//
++// The 0704 tile is kept: one ESIMD thread owns 16 weight rows x 32 tokens, the activations stay row-major
++// int8 [N][K] and are the DPAS A operand ([8 tokens][32 k] a repeat), the 16 weight rows are the B operand
++// (VNNI-4, [8 k groups][16 rows] a repeat). Q8_0 is the simplest of the formats on this tile:
++//
++//   - one 32-value block with one f16 scale and no minimum (like IQ4_NL): each block is one DPAS repeat
++//     depth, its int32 product is converted once and scaled by (d * dx) in f32. 0704's per-256 int16
++//     scale accumulation and its FP16 constant-term DPAS are not needed.
++//   - the 32 codes of a block are signed int8 already, in k order: they go straight into the B operand as
++//     8 dwords, no codebook and no nibble decode.
++//   - the codes reach -127..127 against activations of -127..127, so one 32-term product reaches
++//     32 * 127 * 127 = 516,128: the int32 accumulator is used directly.
++//
++// The weight layout is the reorder (SoA) one: [qs][d] streams, qs row-major [M][K] bytes and d one f16
++// scale a 32-value block. It is read with one transposed 2D block load per block and row group. The
++// canonical block_q8_0 [d 2][qs 32] (34 bytes, qs at 2 mod 4) is not covered: measured on B60 the
++// canonical form's shifted dword gather is 1.01-1.31x the FP16 oneDNN dequant GEMM, while the reorder
++// form is 1.70-1.74x it, so the dispatch admits the reordered weights only.
++
++#if defined(GGML_SYCL_SUPPORT_XMX) && (!defined(GGML_SYCL_XMX_AOT_SG) || GGML_SYCL_XMX_AOT_SG == 16)
++
++namespace {
++
++namespace syclexp = sycl::ext::oneapi::experimental;
++
++constexpr int Q8_NW  = 16;       // Xe2 DPAS width: 16 weight rows per thread
++constexpr int Q8_RC  = 8;        // 8 tokens per DPAS repeat
++constexpr int Q8_WG  = 16;       // 16 threads (256 weight rows) per work-group sharing L1 activations
++constexpr int Q8_QK  = QK8_0;    // 32 values a block, one DPAS repeat depth
++constexpr int Q8_BLK = (int) sizeof(block_q8_0);  // 34 bytes
++
++static bool device_supports_xe2_i8_dpas(dpct::queue_ptr stream) {
++    static std::mutex                             mtx;
++    static std::unordered_map<sycl::device, bool> cache;
++    const sycl::device dev = stream->get_device();
++    std::lock_guard<std::mutex> lock(mtx);
++    auto it = cache.find(dev);
++    if (it != cache.end()) {
++        return it->second;
++    }
++    bool ok = false;
++    try {
++        const auto combs = dev.get_info<syclexp::info::device::matrix_combinations>();
++        for (const auto & c : combs) {
++            const bool m_ok = (c.max_msize >= 8 || c.msize == 8);
++            const bool n_ok = (c.max_nsize >= 16 || c.nsize == 16);
++            const bool k_ok = (c.max_ksize >= 32 || c.ksize == 32);
++            const bool a_ok = (c.atype == syclexp::matrix::matrix_type::uint8 || c.atype == syclexp::matrix::matrix_type::sint8);
++            const bool b_ok = (c.btype == syclexp::matrix::matrix_type::sint8 || c.btype == syclexp::matrix::matrix_type::uint8);
++            if (m_ok && n_ok && k_ok && a_ok && b_ok) {
++                ok = true;
++                break;
++            }
++        }
++        GGML_LOG_INFO("dense_gemm_q8_0_i8_xe2: Xe2 INT8 DPAS supported=%d (combinations=%zu)\n", (int) ok, combs.size());
++    } catch (...) {
++        ok = false;
++    }
++    cache[dev] = ok;
++    return ok;
++}
++
++// Activation quantizer on q8_1's grid (ggml quantize_row_q8_1_ref): one scale a 32-value block, code =
++// round(x / d) clamped to [-127, 127]. The surface is row-major [Npad][K] int8 (the DPAS A operand, a
++// zero-transpose coalesced write) and [K/32][Npad] f32 scales, so a token tile's scales of one block are
++// contiguous. Column c is src1 row c (c < N), the padded columns read row 0 and are never stored.
++static void quant_i8_32(const char * src1, int8_t * xq, float * xd, int N, int Npad, int K,
++                        dpct::queue_ptr stream) {
++    const int        nb       = K / Q8_QK;
++    const size_t     total_sg = (size_t) Npad * nb;
++    constexpr size_t sg_per_wg = 16;
++    constexpr size_t wg_size   = sg_per_wg * 16;
++    const size_t     n_wg      = (total_sg + sg_per_wg - 1) / sg_per_wg;
++
++    stream->parallel_for(
++        sycl::nd_range<1>(sycl::range<1>(n_wg * wg_size), sycl::range<1>(wg_size)),
++        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
++            auto         sg    = it.get_sub_group();
++            const int    lane  = (int) sg.get_local_linear_id();
++            const size_t sg_id = (size_t) it.get_group(0) * sg.get_group_linear_range() + sg.get_group_linear_id();
++            if (sg_id >= total_sg) {
++                return;
++            }
++            const int col = (int) (sg_id / nb);
++            const int ib  = (int) (sg_id - (size_t) col * nb);
++
++            const float * base = (const float *) src1 + (size_t) (col < N ? col : 0) * K + (size_t) ib * Q8_QK;
++
++            // 16 lanes a 32-value block, two floats a lane
++            const float * p    = base + lane * 2;
++            const float   v0   = p[0];
++            const float   v1   = p[1];
++            float         amax = sycl::fmax(sycl::fabs(v0), sycl::fabs(v1));
++            amax = sycl::reduce_over_group(sg, amax, sycl::maximum<float>());
++
++            const float d     = amax / 127.0f;
++            const float inv_d = amax > 0.0f ? 127.0f / amax : 0.0f;
++            auto qint = [&](float x) -> int {
++                const int q = (int) sycl::rint(x * inv_d);
++                return q < -127 ? -127 : (q > 127 ? 127 : q);
++            };
++
++            int8_t * xq_row = xq + (size_t) col * K + (size_t) ib * Q8_QK;
++            xq_row[2 * lane]     = (int8_t) qint(v0);
++            xq_row[2 * lane + 1] = (int8_t) qint(v1);
++            if (lane == 0) {
++                xd[(size_t) ib * Npad + col] = d;
++            }
++        });
++}
++
++// 16 weight rows x TMM activation rows of one weight matrix, over the whole K, on the reorder (SoA) weights.
++// TMM: the tokens of one thread / work-group tile. 32 is 0704's tile; 64 halves the weight re-read per
++// token tile and wins once N is wide enough to fill the device (measured on B60: at N >= 512 the wider
++// tile is 0.92-1.10x the 32-token one, at N <= 16 the 32-token one is 1.3x the wider one).
++template <int TMM>
++struct dense_gemm_q8_0_i8_xe2_kernel {
++    using HW = ggml_sycl_xmx::xe2;
++    static constexpr int TMM_ = TMM;
++    static constexpr int NGM_ = TMM / Q8_RC;  // groups of 8 tokens
++    using L  = ggml_sycl_layout<block_q8_0>;
++    static constexpr grouped_gemm_esimd::field QS = grouped_gemm_esimd::field_of<block_q8_0, L::QS>();
++    static constexpr grouped_gemm_esimd::field D  = grouped_gemm_esimd::field_of<block_q8_0, L::D>();
++
++    const char *     weights;
++    const uint32_t * xq;
++    const float *    xd;
++    float *          dst;   // [N][M] f32
++    int              M;
++    int              N;     // activation rows of the surface
++    int              Npad;  // surface columns, a multiple of TMM
++    int              K;
++
++    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
++        run(it);
++    }
++
++    // The 16 rows' 8 qs dwords of block ib as [dword][row], the order the VNNI-4 B operand wants:
++    // dword j holds the codes of k = 4j .. 4j + 3. The reorder qs stream is [row][K] bytes, so one
++    // transposed 2D block load returns it already transposed.
++    ESIMD_INLINE sycl::ext::intel::esimd::simd<uint32_t, 8 * Q8_NW> load_qs(
++        const uint32_t * qs_soa, int ib, int r0) const {
++        using namespace sycl::ext::intel::esimd;
++        namespace xmx = ggml_sycl_xmx::esimd;
++        const unsigned pitch = (unsigned) K;
++        return xmx::load_2d<HW, uint32_t, 8, Q8_NW, 1, /*Transposed=*/true>(
++            qs_soa, pitch - 1, (unsigned) M - 1, pitch - 1, ib * 8, r0);
++    }
++
++    // the activation tile of TMM tokens as [row][8 dwords]: the 2D block load caps at 32 rows, so a wider
++    // tile is loaded as TMM / 32 blocks
++    ESIMD_INLINE sycl::ext::intel::esimd::simd<uint32_t, TMM * 8> load_a(
++        const uint32_t * xq, unsigned xq_pitch, int Npad, int kq, int t0) const {
++        using namespace sycl::ext::intel::esimd;
++        namespace xmx = ggml_sycl_xmx::esimd;
++        constexpr int B = TMM <= 32 ? TMM : 32;
++        constexpr int NB = TMM / B;
++        simd<uint32_t, TMM * 8> a;
++        auto one = [&](auto cc) SYCL_ESIMD_FUNCTION {
++            constexpr int c = decltype(cc)::value;
++            a.template select<B * 8, 1>(c * B * 8) =
++                xmx::load_2d<HW, uint32_t, 8, B>(xq, xq_pitch - 1, (unsigned) Npad - 1, xq_pitch - 1, kq, t0 + c * B);
++        };
++        grouped_gemm_esimd::static_for<0, NB>::run(one);
++        return a;
++    }
++
++    // wg_m: the weight row block of the work-group (dim 0), tile: its token tile (dim 1), as 0704
++    ESIMD_INLINE void run(sycl::nd_item<2> it) const {
++        using namespace sycl::ext::intel::esimd;
++        namespace xmx = ggml_sycl_xmx::esimd;
++
++        const int sg      = (int) it.get_local_id(1);
++        const int t0      = (int) it.get_group(1) * TMM;
++        const int r0      = ((int) it.get_group(0) * Q8_WG + sg) * Q8_NW;
++        const bool active = r0 < M;
++        const int r0_safe = active ? r0 : (M - Q8_NW);
++
++        const int nb      = K / Q8_QK;
++        const int nblocks = M * nb;
++        const uint32_t * qs_soa = (const uint32_t *) (weights + (size_t) nblocks * QS.pre);
++        const grouped_gemm_esimd::slice<Q8_NW, HW> sl = {
++            (const uint8_t *) weights, M, nb, nblocks, r0_safe, /*aos=*/false, Q8_BLK
++        };
++
++        const unsigned xq_pitch = (unsigned) K;
++
++        simd<float, Q8_RC * Q8_NW> acc[NGM_];
++#pragma unroll
++        for (int g = 0; g < NGM_; ++g) {
++            acc[g] = 0.0f;
++        }
++
++        simd<uint32_t, TMM * 8> acur = load_a(xq, xq_pitch, Npad, 0, t0);
++        simd<uint32_t, 8 * Q8_NW> qn = load_qs(qs_soa, 0, r0_safe);
++
++        for (int ib = 0; ib < nb; ++ib) {
++            const int kn = (ib + 1 < nb) ? (ib + 1) : (nb - 1);
++            simd<uint32_t, 8 * Q8_NW> qw = qn;
++            qn = load_qs(qs_soa, kn, r0_safe);
++
++            // the block's f16 scale of each of the 16 rows
++            simd<uint16_t, Q8_NW> dh = sl.u16(D, ib, 0);
++            const simd<float, Q8_NW> d = simd<sycl::half, Q8_NW>(dh.template bit_cast_view<sycl::half>());
++
++            // the tile's per-32 scales, [K/32][Npad] as the quantizer wrote them: TMM contiguous floats
++            const simd<float, TMM> xvall = block_load<float, TMM>(xd + (size_t) ib * Npad + t0);
++
++            // the 16 rows x 32 codes as int8 in the VNNI-4 order of B: dword j holds k = 4j..4j+3
++            const simd<int8_t, 32 * Q8_NW> b_s8 = qw.template bit_cast_view<int8_t>();
++
++            simd<int32_t, Q8_RC * Q8_NW> ir[NGM_];
++#pragma unroll
++            for (int u = 0; u < NGM_; ++u) {
++                const simd<int8_t, Q8_RC * 32> a_s8 =
++                    acur.template select<Q8_RC * 8, 1>(u * Q8_RC * 8).template bit_cast_view<int8_t>();
++                ir[u] = xmx::dpas<8, Q8_RC, int32_t>(b_s8, a_s8);
++            }
++#pragma unroll
++            for (int u = 0; u < NGM_; ++u) {
++#pragma unroll
++                for (int rr = 0; rr < Q8_RC; ++rr) {
++                    const simd<float, Q8_NW> fai = simd<float, Q8_NW>(ir[u].template select<Q8_NW, 1>(rr * Q8_NW));
++                    const float               xvr = xvall[u * Q8_RC + rr];
++                    const simd<float, Q8_NW>  dxv = d * xvr;  // the block's (weight row scale x token scale)
++                    acc[u].template select<Q8_NW, 1>(rr * Q8_NW) += fai * dxv;
++                }
++            }
++
++            // the next block's activations, issued while this block's DPAS runs
++            acur = load_a(xq, xq_pitch, Npad, kn * 8, t0);
++        }
++
++        if (!active) {
++            return;
++        }
++
++        // Contiguous 64-byte row-major-in-M stores: dst[tok * M + r0 .. r0+15]
++#pragma unroll
++        for (int g = 0; g < NGM_; ++g) {
++#pragma unroll
++            for (int rr = 0; rr < Q8_RC; ++rr) {
++                const int tok = t0 + Q8_RC * g + rr;
++                if (tok < N) {
++                    block_store<float, Q8_NW>(
++                        dst + (size_t) tok * M + r0, acc[g].template select<Q8_NW, 1>(rr * Q8_NW),
++                        element_aligned_tag{});
++                }
++            }
++        }
++    }
++
++    auto get(syclexp::properties_tag) const {
++        return syclexp::properties{ sycl::ext::intel::experimental::grf_size<256> };
++    }
++};
++
++// shape and layout gate: the reorder (SoA) layout only, as the dispatch admits
++static bool q8_0_i8_shape_ok(int64_t M, int64_t K) {
++    if (M <= 0 || K < Q8_QK || K % Q8_QK != 0 || M % Q8_NW != 0) {
++        return false;
++    }
++    // the transposed 2D load wants a 64-byte aligned surface and a pitch of whole 16-byte blocks
++    if (K < 64 || K % 16 != 0) {
++        return false;
++    }
++    return true;
++}
++
++// the activation surface and its scales, then the launch
++static bool run_q8_0_i8(const char * weights, const float * src1, float * dst, int M, int N, int K,
++                        ggml_sycl_pool & pool, dpct::queue_ptr stream) {
++    if (!q8_0_i8_shape_ok(M, K)) {
++        return false;
++    }
++    if ((uintptr_t) weights % 64 != 0) {
++        return false;
++    }
++    // the wider tile wins once N fills the device (measured: N >= 512), the 32-token one below
++    const bool wide = N >= 512;
++    const int  tmm  = wide ? 64 : 32;
++    const int64_t n_tiles = (N + tmm - 1) / tmm;
++    if (N > INT_MAX / K || n_tiles > INT_MAX / tmm || n_tiles * tmm > INT_MAX / K) {
++        return false;
++    }
++    const int Npad = (int) (n_tiles * tmm);
++
++    ggml_sycl_pool_alloc<int8_t> xq(pool, (size_t) Npad * K);
++    ggml_sycl_pool_alloc<float>  xd(pool, (size_t) (K / Q8_QK) * Npad);
++    if (((uintptr_t) xq.get() % 64) != 0 || ((uintptr_t) xd.get() % 64) != 0) {
++        return false;
++    }
++
++    quant_i8_32((const char *) src1, xq.get(), xd.get(), N, Npad, K, stream);
++
++    const size_t n_wg_m = (size_t) ((M + Q8_WG * Q8_NW - 1) / (Q8_WG * Q8_NW));
++    const sycl::nd_range<2> range(sycl::range<2>(n_wg_m, (size_t) n_tiles * Q8_WG), sycl::range<2>(1, Q8_WG));
++
++    if (wide) {
++        stream->parallel_for(range, dense_gemm_q8_0_i8_xe2_kernel<64>{
++                                      weights, (const uint32_t *) xq.get(), xd.get(), dst, M, N, Npad, K });
++    } else {
++        stream->parallel_for(range, dense_gemm_q8_0_i8_xe2_kernel<32>{
++                                      weights, (const uint32_t *) xq.get(), xd.get(), dst, M, N, Npad, K });
++    }
++    return true;
++}
++
++}  // namespace
++
++bool ggml_sycl_dense_gemm_q8_0_i8_xe2(ggml_type src0_type, const void * src0, const float * src1,
++                                      float * dst, int64_t M, int64_t N, int64_t K, bool reordered,
++                                      ggml_sycl_pool & pool, dpct::queue_ptr stream) {
++    if (src0_type != GGML_TYPE_Q8_0 || !reordered ||
++        g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 ||
++        !ggml_sycl_grouped_gemm_esimd_enabled() ||
++        !device_supports_xe2_i8_dpas(stream)) {
++        return false;
++    }
++    if (M <= 0 || N <= 0 || K <= 0 || M > INT_MAX || N > INT_MAX || K > INT_MAX) {
++        return false;
++    }
++    return run_q8_0_i8((const char *) src0, src1, dst, (int) M, (int) N, (int) K, pool, stream);
++}
++
++#else
++
++bool ggml_sycl_dense_gemm_q8_0_i8_xe2(ggml_type, const void *, const float *, float *,
++                                      int64_t, int64_t, int64_t, bool,
++                                      ggml_sycl_pool &, dpct::queue_ptr) {
++    return false;
++}
++
++#endif
+diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
+index d17987e..88faf24 100644
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -177,6 +177,10 @@ int g_ggml_sycl_dense_iq4nl_i8_dpas = 0;
+ int g_ggml_sycl_dense_iq4nl_i8_max_cols = 1024;
+ int64_t g_ggml_sycl_dense_iq4nl_i8_min_weights = 4 * 1024 * 1024;
+ int g_ggml_sycl_mmid_iq4nl_i8_dpas = 1;
++// 0746: the dense Q8_0 INT8 DPAS arm, gated like the Q4_K one (0704)
++int g_ggml_sycl_dense_q8_0_i8_dpas = 1;
++int g_ggml_sycl_dense_q8_0_i8_max_cols = 1024;
++int64_t g_ggml_sycl_dense_q8_0_i8_min_weights = 4 * 1024 * 1024;
+ int g_ggml_sycl_mmvq_wide = 1;
+ int g_ggml_sycl_enable_xmx_esimd = 1;
+ int g_ggml_sycl_xmx_max_cols = GGML_SYCL_XMX_MAX_COLS_DEFAULT;
+@@ -528,6 +532,9 @@ static void ggml_check_sycl() try {
+         g_ggml_sycl_mmid_iq4nl_i8_dpas = ggml_sycl_get_env("GGML_SYCL_MMID_IQ4NL_I8_DPAS", 1);
+         g_ggml_sycl_dense_iq4nl_i8_max_cols = ggml_sycl_get_env("GGML_SYCL_DENSE_IQ4NL_I8_MAX_COLS", 1024);
+         g_ggml_sycl_dense_iq4nl_i8_min_weights = ggml_sycl_get_env("GGML_SYCL_DENSE_IQ4NL_I8_MIN_WEIGHTS", 4 * 1024 * 1024);
++        g_ggml_sycl_dense_q8_0_i8_dpas = ggml_sycl_get_env("GGML_SYCL_DENSE_Q8_0_I8_DPAS", 1);
++        g_ggml_sycl_dense_q8_0_i8_max_cols = ggml_sycl_get_env("GGML_SYCL_DENSE_Q8_0_I8_MAX_COLS", 1024);
++        g_ggml_sycl_dense_q8_0_i8_min_weights = ggml_sycl_get_env("GGML_SYCL_DENSE_Q8_0_I8_MIN_WEIGHTS", 4 * 1024 * 1024);
+         g_ggml_sycl_mmvq_wide = ggml_sycl_get_env("GGML_SYCL_MMVQ_WIDE", 1);
+         g_ggml_sycl_enable_xmx_esimd = ggml_sycl_get_env("GGML_SYCL_ENABLE_XMX_ESIMD", 1);
+         g_ggml_sycl_xmx_max_cols = std::max(0, ggml_sycl_get_env("GGML_SYCL_XMX_MAX_COLS", GGML_SYCL_XMX_MAX_COLS_DEFAULT));
+@@ -691,6 +698,9 @@ static void ggml_check_sycl() try {
+                       g_ggml_sycl_dense_iq4nl_i8_dpas, g_ggml_sycl_dense_iq4nl_i8_max_cols,
+                       (long long) g_ggml_sycl_dense_iq4nl_i8_min_weights);
+         GGML_LOG_INFO("  GGML_SYCL_MMID_IQ4NL_I8_DPAS: %d\n", g_ggml_sycl_mmid_iq4nl_i8_dpas);
++        GGML_LOG_INFO("  GGML_SYCL_DENSE_Q8_0_I8_DPAS: %d (max_cols=%d, min_weights=%lld)\n",
++                      g_ggml_sycl_dense_q8_0_i8_dpas, g_ggml_sycl_dense_q8_0_i8_max_cols,
++                      (long long) g_ggml_sycl_dense_q8_0_i8_min_weights);
+         GGML_LOG_INFO("  GGML_SYCL_XMX_GATHER_SHAPES: %d\n", g_ggml_sycl_xmx_gather_shapes);
+         GGML_LOG_INFO("  GGML_SYCL_XMX_EMULATED_HW: %d\n", g_ggml_sycl_xmx_emulated_hw);
+         GGML_LOG_INFO("  GGML_SYCL_DYNAMIC_PRECISION: %s\n",
+@@ -5517,6 +5527,25 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
+             return;
+         }
+     }
++    // 0746: the dense Q8_0 INT8 DPAS arm takes the reorder (SoA) weight layout only. Measured on B60: on
++    // the reordered layout it is 1.70-1.74x the FP16 oneDNN dequant GEMM on the served shapes; on the
++    // canonical layout it is 1.01-1.31x that path, so canonical weights stay with the existing path.
++    if (g_ggml_sycl_dense_q8_0_i8_dpas != 0 && g_ggml_sycl_enable_esimd && !split && dst->op == GGML_OP_MUL_MAT &&
++        src0->type == GGML_TYPE_Q8_0 &&
++        src0->ne[2] == 1 && src0->ne[3] == 1 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
++        dense_n > MMVQ_MAX_BATCH_SIZE && dense_n <= g_ggml_sycl_dense_q8_0_i8_max_cols &&
++        src0->ne[0] * src0->ne[1] >= g_ggml_sycl_dense_q8_0_i8_min_weights && src1->ne[2] == 1 && src1->ne[3] == 1 &&
++        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
++        !can_use_xmx_batch(ctx.device, src0, src1)) {
++        const auto * extra     = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
++        const bool   reordered = extra && extra->optimized_feature.reorder;
++        if (reordered && ggml_sycl_dense_gemm_q8_0_i8_xe2(src0->type, src0->data, (const float *) src1->data,
++                                                          (float *) dst->data, src0->ne[1], src1->ne[1], src0->ne[0],
++                                                          reordered, ctx.pool(), ctx.stream())) {
++            g_sycl_ftrace_kernel = "sycl_mm_dense_q8_0_i8_dpas";
++            return;
++        }
++    }
+     if (g_ggml_sycl_dense_esimd_max_cols != 0 && g_ggml_sycl_enable_esimd && !split && dst->op == GGML_OP_MUL_MAT &&
+         ggml_is_quantized(src0->type) && src0->ne[2] == 1 && src0->ne[3] == 1 && src1->type == GGML_TYPE_F32 &&
+         dst->type == GGML_TYPE_F32 && dense_n > MMVQ_MAX_BATCH_SIZE &&
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 8b16b95..3a03cc7 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -17665,7 +17665,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+                           GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS}) {
+         test_cases.emplace_back(new test_get_rows_after_mul_mat(type));
+     }
+-    for (ggml_type type : {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS}) {
++    for (ggml_type type : {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_0}) {
+         test_cases.emplace_back(new test_mul_mat_reorder_then_big_batch(type));
+     }
+     for (int n : {1, 3, 257}) {
+@@ -17677,6 +17677,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     for (ggml_type type : {GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS}) {
+         test_cases.emplace_back(new test_mul_mat_reorder_then_big_batch(type, 128));
+     }
++    // 0746: a reordered q8_0 weight wide enough for the dense INT8 DPAS arm's gate (n > the XMX
++    // mat-vec batch limit, weight values at the arm's 4M default), so the battery covers the
++    // reordered-layout path at the shipped defaults
++    test_cases.emplace_back(new test_mul_mat_reorder_then_big_batch(GGML_TYPE_Q8_0, 256, 16384));
+     for (ggml_type type : all_types) {
+         for (int b : {1, 7}) {
+             for (bool v : {false, true}) {

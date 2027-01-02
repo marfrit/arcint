@@ -822,7 +822,7 @@ TEST(props_carries_the_checkpoint_state) {
     SlotPool    slots(1);
     Context     ctx{&cfg, &backend, &slots};
     CHECK(lgc::api::props(ctx).at("checkpoints").is_null());   // the stub says nothing
-    backend.st.checkpoints = "off: a q8_0 / q4_0 sliding-window cache cannot be restored on OpenCL in this release";
+    backend.st.checkpoints = "off: a q8_0 / q4_0 sliding-window cache cannot be restored on this backend in this release";
     const nlohmann::json j = lgc::api::props(ctx);
     CHECK(j.at("checkpoints").get<std::string>().rfind("off: ", 0) == 0);
 }

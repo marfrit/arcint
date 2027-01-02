@@ -2,6 +2,8 @@
 
 Reference `.draft.cl` kernels (all guarded by `#ifdef *_DRAFT_REFERENCE`), pre-integration `.draft.patch` files, and design notes kept outside `patches/` so `apply-series.sh` stays clean. `tests/python/test_drafts_index.py` verifies that every file here is indexed below and every `.draft.cl` stays guarded.
 
+The `.draft.patch` files are hand-written records, not part of the series; their hunk headers now match the line counts of the lines they contain (TQ #499), so `tests/python/test_patches_parse.py` parses them, but they are not kept applying to the moving tree — the integrated patch is the source.
+
 Several proposals here have already been re-derived and landed as numbered patches in `contrib/llama.cpp/patches/` (`0587`–`0600`); their draft files remain here as reference records.
 
 ## Index

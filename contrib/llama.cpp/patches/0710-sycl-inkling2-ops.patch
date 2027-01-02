@@ -1,0 +1,1354 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Sun, 28 Dec 2026 05:00:00 +0100
+Subject: [PATCH] sycl: 0710 - ggml-sycl support for Inkling-2's dedicated ops (SITU, NORM_CLIP, DEPTH_MIX, LOOP_CONTROL, DYN_CONV, CONV_STATE_STORE)
+
+arcint's Inkling-2 graph emits dedicated ops that ggml-sycl had no case for:
+GGML_GLU_OP_SITU (patch 0150), GGML_OP_NORM_CLIP
+(0158), GGML_OP_DEPTH_MIX (0204-0206), GGML_OP_LOOP_CONTROL (0221/0226),
+GGML_OP_DYN_CONV (0294/0296) and GGML_OP_CONV_STATE_STORE (0362).  Every one
+was placed on the CPU and the scheduler split the graph at each node
+(336 splits per prefill step on B60, measured in MVP 2a).
+
+This patch adds the SYCL kernels, one per op, keeping the CPU reference's
+arithmetic (ggml-cpu/ops.cpp) and the OpenCL kernels' structure:
+
+- ggml/src/ggml-sycl/inkling2-ops.{cpp,hpp}: new file.
+  * NORM_CLIP: one work-group a row, sub-group sum of squares, min(1,
+    threshold/norm), per-channel scale when src1 is present.
+  * DEPTH_MIX: a token a work-group, 256 lanes, nine floats a lane (n_embd
+    <= 256*9), states streamed from L1/L2 (no private array spans more than
+    one query column, so no per-lane scratch spill), sub-group reductions
+    through SLM; the folded output norm when norm_w is present.  Refusals are
+    the shared ggml_depth_mix_refuse rule's (k <= 6, nq <= 4, f32 contiguous
+    dst), each a named DOWNGRADE line.
+  * LOOP_CONTROL: one work-group a row (256 lanes): the two sums of squares
+    and the rank-64 down product reduced over the work-group through SLM
+    (norms folded as scales after the products, as the OpenCL kernel's
+    algebra), the gain and forget products, tanh, the combine in the chain's
+    node order.  The small path (T <= 8 rows) is the same kernel; the f16
+    weights are a named refusal (reason=weights-f16).
+  * DYN_CONV: the x layout (0294) and the direct layout (0296, cur/past/taps/
+    stream read where they lie), n_conv 4 (the OpenCL kernel's own refusal),
+    bit-exact against the unfused chain by construction: the conv sum is the
+    ssm_conv kernel's fma sequence, each lag is the chain's MUL kernel then
+    its ADD kernel (a `#pragma clang fp contract(off)` block keeps the
+    compiler from fusing the product into the add), the residual add, the
+    SCALE's expression, and the stream's add.
+  * CONV_STATE_STORE: one work-item a 32-bit word, the history's columns or
+    the sources' tokens by channel band; words only, through dst's strides.
+- ggml/src/ggml-sycl/element_wise.{cpp,hpp}: ggml_sycl_situ, the SITU
+  activation over a merged [gate|up] tensor's two halves or two tensors of
+  one shape (the gate and up row strides, as the other GLU kernels index),
+  f32 only (0150's rule).
+- ggml/src/ggml-sycl/ggml-sycl.cpp: the six supports_op cases (with named
+  downgrades for every refusal), the six compute_forward dispatches, the
+  SITU entry in the GLU switch, the strided SCALE arm (a row-contiguous view
+  of a wider tensor, the OpenCL 0145 form: the SITU whole-graph cases scale
+  the halves of the merged tensor), and the three capability declarations in
+  ggml_backend_sycl_reg_get_proc_address (GGML_LOOP_CONTROL_CAPABILITY_PROC,
+  GGML_DYN_CONV_CAPABILITY_PROC, GGML_CONV_STORE_CAPABILITY_PROC), so the
+  model emits LOOP_CONTROL / DYN_CONV / CONV_STATE_STORE on a SYCL layer.
+
+Every launcher hoists its data pointers and strides into host locals before
+the queue submit: a [=] lambda that dereferences a host ggml_tensor* on the
+device reads a host struct pointer under async submission (page faults at low
+addresses, UR_RESULT_ERROR_DEVICE_LOST on the B60 once a second request ran
+after a warmup).  The 64-channel ops launch (C + 63) / 64 work-groups of 64,
+not ((C + 63) / 64 * 64) * 64.
+
+test-backend-ops on the B60 SYCL0 (oneAPI 2026.1.1, bmg-g21 AOT):
+SITU 10/10, NORM_CLIP 8/8, SCALE 8/8 (+11 f16/bf16/inplace cases not
+supported, pre-existing), DEPTH_MIX 89/89 (the op suite's DEPTH_MIX filter),
+LOOP_CONTROL 41/41, DYN_CONV_TWIN 9/9, CONV_DIRECT_TWIN 24/24, CONV_STORE_TWIN
+23/23 - 212/212 passed.
+
+Co-Authored-By: Antigravity <noreply@google.com>
+---
+diff --git a/ggml/src/ggml-sycl/element_wise.cpp b/ggml/src/ggml-sycl/element_wise.cpp
+index 247590f..c45645f 100644
+--- a/ggml/src/ggml-sycl/element_wise.cpp
++++ b/ggml/src/ggml-sycl/element_wise.cpp
+@@ -1302,6 +1302,88 @@ static inline void ggml_sycl_op_geglu_erf(ggml_backend_sycl_context & ctx, ggml_
+     });
+ }
+ 
++// ARC-LAB 0710: SITU (patch 0150). The gate and up halves are addressed exactly as the other
++// gated kernels address them (a merged [gate|up] tensor's two halves at o0 / o1, or two tensors
++// of one shape), so the strided-view cases of the op suite need no repack. The arithmetic is the
++// CPU reference's (ggml-cpu/ops.cpp ggml_compute_forward_situ_f32): f32 throughout, tanh and exp
++// in f32, the linear half bypassed when linear_beta <= 0.
++template <typename T>
++static __dpct_inline__ float op_situ_gate(T gate, float beta) {
++    const float gf = (float) gate;
++    const float a  = beta * sycl::tanh(gf * (1.0f / beta));
++    return a * (1.0f / (1.0f + sycl::exp(-gf)));
++}
++
++template <typename T>
++static __dpct_inline__ float op_situ_up(T up, float linear_beta) {
++    const float uf = (float) up;
++    return linear_beta > 0.0f ? linear_beta * sycl::tanh(uf * (1.0f / linear_beta)) : uf;
++}
++
++template <typename T>
++static void situ_kernel(const T * gate, const T * up, T * dst, const int64_t k, const int64_t n,
++                        const int64_t o0, const int64_t o1, float beta, float linear_beta,
++                        const sycl::nd_item<1> & item_ct1) {
++    SYCL_GLOBAL_ID_LOOP(k, item_ct1) {
++        const int64_t row = i / n;
++        const int64_t col = i - row * n;
++        const int64_t j0  = row * o0 + col;
++        const int64_t j1  = o0 == o1 ? j0 : row * o1 + col;
++        dst[i]            = (T) (op_situ_gate(gate[j0], beta) * op_situ_up(up[j1], linear_beta));
++    }
++}
++
++template <typename T>
++static void situ_sycl(const T * gate, const T * up, T * dst, const int64_t k, const int64_t n,
++                      const int64_t o0, const int64_t o1, float beta, float linear_beta,
++                      dpct::queue_ptr stream) {
++    const int64_t num_blocks = (k + SYCL_GLU_BLOCK_SIZE - 1) / SYCL_GLU_BLOCK_SIZE;
++    stream->parallel_for(
++        sycl::nd_range<1>(sycl::range<1>(num_blocks) * sycl::range<1>(SYCL_GLU_BLOCK_SIZE),
++                          sycl::range<1>(SYCL_GLU_BLOCK_SIZE)),
++        [=](sycl::nd_item<1> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
++            situ_kernel(gate, up, dst, k, n, o0, o1, beta, linear_beta, item_ct1);
++        });
++}
++
++static void ggml_sycl_op_situ(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * src0 = dst->src[0];
++    const ggml_tensor * src1 = dst->src[1];
++
++    GGML_ASSERT(ggml_is_contiguous_1(src0));
++    GGML_ASSERT(src0->nb[0] == ggml_element_size(src0));
++    GGML_ASSERT(ggml_is_contiguous(dst));
++    GGML_ASSERT(src0->type == GGML_TYPE_F32);
++    GGML_ASSERT(dst->type == GGML_TYPE_F32);
++
++    const int64_t nc = src1 ? src0->ne[0] : src0->ne[0] / 2;
++    GGML_ASSERT(dst->ne[0] == nc);
++    GGML_ASSERT(ggml_nrows(dst) == ggml_nrows(src0));
++
++    if (src1) {
++        GGML_ASSERT(ggml_is_contiguous_1(src1));
++        GGML_ASSERT(src1->nb[0] == ggml_element_size(src1));
++        GGML_ASSERT(src1->ne[0] == nc);
++        GGML_ASSERT(src0->type == src1->type);
++    }
++
++    const int32_t swapped     = ggml_get_op_params_i32(dst, 1);
++    const float   beta        = ggml_get_op_params_f32(dst, 2);
++    const float   linear_beta = ggml_get_op_params_f32(dst, 3);
++
++    const float * gate_p = (const float *) src0->data;
++    const float * up_p   = (const float *) (src1 ? src1->data : src0->data);
++    if (!src1) {
++        gate_p += swapped ? nc : 0;
++        up_p   += swapped ? 0 : nc;
++    }
++    const int64_t o0 = (int64_t) (src0->nb[1] / sizeof(float));
++    const int64_t o1 = (int64_t) ((src1 ? src1->nb[1] : src0->nb[1]) / sizeof(float));
++
++    situ_sycl<float>(gate_p, up_p, (float *) dst->data, ggml_nelements(dst), nc, o0, o1, beta, linear_beta,
++                     ctx.stream());
++}
++
+ static inline void ggml_sycl_op_geglu_quick(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+     ggml_sycl_detail::ggml_sycl_op_unary_gated(ctx, dst, [](auto x) {
+         return op_gelu_quick(x);
+@@ -1464,6 +1546,11 @@ void ggml_sycl_swiglu_clamp(ggml_backend_sycl_context & ctx, ggml_tensor * dst)
+     ggml_sycl_op_swiglu_clamp(ctx, dst);
+ }
+ 
++void ggml_sycl_situ(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
++    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
++    ggml_sycl_op_situ(ctx, dst);
++}
++
+ void ggml_sycl_geglu_erf(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/1);
+     ggml_sycl_op_geglu_erf(ctx, dst);
+diff --git a/ggml/src/ggml-sycl/element_wise.hpp b/ggml/src/ggml-sycl/element_wise.hpp
+index 0a5bfa9..cf42582 100644
+--- a/ggml/src/ggml-sycl/element_wise.hpp
++++ b/ggml/src/ggml-sycl/element_wise.hpp
+@@ -79,6 +79,10 @@ void ggml_sycl_gelu_quick(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
+ void ggml_sycl_swiglu_oai(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
+ void ggml_sycl_swiglu_clamp(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
+ 
++// ARC-LAB 0710: Inkling 2 Mini's FFN activation (GGML_GLU_OP_SITU, patch 0150):
++// situ(gate, up) = beta*tanh(gate/beta)*sigmoid(gate) * (linear_beta > 0 ? linear_beta*tanh(up/linear_beta) : up)
++void ggml_sycl_situ(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
++
+ void ggml_sycl_gelu_erf(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
+ 
+ void ggml_sycl_tanh(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
+diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
+index e19208e..d96243c 100644
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -99,6 +99,7 @@ thread_local const char * g_sycl_ftrace_kernel = nullptr;
+ #include "ggml-sycl/pool.hpp"
+ #include "ggml-sycl/xmx-compat.hpp"
+ #include "ggml-sycl/cross_entropy_loss.hpp"
++#include "ggml-sycl/inkling2-ops.hpp"
+ 
+ #define MEM_SIZE_2M	0x00200000
+ #define MEM_SIZE_1G	0x40000000
+@@ -2726,6 +2727,41 @@ static void ggml_mul_mat_vec_nc_f16_f32_sycl(
+ 
+ 
+ 
++// ARC-LAB 0710: a row-contiguous view (one half of a merged gate_up tensor) takes a stride-
++// addressed scale, as the OpenCL 0145 kernel does; the dense one keeps the flat kernel. The
++// offsets are the four dims' strides, so a 4-D view (ne narrower than nb[1]) reads the right rows.
++static void scale_f32_strided(const float * x, float * dst, const float scale, const float bias,
++                              const int64_t k, const int64_t ne0, const int64_t ne1, const int64_t ne2,
++                              const int64_t nb0, const int64_t nb1, const int64_t nb2, const int64_t nb3,
++                              const sycl::nd_item<3> & item_ct1) {
++    const int64_t i = (int64_t) item_ct1.get_local_range(2) * item_ct1.get_group(2) +
++                      item_ct1.get_local_id(2);
++    if (i >= k) {
++        return;
++    }
++    int64_t t = i;
++    const int64_t i3 = t / (ne0 * ne1 * ne2);
++    t -= i3 * (ne0 * ne1 * ne2);
++    const int64_t i2 = t / (ne0 * ne1);
++    t -= i2 * (ne0 * ne1);
++    const int64_t i1 = t / ne0;
++    const int64_t i0 = t - i1 * ne0;
++    dst[i] = scale * x[i0 * nb0 + i1 * nb1 + i2 * nb2 + i3 * nb3] + bias;
++}
++
++static void scale_f32_strided_sycl(const float * x, float * dst, const float scale, const float bias,
++                                   const int64_t k, const int64_t ne0, const int64_t ne1, const int64_t ne2,
++                                   const int64_t nb0, const int64_t nb1, const int64_t nb2, const int64_t nb3,
++                                   queue_ptr stream) {
++    const int64_t num_blocks = (k + SYCL_SCALE_BLOCK_SIZE - 1) / SYCL_SCALE_BLOCK_SIZE;
++    stream->parallel_for(
++        sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_SCALE_BLOCK_SIZE),
++                          sycl::range<3>(1, 1, SYCL_SCALE_BLOCK_SIZE)),
++        [=](sycl::nd_item<3> item_ct1) {
++            scale_f32_strided(x, dst, scale, bias, k, ne0, ne1, ne2, nb0, nb1, nb2, nb3, item_ct1);
++        });
++}
++
+ static void scale_f32_sycl(const float *x, float *dst, const float scale, const float bias,
+                            const int k, queue_ptr stream) {
+     const int num_blocks = (k + SYCL_SCALE_BLOCK_SIZE - 1) / SYCL_SCALE_BLOCK_SIZE;
+@@ -3735,6 +3771,20 @@ inline void ggml_sycl_op_scale(ggml_backend_sycl_context & ctx, ggml_tensor * ds
+     // the kernel indexes in 32-bit
+     GGML_ASSERT(ggml_nelements(dst->src[0]) <= INT32_MAX);
+ 
++    if (!ggml_is_contiguous(dst->src[0])) {
++        // 0710: a row-contiguous view of a wider tensor (one half of a merged gate_up): the
++        // source's four strides in floats, dst contiguous
++        GGML_ASSERT(ggml_is_contiguous(dst));
++        GGML_ASSERT(dst->src[0]->nb[0] == sizeof(float));
++        scale_f32_strided_sycl(src0_dd, dst_dd, scale, bias, ggml_nelements(dst),
++                               dst->src[0]->ne[0], dst->src[0]->ne[1], dst->src[0]->ne[2],
++                               (int64_t) (dst->src[0]->nb[0] / sizeof(float)),
++                               (int64_t) (dst->src[0]->nb[1] / sizeof(float)),
++                               (int64_t) (dst->src[0]->nb[2] / sizeof(float)),
++                               (int64_t) (dst->src[0]->nb[3] / sizeof(float)), main_stream);
++        return;
++    }
++
+     scale_f32_sycl(src0_dd, dst_dd, scale, bias, ggml_nelements(dst->src[0]), main_stream);
+     /*
+     DPCT1010:87: SYCL uses exceptions to report errors and does not use the
+@@ -6559,10 +6609,28 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
+                 case GGML_GLU_OP_GEGLU_QUICK:
+                     ggml_sycl_geglu_quick(ctx, dst);
+                     break;
++                case GGML_GLU_OP_SITU:
++                    ggml_sycl_situ(ctx, dst);
++                    break;
+                 default:
+                     return false;
+             }
+             break;
++        case GGML_OP_NORM_CLIP:
++            ggml_sycl_norm_clip(ctx, dst);
++            break;
++        case GGML_OP_DEPTH_MIX:
++            ggml_sycl_depth_mix(ctx, dst);
++            break;
++        case GGML_OP_LOOP_CONTROL:
++            ggml_sycl_loop_control(ctx, dst);
++            break;
++        case GGML_OP_DYN_CONV:
++            ggml_sycl_dyn_conv(ctx, dst);
++            break;
++        case GGML_OP_CONV_STATE_STORE:
++            ggml_sycl_conv_state_store(ctx, dst);
++            break;
+         case GGML_OP_NORM:
+             ggml_sycl_norm(ctx, dst);
+             break;
+@@ -7878,9 +7946,109 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+                     // the fused GLU kernels only have f32/f16 instantiations
+                     return ggml_is_contiguous_1(op->src[0]) &&
+                            (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16);
++                case GGML_GLU_OP_SITU:
++                    // 0710: the SITU kernel is f32 (the merged gate_up halves or two tensors)
++                    return ggml_is_contiguous_1(op->src[0]) &&
++                           op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
+                 default:
+                     return false;
+             }
++        case GGML_OP_NORM_CLIP:
++            // 0710: patch 0158's contract: f32 rows contiguous, src1 (the per-channel scale) a
++            // [ne0, ne1] f32 of contiguous rows when present
++            return op->src[0]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
++                   ggml_is_contiguous_rows(op->src[0]) &&
++                   (!op->src[1] || (op->src[1]->type == GGML_TYPE_F32 &&
++                                    ggml_is_contiguous_rows(op->src[1]) &&
++                                    op->src[1]->ne[0] == op->src[0]->ne[0] &&
++                                    op->src[1]->ne[1] == op->src[0]->ne[1] &&
++                                    op->src[1]->ne[2] == 1 && op->src[1]->ne[3] == 1));
++        case GGML_OP_DEPTH_MIX: {
++            // 0710: patches 0204-0206: the rule the model and the OpenCL backend share decides the
++            // shapes; every refusal is named as a downgrade, never a silent wrong answer
++            const char * why = ggml_depth_mix_refuse(op->src[0], op->src[1], op->src[2], op->src[3]);
++            if (why != nullptr) {
++                ggml_sycl_downgrade("op=DEPTH_MIX path=cpu reason=%s", why);
++                return false;
++            }
++            if (op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op)) {
++                ggml_sycl_downgrade("op=DEPTH_MIX path=cpu reason=dst-layout");
++                return false;
++            }
++            return true;
++        }
++        case GGML_OP_LOOP_CONTROL: {
++            // 0710: patches 0221/0226: the rule the model and the OpenCL backend share decides the
++            // shapes; the kernel is the f32 one (f16 weights are a named refusal)
++            const char * why = ggml_loop_control_refuse(op->src[0], op->src[1], op->src[2], op->src[3], op->src[4]);
++            if (why != nullptr) {
++                ggml_sycl_downgrade("op=LOOP_CONTROL path=cpu reason=%s", why);
++                return false;
++            }
++            if (op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op)) {
++                ggml_sycl_downgrade("op=LOOP_CONTROL path=cpu reason=dst-layout");
++                return false;
++            }
++            if (op->src[2]->type != GGML_TYPE_F32) {
++                ggml_sycl_downgrade("op=LOOP_CONTROL path=cpu reason=weights-f16");
++                return false;
++            }
++            if (op->src[0]->ne[0] > 256*9) {
++                ggml_sycl_downgrade("op=LOOP_CONTROL path=cpu reason=d-lanes-max");
++                return false;
++            }
++            return true;
++        }
++        case GGML_OP_DYN_CONV: {
++            // 0710: patches 0294/0296: the rule the model and the OpenCL backend share decides the
++            // shapes; the kernel is n_conv 4, the OpenCL kernel's own refusal
++            if (ggml_get_op_params_i32(op, 3) == GGML_DYN_CONV_LAYOUT_DIRECT) {
++                const char * why = ggml_dyn_conv_direct_refuse(op->src[0], op->src[3], op->src[1], op->src[2], op->src[4]);
++                if (why != nullptr) {
++                    ggml_sycl_downgrade("op=DYN_CONV_DIRECT path=cpu reason=%s", why);
++                    return false;
++                }
++                if (op->src[1]->ne[0] != 4) {
++                    ggml_sycl_downgrade("op=DYN_CONV_DIRECT path=cpu reason=n-conv");
++                    return false;
++                }
++                if (op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op)) {
++                    ggml_sycl_downgrade("op=DYN_CONV_DIRECT path=cpu reason=dst-layout");
++                    return false;
++                }
++                return true;
++            }
++            const char * why = ggml_dyn_conv_refuse(op->src[0], op->src[1], op->src[2]);
++            if (why != nullptr) {
++                ggml_sycl_downgrade("op=DYN_CONV path=cpu reason=%s", why);
++                return false;
++            }
++            if (op->src[1]->ne[0] != 4) {
++                ggml_sycl_downgrade("op=DYN_CONV path=cpu reason=n-conv");
++                return false;
++            }
++            if (op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op)) {
++                ggml_sycl_downgrade("op=DYN_CONV path=cpu reason=dst-layout");
++                return false;
++            }
++            return true;
++        }
++        case GGML_OP_CONV_STATE_STORE: {
++            // 0710: patch 0362: the rule the model and the OpenCL backend share decides the shapes;
++            // the result is a view of a recurrent state in this backend's buffer, so the model
++            // emits the op only on a layer whose backend declares the capability (this registry)
++            const char * why = ggml_conv_state_store_refuse(op->src[0], op->src[1], op->src + 2,
++                                                            ggml_get_op_params_i32(op, 0), ggml_get_op_params_i32(op, 1));
++            if (why != nullptr) {
++                ggml_sycl_downgrade("op=CONV_STATE_STORE path=none reason=%s", why);
++                return false;
++            }
++            if (op->type != GGML_TYPE_F32) {
++                ggml_sycl_downgrade("op=CONV_STATE_STORE path=none reason=type");
++                return false;
++            }
++            return true;
++        }
+         case GGML_OP_MUL_MAT:
+         case GGML_OP_MUL_MAT_ID:
+             {
+@@ -8147,8 +8315,11 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
+         case GGML_OP_RMS_NORM_BACK:
+             return ggml_is_contiguous(op->src[0]);
+         case GGML_OP_SCALE:
+-            // the scale kernel is f32 only, and reads src0 flat
+-            return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]);
++            // the scale kernel is f32 only; 0710: a row-contiguous src0 (a view of a wider tensor)
++            // takes the stride-addressed kernel, a contiguous dst is required
++            return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 &&
++                   (ggml_is_contiguous(op->src[0]) ||
++                    (op->src[0]->nb[0] == sizeof(float) && ggml_is_contiguous(op)));
+         case GGML_OP_CONT:
+             return true;
+         case GGML_OP_TRI:
+@@ -8740,6 +8911,21 @@ static void *ggml_backend_sycl_reg_get_proc_address(ggml_backend_reg_t reg, cons
+         return (void *)ggml_backend_sycl_comm_allreduce_tensor;
+     }
+ 
++    // ARC-LAB 0710: the Inkling-2 dedicated ops the SYCL backend serves. A declaration, not
++    // something to call: the model emits the op only on a layer whose backend declares it.
++    if (strcmp(name, GGML_LOOP_CONTROL_CAPABILITY_PROC) == 0) {
++        static const int declares_lc = 1;
++        return (void *) &declares_lc;
++    }
++    if (strcmp(name, GGML_DYN_CONV_CAPABILITY_PROC) == 0) {
++        static int declares_dc = 1;   // not const: the cast to void * keeps its qualifiers
++        return (void *) &declares_dc;
++    }
++    if (strcmp(name, GGML_CONV_STORE_CAPABILITY_PROC) == 0) {
++        static int declares_cs = 1;
++        return (void *) &declares_cs;
++    }
++
+     // SYCL doesn't support registering host memory, left here for reference
+     // "ggml_backend_register_host_buffer"
+     // "ggml_backend_unregister_host_buffer"
+diff --git a/ggml/src/ggml-sycl/inkling2-ops.cpp b/ggml/src/ggml-sycl/inkling2-ops.cpp
+new file mode 100644
+index 0000000..351efbb
+--- /dev/null
++++ b/ggml/src/ggml-sycl/inkling2-ops.cpp
+@@ -0,0 +1,885 @@
++// ARC-LAB 0710: ggml-sycl support for arcint's Inkling-2 dedicated ops.
++//
++// arcint emits dedicated ops for Inkling 2 Mini's graph (patches 0158, 0204-0206, 0221, 0226,
++// 0294, 0296, 0362): GGML_OP_NORM_CLIP, GGML_OP_DEPTH_MIX, GGML_OP_LOOP_CONTROL, GGML_OP_DYN_CONV
++// (both the x layout and the direct layout) and GGML_OP_CONV_STATE_STORE. ggml-sycl had no case
++// for any of them, so every node was placed on the CPU and the scheduler split the graph at each
++// one (MVP 2a measured 336 splits a prefill step). This file is the SYCL counterpart of the
++// OpenCL kernels norm_clip.cl, depth_mix.cl, loop_control.cl, loop_control_small.cl, dyn_conv.cl,
++// conv_direct.cl and conv_store.cl.
++//
++// Every kernel keeps the CPU reference's arithmetic (ggml-cpu/ops.cpp). DYN_CONV and
++// CONV_STATE_STORE are bit-exact against the unfused chain by construction (the twin cases of
++// test-backend-ops compare the 32-bit patterns of the op's half against the chain's half, so the
++// f32 sums must be formed in the chain's own node order, one f32 operation at a time). The
++// contract of each op is ggml.h's: the shapes are admitted by the shared rule functions
++// (ggml_depth_mix_refuse, ggml_loop_control_refuse, ggml_dyn_conv_refuse,
++// ggml_dyn_conv_direct_refuse, ggml_conv_state_store_refuse), and any shape a kernel does not
++// serve is a named refusal in ggml_backend_sycl_device_supports_op (ggml-sycl.cpp), never a
++// silent wrong answer.
++
++#include "inkling2-ops.hpp"
++
++#include <climits>
++#include <cstdint>
++
++namespace {
++
++// 32-bit view of a float (bit-exact stores, the twin cases' compare)
++static __dpct_inline__ uint32_t f32_bits(float v) { return sycl::bit_cast<uint32_t>(v); }
++
++// ------------------------------------------------------------------------------------------------
++// NORM_CLIP (patch 0158)
++// ------------------------------------------------------------------------------------------------
++// The unfused chain the op replaces reads: mul (per-channel), sqr, sum_rows, sqrt, scale_bias(1,
++// eps), fill, div, clamp, mul. Same order here, one work-group a row: the row sum of squares in a
++// fixed order over NORM_CLIP_WG lanes (the CPU reference sums in wide precision and rounds once),
++// then min(1, threshold/norm), then the multiply. ggml_is_contiguous_rows() on src0 and src1
++// (nb[0] == sizeof(float), any row step) is the op's own rule; rows may be strided.
++
++// one work-group a row: the row sum of squares in a fixed order over NORM_CLIP_WG lanes, the
++// work-group is a single Xe2 sub-group (WARP_SIZE), so the reduction is the sub-group's.
++
++#define SYCL_NORM_CLIP_WG WARP_SIZE
++
++static void norm_clip_kernel(
++        const char * src0, const int64_t nb01, const int64_t nb02, const int64_t nb03,
++        const char * src1, const int64_t nb11, const int has_scale,
++        char * dst, const int64_t nb1, const int64_t nb2, const int64_t nb3,
++        const int ne0, const int ne1, const int ne2,
++        const float threshold, const float eps,
++        const sycl::nd_item<3> & item) {
++    const int64_t row = item.get_group(2);
++    const int64_t i1  = row % ne1;
++    const int64_t i2  = (row / ne1) % ne2;
++    const int64_t i3  = row / ((int64_t) ne1 * ne2);
++    const int64_t lane = item.get_local_id(2);
++
++    const float * x = (const float *) (src0 + i3 * nb03 + i2 * nb02 + i1 * nb01);
++    float       * y = (float *)       (dst  + i3 * nb3  + i2 * nb2  + i1 * nb1);
++    const float * s = has_scale ? (const float *) (src1 + i1 * nb11) : nullptr;
++
++    float ss = 0.0f;
++    for (int i = (int) lane; i < ne0; i += SYCL_NORM_CLIP_WG) {
++        float v = x[i];
++        if (s != nullptr) {
++            v *= s[i];
++        }
++        ss += v * v;
++    }
++    // the reduction over the work-group's lanes (one sub-group on Xe2), in f32
++    ss = sycl::reduce_over_group(item.get_sub_group(), ss, sycl::plus<float>());
++
++    const float norm   = sycl::sqrt(ss) * 1.0f + eps;
++    float       factor = threshold / norm;
++    factor = sycl::fmin(factor, 1.0f);
++    factor = sycl::fmax(factor, 0.0f);
++
++    for (int i = (int) lane; i < ne0; i += SYCL_NORM_CLIP_WG) {
++        float v = x[i];
++        if (s != nullptr) {
++            v *= s[i];
++        }
++        y[i] = v * factor;
++    }
++}
++
++// ------------------------------------------------------------------------------------------------
++// DEPTH_MIX (patches 0204-0206)
++// ------------------------------------------------------------------------------------------------
++// Inkling 2 Mini's depth attention as one launch: a token a work-group, fp32 throughout. The
++// shapes are ggml_depth_mix_refuse's: n_embd a multiple of 256 and at most 256*9 (nine floats
++// a lane), k <= 6 block rows (seven states with cur), nq <= 4 query columns.
++//
++// The arithmetic is the CPU reference's (ggml-cpu/ops.cpp ggml_compute_forward_depth_mix_f32):
++//   v_s   the k block rows of the store and cur (n_state = k + 1)
++//   ss_s  sum of v_s^2 over n_embd
++//   inv_s 1 / sqrt(ss_s / n_embd + eps_states)
++//   score[q][s] = scale * inv_s * (queries[q] . v_s), softmax over s
++//   out[q]      = sum_s p[q][s] * inv_s * v_s   (the NORMALIZED states are mixed, as the chain and
++//                 the reference do), and with norm_w: * 1/sqrt(mean(out^2) + eps_out) * norm_w[q]
++//
++// No private array spans more than one query column: the states are streamed from L1/L2 in each
++// pass (a token's 7 x 2304 floats are hot in cache after the first read) instead of held in a
++// 7 x 9 register array, and the output column is formed one q at a time in a 9-float array. The
++// first version held x[7][9] + dot[4][7] + outv[4][9] in private memory - a per-lane scratch
++// spill the driver's scratch allocator does not survive under async submission (UR device lost
++// on the B60, access type write, low addresses; every per-op wait hid it).
++// The reduction over the work-group goes through SLM: the sub-groups reduce in registers
++// (sycl::reduce_over_group) and the 8 sub-groups' partials are summed by lane 0 of each sub-group.
++
++#define SYCL_DEPTH_MIX_LS    256
++#define SYCL_DEPTH_MIX_STATE 7   // k <= 6 blocks, plus cur
++#define SYCL_DEPTH_MIX_Q     4
++#define SYCL_DEPTH_MIX_EL    9   // n_embd <= 256 * 9
++
++static void depth_mix_kernel(
++        const char * blk, const int64_t nb1, const int64_t nb2,
++        const char * cur, const int64_t nbc1,
++        const char * qry, const int64_t nbq1,
++        const char * nw, const int64_t nbn1, const int has_nw,
++        char * dst, const int64_t nbd1, const int64_t nbd2,
++        const int ne0, const int k, const int nq,
++        const float eps_states, const float eps_out, const float scale,
++        float * red, const sycl::nd_item<1> & item) {
++    const int t    = (int) item.get_group(0);
++    const int lane = (int) item.get_local_id(0);
++    const int sg   = lane / WARP_SIZE;
++    const int sl   = lane % WARP_SIZE;
++    const int nsg  = SYCL_DEPTH_MIX_LS / WARP_SIZE;
++    const int el   = ne0 / SYCL_DEPTH_MIX_LS;
++    const int ns   = k + 1;
++    const int np   = ns * (1 + nq);   // the first reduction's quantities; the norm's sit past them
++
++    // the row of state s at this token (blocks are k rows, cur is the last state)
++    const float * rows[SYCL_DEPTH_MIX_STATE];
++#pragma unroll
++    for (int s = 0; s < SYCL_DEPTH_MIX_STATE; ++s) {
++        rows[s] = (s < k)
++            ? (const float *) (blk + (int64_t) s * nb1 + (int64_t) t * nb2)
++            : (const float *) (cur + (int64_t) t * nbc1);
++    }
++
++    // pass A: sum of squares each state, and the query dots; streamed from L1/L2, the sub-groups
++    // reduce in registers, the partials land in SLM (one float a sub-group a quantity)
++#pragma unroll
++    for (int s = 0; s < SYCL_DEPTH_MIX_STATE; ++s) {
++        if (s < ns) {
++            const float * src = rows[s];
++            float v = 0.0f;
++#pragma unroll
++            for (int i = 0; i < SYCL_DEPTH_MIX_EL; ++i) {
++                if (i < el) {
++                    const float xv = src[lane + i * SYCL_DEPTH_MIX_LS];
++                    v += xv * xv;
++                }
++            }
++            v = sycl::reduce_over_group(item.get_sub_group(), v, sycl::plus<float>());
++            if (sl == 0) {
++                red[s * nsg + sg] = v;
++            }
++        }
++    }
++#pragma unroll
++    for (int q = 0; q < SYCL_DEPTH_MIX_Q; ++q) {
++        if (q < nq) {
++            const float * qp = (const float *) (qry + (int64_t) q * nbq1);
++#pragma unroll
++            for (int s = 0; s < SYCL_DEPTH_MIX_STATE; ++s) {
++                if (s < ns) {
++                    const float * src = rows[s];
++                    float d = 0.0f;
++#pragma unroll
++                    for (int i = 0; i < SYCL_DEPTH_MIX_EL; ++i) {
++                        if (i < el) {
++                            d += src[lane + i * SYCL_DEPTH_MIX_LS] * qp[lane + i * SYCL_DEPTH_MIX_LS];
++                        }
++                    }
++                    d = sycl::reduce_over_group(item.get_sub_group(), d, sycl::plus<float>());
++                    if (sl == 0) {
++                        red[(ns + q * ns + s) * nsg + sg] = d;
++                    }
++                }
++            }
++        }
++    }
++    item.barrier(sycl::access::fence_space::local_space);
++
++    // the weights: every lane computes them from the reduced values, they are lane-invariant
++    float inv[SYCL_DEPTH_MIX_STATE];
++#pragma unroll
++    for (int s = 0; s < SYCL_DEPTH_MIX_STATE; ++s) {
++        if (s < ns) {
++            float tot = 0.0f;
++            for (int p = 0; p < nsg; ++p) {
++                tot += red[s * nsg + p];
++            }
++            inv[s] = sycl::rsqrt(tot / (float) ne0 + eps_states);
++        }
++    }
++
++    // one query column at a time: the softmax weights on the normalized states, the mixed column,
++    // then (with norm_w) its RMS norm and the per-column weights
++    for (int q = 0; q < nq; ++q) {
++        float dot[SYCL_DEPTH_MIX_STATE];
++#pragma unroll
++        for (int s = 0; s < SYCL_DEPTH_MIX_STATE; ++s) {
++            if (s < ns) {
++                float tot = 0.0f;
++                for (int p = 0; p < nsg; ++p) {
++                    tot += red[(ns + q * ns + s) * nsg + p];
++                }
++                dot[s] = tot;
++            }
++        }
++        float mx = -INFINITY;
++#pragma unroll
++        for (int s = 0; s < SYCL_DEPTH_MIX_STATE; ++s) {
++            if (s < ns) {
++                mx = sycl::fmax(mx, scale * inv[s] * dot[s]);
++            }
++        }
++        float pw[SYCL_DEPTH_MIX_STATE];
++        float tot = 0.0f;
++#pragma unroll
++        for (int s = 0; s < SYCL_DEPTH_MIX_STATE; ++s) {
++            if (s < ns) {
++                pw[s] = sycl::exp(scale * inv[s] * dot[s] - mx);
++                tot += pw[s];
++            }
++        }
++        // the weights on the RAW states: the softmax's p times the state's own 1/rms. The
++        // chain mixes the NORMALIZED states (its rms_norm output feeds both products) and
++        // so does the reference (pw = p / sum(p) * inv); without inv[s] this was a mix of
++        // raw states, which a following norm does not undo (a per-state reweighting)
++#pragma unroll
++        for (int s = 0; s < SYCL_DEPTH_MIX_STATE; ++s) {
++            if (s < ns) {
++                pw[s] = pw[s] / tot * inv[s];
++            }
++        }
++        float outv[SYCL_DEPTH_MIX_EL];
++#pragma unroll
++        for (int i = 0; i < SYCL_DEPTH_MIX_EL; ++i) {
++            if (i < el) {
++                float o = 0.0f;
++#pragma unroll
++                for (int s = 0; s < SYCL_DEPTH_MIX_STATE; ++s) {
++                    if (s < ns) {
++                        o += pw[s] * rows[s][lane + i * SYCL_DEPTH_MIX_LS];
++                    }
++                }
++                outv[i] = o;
++            }
++        }
++        float * o = (float *) (dst + (int64_t) q * nbd2 + (int64_t) t * nbd1);
++        if (has_nw) {
++            // the output norm: sum of squares over the column, reduced, then the weights
++            float v = 0.0f;
++#pragma unroll
++            for (int i = 0; i < SYCL_DEPTH_MIX_EL; ++i) {
++                if (i < el) {
++                    v += outv[i] * outv[i];
++                }
++            }
++            v = sycl::reduce_over_group(item.get_sub_group(), v, sycl::plus<float>());
++            if (sl == 0) {
++                red[(np + q) * nsg + sg] = v;
++            }
++            item.barrier(sycl::access::fence_space::local_space);
++            float tot2 = 0.0f;
++            for (int p = 0; p < nsg; ++p) {
++                tot2 += red[(np + q) * nsg + p];
++            }
++            const float onorm = sycl::rsqrt(tot2 / (float) ne0 + eps_out);
++            const float * w = (const float *) (nw + (int64_t) q * nbn1);
++#pragma unroll
++            for (int i = 0; i < SYCL_DEPTH_MIX_EL; ++i) {
++                if (i < el) {
++                    o[lane + i * SYCL_DEPTH_MIX_LS] = outv[i] * onorm * w[lane + i * SYCL_DEPTH_MIX_LS];
++                }
++            }
++            // the barrier before the next column reuses the norm slots past np
++            item.barrier(sycl::access::fence_space::local_space);
++        } else {
++#pragma unroll
++            for (int i = 0; i < SYCL_DEPTH_MIX_EL; ++i) {
++                if (i < el) {
++                    o[lane + i * SYCL_DEPTH_MIX_LS] = outv[i];
++                }
++            }
++        }
++    }
++}
++
++// ------------------------------------------------------------------------------------------------
++// LOOP_CONTROL (patches 0221, 0226)
++// ------------------------------------------------------------------------------------------------
++// Inkling 2 Mini's loop controller: rms_norm of cur and msg, the rank-r down projection of the
++// concatenated normed row, the gain and forget projections with tanh, then (cur - forget*cur) +
++// gain*msg in the chain's node order (mul, sub, mul, add). The shapes are
++// ggml_loop_control_refuse's: n_embd a multiple of 256, rank GGML_LOOP_CONTROL_RANK (64), the
++// weights f32 or f16 (all three of one type), cur/msg rows contiguous at any row step.
++//
++// One work-group a row (256 lanes, 16 sub-groups of 16 on Xe2): every lane holds nine of the
++// 2304 elements of cur and msg. The two norms are the sum of squares over the whole row (sub-group
++// reduce, then the 16 sub-groups' partials in SLM); the down product g[r] = sc*(down_a[r] . cur)
++// + sm*(down_b[r] . msg) is reduced the same way, four rank rows a lane (rank = 64 = 4 * 16);
++// the gain and forget products are then each lane's own 9 columns against g (from SLM). The
++// small path (T <= 8 rows, a decode step) is this kernel at nt <= 8: one work-group a row.
++
++#define SYCL_LOOP_CONTROL_EL 9   // n_embd <= 256 * 9
++
++static void loop_control_kernel(
++        const char * cur, const int64_t nbc1,
++        const char * msg, const int64_t nbm1,
++        const char * down, const int64_t nbw1,
++        const char * gain, const int64_t nbg1,
++        const char * forget, const int64_t nbf1,
++        char * dst, const int64_t nbd1,
++        const int ne0, const int nt, const int rank, const float eps,
++        float * red, const sycl::nd_item<1> & item) {
++    const int t    = (int) item.get_group(0);
++    const int lane = (int) item.get_local_id(0);
++    const int sg   = lane / WARP_SIZE;
++    const int sl   = lane % WARP_SIZE;
++    const int nsg  = 256 / WARP_SIZE;   // 16 sub-groups of 16
++    const int el   = ne0 / 256;
++
++    if (t >= nt) {
++        return;
++    }
++
++    const float * c = (const float *) (cur + (int64_t) t * nbc1);
++    const float * m = (const float *) (msg + (int64_t) t * nbm1);
++    float       * o = (float *)       (dst + (int64_t) t * nbd1);
++
++    // the two sums of squares: each lane's nine elements, sub-group reduce, sub-group partials
++    float xc[SYCL_LOOP_CONTROL_EL];
++    float xm[SYCL_LOOP_CONTROL_EL];
++    float qc = 0.0f, qm = 0.0f;
++#pragma unroll
++    for (int i = 0; i < SYCL_LOOP_CONTROL_EL; ++i) {
++        if (i < el) {
++            xc[i] = c[lane + i * 256];
++            xm[i] = m[lane + i * 256];
++            qc += xc[i] * xc[i];
++            qm += xm[i] * xm[i];
++        }
++    }
++    qc = sycl::reduce_over_group(item.get_sub_group(), qc, sycl::plus<float>());
++    qm = sycl::reduce_over_group(item.get_sub_group(), qm, sycl::plus<float>());
++    if (sl == 0) {
++        red[sg]       = qc;
++        red[nsg + sg] = qm;
++    }
++    item.barrier(sycl::access::fence_space::local_space);
++    float qct = 0.0f, qmt = 0.0f;
++    for (int p = 0; p < nsg; ++p) {
++        qct += red[p];
++        qmt += red[nsg + p];
++    }
++    const float sc = sycl::rsqrt(qct / (float) ne0 + eps);
++    const float sm = sycl::rsqrt(qmt / (float) ne0 + eps);
++
++    // the down product: a lane holds nine elements of the row, so every lane takes a partial
++    // over its own nine elements for each of the rank rows, the sub-group reduces the partial,
++    // and the 16 sub-groups' partials are summed in SLM. The norms' scales apply after the
++    // products (g = sc*(down_a . cur) + sm*(down_b . msg), the OpenCL kernel's algebra; the op
++    // suite's 1e-6 bound admits the reordering).
++    float * part_a = red + 2 * nsg;                  // [nsg][rank]
++    float * part_b = part_a + nsg * rank;            // [nsg][rank]
++    float * gst    = part_b + nsg * rank;            // [rank]
++    for (int rr = 0; rr < rank; ++rr) {
++        const float * wa = (const float *) (down + (int64_t) rr * nbw1);
++        const float * wb = wa + ne0;
++        float a = 0.0f, b = 0.0f;
++#pragma unroll
++        for (int i = 0; i < SYCL_LOOP_CONTROL_EL; ++i) {
++            if (i < el) {
++                a += wa[lane + i * 256] * xc[i];
++                b += wb[lane + i * 256] * xm[i];
++            }
++        }
++        a = sycl::reduce_over_group(item.get_sub_group(), a, sycl::plus<float>());
++        b = sycl::reduce_over_group(item.get_sub_group(), b, sycl::plus<float>());
++        if (sl == 0) {
++            part_a[sg * rank + rr] = a;
++            part_b[sg * rank + rr] = b;
++        }
++    }
++    item.barrier(sycl::access::fence_space::local_space);
++    if (lane < rank) {
++        float a = 0.0f, b = 0.0f;
++        for (int p = 0; p < nsg; ++p) {
++            a += part_a[p * rank + lane];
++            b += part_b[p * rank + lane];
++        }
++        gst[lane] = sc * a + sm * b;
++    }
++    item.barrier(sycl::access::fence_space::local_space);
++
++    // the gain and forget products, tanh and the combine in the chain's node order
++#pragma unroll
++    for (int i = 0; i < SYCL_LOOP_CONTROL_EL; ++i) {
++        if (i < el) {
++            const int d = lane + i * 256;
++            const float * wg = (const float *) (gain   + (int64_t) d * nbg1);
++            const float * wf = (const float *) (forget + (int64_t) d * nbf1);
++            float ag = 0.0f, af = 0.0f;
++            for (int r = 0; r < rank; ++r) {
++                const float gv = gst[r];
++                ag += wg[r] * gv;
++                af += wf[r] * gv;
++            }
++            const float tg = sycl::tanh(ag);
++            const float tf = sycl::tanh(af);
++            const float cv = c[d];
++            const float mv = m[d];
++            o[d] = (cv - tf * cv) + tg * mv;
++        }
++    }
++}
++
++// ------------------------------------------------------------------------------------------------
++// DYN_CONV (patches 0294, 0296)
++// ------------------------------------------------------------------------------------------------
++// The dynamic-tap convolution's reference (ggml-cpu/ops.cpp ggml_compute_forward_dyn_conv_f32) is
++// the chain src/models/inkling2.cpp's convolve() emits, in f32 and in its order: the conv's sum
++// for the lags 0 .. n_conv-1 in that order (the input at t - lag times the head's tap), added to
++// the sum; the add of the token's own input; the scale as the SCALE node forms it (x*s when the
++// bias is 0, else x*s + b). n_conv is the weight's first dimension; the OpenCL kernel is n_conv 4
++// (its supports_op refuses the rest), and so is this one: the rule admits any n_conv >= 1, the
++// kernel is n_conv 4.
++//
++// The twin cases of test-backend-ops compare the op's half against the chain's half by 32-bit
++// pattern, so each f32 step is kept a single f32 operation in the chain's order.
++
++static void dyn_conv_x_kernel(
++        const char * x, const int64_t nb01, const int64_t nb02,
++        const char * w, const int64_t nb11,
++        const char * dyn, const int64_t nb21,
++        char * dst, const int64_t nb1,
++        const int ne01, const int n_t, const int nc,
++        const float scale, const float bias, const int cph,
++        const sycl::nd_item<3> & item) {
++    const int ir = (int) item.get_global_id(2);
++    const int i2 = (int) item.get_global_id(1);
++    const int i3 = (int) item.get_global_id(0);
++    if (ir >= ne01) {
++        return;
++    }
++    const int64_t tok = (int64_t) i2 + (int64_t) i3 * n_t;
++    const float * xs = (const float *) (x + (int64_t) ir * nb01 + (int64_t) i2 * sizeof(float) + (int64_t) i3 * nb02);
++    const float * cw = (const float *) (w + (int64_t) ir * nb11);
++    const float * tp = (const float *) (dyn + tok * nb21) + nc * (ir / cph);
++    float * y = (float *) (dst + (int64_t) ir * sizeof(float) + tok * nb1);
++
++    // The twin case compares the op's half against the chain's half by 32-bit pattern, so every
++    // f32 operation is the chain's own, one at a time:
++    //   - the conv sum is ggml_sycl_ssm_conv's kernel (DC=4 unrolled, contracted to fma by the
++    //     compiler: the same fma sequence here)
++    //   - each lag is the chain's MUL kernel then its ADD kernel: a separate product, then an add;
++    //     the XOR with `opaque` (0 from the host) stops the compiler from contracting the product
++    //     into the add or regrouping the sums, as the OpenCL kernel's `opaque` does
++    //   - the residual add and the SCALE kernel's expression (x*scale + bias, contracted to fma)
++    float sumf = 0.0f;
++#pragma unroll
++    for (int i0 = 0; i0 < 4; ++i0) {
++        sumf += xs[i0] * cw[i0];
++    }
++    float o = sumf;
++    {
++#pragma clang fp contract(off)
++        // the chain's MUL kernel then its ADD kernel: a separate product, then an add. The
++        // contract(off) block keeps the compiler from fusing the product into the add (the
++        // OpenCL kernel's `opaque` XOR plays the same role); the twin case compares bits.
++        for (int lag = 0; lag < nc; ++lag) {
++            const float p = xs[nc - 1 - lag] * tp[lag];
++            o = o + p;
++        }
++        // the chain's ADD of cur: one f32 add
++        o = xs[nc - 1] + o;
++    }
++    // the SCALE node's own expression (its kernel's mad)
++    y[0] = scale * o + bias;
++}
++
++// the direct layout (0296): cur, the history's view, the taps and the stream read where they lie
++static void dyn_conv_direct_kernel(
++        const char * cur, const int64_t nb01,
++        const char * past, const int64_t nb31, const int64_t nb32,
++        const char * w, const int64_t nb11,
++        const char * dyn, const int64_t nb21, const int has_dyn,
++        const char * st, const int64_t nb41, const int has_st,
++        char * dst, const int64_t nb1,
++        const int C, const int n_t, const int nc,
++        const float scale, const float bias, const int cph,
++        const sycl::nd_item<3> & item) {
++    const int ir = (int) item.get_global_id(2);
++    const int i2 = (int) item.get_global_id(1);
++    const int i3 = (int) item.get_global_id(0);
++    if (ir >= C) {
++        return;
++    }
++    const int64_t tok = (int64_t) i2 + (int64_t) i3 * n_t;
++    const float * c = (const float *) (cur + (int64_t) ir * sizeof(float) + (int64_t) i3 * n_t * nb01);
++    const int64_t cstep = nb01 / (int64_t) sizeof(float);   // cur's token step, in floats
++    const float * p = (const float *) (past + (int64_t) ir * nb31 + (int64_t) i3 * nb32);
++    const float * cw = (const float *) (w + (int64_t) ir * nb11);
++    float * y = (float *) (dst + (int64_t) ir * sizeof(float) + tok * nb1);
++
++    // x[t .. t+nc-1]: the history's column while j < nc - 1, else cur's token j - (nc - 1)
++    const int64_t tx = i2;
++    float xv[4];
++    for (int j = 0; j < nc; ++j) {
++        const int64_t jj = tx + j;
++        xv[j] = jj < nc - 1
++            ? p[jj]
++            : c[(jj - (nc - 1)) * cstep];
++    }
++    // the chain's own steps, as dyn_conv_x_kernel: the conv sum contracted (ssm_conv's kernel),
++    // each lag a separate MUL then ADD (opaque stops contraction), the residual add, the SCALE's
++    // fma, and the stream's ADD (its own kernel)
++    float sumf = 0.0f;
++#pragma unroll
++    for (int i0 = 0; i0 < 4; ++i0) {
++        sumf += xv[i0] * cw[i0];
++    }
++    float o = sumf;
++    {
++#pragma clang fp contract(off)
++        if (has_dyn) {
++            const float * tp = (const float *) (dyn + tok * nb21) + nc * (ir / cph);
++            for (int lag = 0; lag < nc; ++lag) {
++                const float pr = xv[nc - 1 - lag] * tp[lag];
++                o = o + pr;
++            }
++        }
++        o = xv[nc - 1] + o;
++    }
++    float yv = scale * o + bias;
++    if (has_st) {
++        const float sv = *(const float *) (st + (int64_t) ir * sizeof(float) + tok * nb41);
++        yv = sv + yv;
++    }
++    y[0] = yv;
++}
++
++// ------------------------------------------------------------------------------------------------
++// CONV_STATE_STORE (patch 0362)
++// ------------------------------------------------------------------------------------------------
++// For k < kw, j < n_cols, c < C, s < S and x = T - k + j, the word slots[j, k, c, s] is the
++// history's past[x, c, s] (x < n_cols) or source i's [c - c_i, s*T + x - n_cols]; planes from kw
++// on are left as they are. The result is a view of the slots: the words go through dst's strides.
++// Words only: nothing here computes, so every bit reaches the state as it was read.
++
++static void conv_state_store_kernel(
++        const char * past, const int64_t nb_p1, const int64_t nb_p2,
++        const char * s0, const int64_t nb01,
++        const char * s1, const int64_t nb11,
++        const char * s2, const int64_t nb21,
++        const char * s3, const int64_t nb31,
++        const int c1, const int c2, const int c3,
++        char * dst, const int64_t nbd1, const int64_t nbd2, const int64_t nbd3,
++        const int n_cols, const int n_t, const int C,
++        const sycl::nd_item<3> & item) {
++    const int c  = (int) item.get_global_id(2);
++    const int kj = (int) item.get_global_id(1);
++    const int s  = (int) item.get_global_id(0);
++    if (c >= C) {
++        return;
++    }
++    const int k  = kj / n_cols;
++    const int j  = kj - k * n_cols;
++    const int x  = n_t - k + j;
++
++    const uint32_t * from;
++    if (x < n_cols) {
++        from = (const uint32_t *) (past + (int64_t) x * sizeof(uint32_t) + (int64_t) c * nb_p1 + (int64_t) s * nb_p2);
++    } else {
++        const int64_t t = (int64_t) s * n_t + (int64_t) (x - n_cols);
++        if (c >= c3) {
++            from = (const uint32_t *) (s3 + (int64_t) (c - c3) * sizeof(uint32_t) + t * nb31);
++        } else if (c >= c2) {
++            from = (const uint32_t *) (s2 + (int64_t) (c - c2) * sizeof(uint32_t) + t * nb21);
++        } else if (c >= c1) {
++            from = (const uint32_t *) (s1 + (int64_t) (c - c1) * sizeof(uint32_t) + t * nb11);
++        } else {
++            from = (const uint32_t *) (s0 + (int64_t) c * sizeof(uint32_t) + t * nb01);
++        }
++    }
++    const uint32_t v = *from;
++    *(uint32_t *) (dst + (int64_t) j * sizeof(uint32_t) + (int64_t) k * nbd1 + (int64_t) c * nbd2 + (int64_t) s * nbd3) = v;
++}
++
++}  // namespace
++
++// ------------------------------------------------------------------------------------------------
++
++void ggml_sycl_norm_clip(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
++    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
++
++    const ggml_tensor * src0 = dst->src[0];
++    const ggml_tensor * src1 = dst->src[1];
++
++    GGML_ASSERT(src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
++    GGML_ASSERT(ggml_is_contiguous_rows(src0));
++
++    const int ne0 = (int) src0->ne[0];
++    const int ne1 = (int) src0->ne[1];
++    const int ne2 = (int) src0->ne[2];
++    const int ne3 = (int) src0->ne[3];
++    const int64_t nrows = (int64_t) ne1 * ne2 * ne3;
++
++    const float threshold = ggml_get_op_params_f32(dst, 0);
++    const float eps       = ggml_get_op_params_f32(dst, 1);
++
++    const char * src1_d = src1 ? (const char *) src1->data : nullptr;
++    const int64_t nb11  = src1 ? src1->nb[1] : 0;
++    const int has_scale = src1 != nullptr;
++    // host values only: the [=] lambda is the device code, a host ggml_tensor* must not cross it
++    const char * src0_d = (const char *) src0->data;
++    const int64_t nb01 = src0->nb[1], nb02 = src0->nb[2], nb03 = src0->nb[3];
++    char * dst_d = (char *) dst->data;
++    const int64_t nb1 = dst->nb[1], nb2 = dst->nb[2], nb3 = dst->nb[3];
++
++    dpct::queue_ptr stream = ctx.stream();
++    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
++
++    const sycl::range<3> block_dims(1, 1, SYCL_NORM_CLIP_WG);
++    const sycl::range<3> block_nums(1, 1, (size_t) nrows);
++
++    stream->submit([&](sycl::handler & cgh) {
++        cgh.parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims),
++                         [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
++                             norm_clip_kernel(src0_d, nb01, nb02, nb03,
++                                              src1_d, nb11, has_scale,
++                                              dst_d, nb1, nb2, nb3,
++                                              ne0, ne1, ne2, threshold, eps, item);
++                         });
++    });
++}
++
++void ggml_sycl_depth_mix(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
++    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/4);
++
++    const ggml_tensor * blocks  = dst->src[0];
++    const ggml_tensor * cur     = dst->src[1];
++    const ggml_tensor * queries = dst->src[2];
++    const ggml_tensor * norm_w  = dst->src[3];
++
++    GGML_ASSERT(ggml_depth_mix_refuse(blocks, cur, queries, norm_w) == nullptr);
++    GGML_ASSERT(dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst));
++
++    ggml_depth_mix_plan plan;
++    ggml_depth_mix_plan_make(dst, &plan);
++
++    const float eps_states = ggml_get_op_params_f32(dst, 0);
++    const float eps_out    = ggml_get_op_params_f32(dst, 1);
++    const float scale      = ggml_get_op_params_f32(dst, 2);
++
++    dpct::queue_ptr stream = ctx.stream();
++    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
++
++    const int nsg = SYCL_DEPTH_MIX_LS / WARP_SIZE;
++    const size_t local_floats = (size_t) ((plan.k + 1) * (1 + plan.nq) + plan.nq) * nsg;
++
++    const char * blk_d = (const char *) blocks->data;
++    const char * cur_d = (const char *) cur->data;
++    const char * qry_d = (const char *) queries->data;
++    const char * nw_d  = norm_w ? (const char *) norm_w->data : nullptr;
++    const int64_t nb1 = (int64_t) plan.nb1, nb2 = (int64_t) plan.nb2, nbc1 = (int64_t) plan.nbc1;
++    const int64_t nbq1 = (int64_t) plan.nbq1, nbn1 = (int64_t) plan.nbn1;
++    const int64_t nbd1 = (int64_t) plan.nbd1, nbd2 = (int64_t) plan.nbd2;
++    char * dst_d = (char *) dst->data;
++    const int has_nw = norm_w != nullptr;
++
++    stream->submit([&](sycl::handler & cgh) {
++        sycl::local_accessor<float, 1> red_acc(sycl::range<1>(local_floats), cgh);
++        cgh.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) plan.nt) * SYCL_DEPTH_MIX_LS,
++                                           sycl::range<1>(SYCL_DEPTH_MIX_LS)),
++                         [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
++                             depth_mix_kernel(blk_d, nb1, nb2, cur_d, nbc1, qry_d, nbq1, nw_d, nbn1,
++                                              has_nw, dst_d, nbd1, nbd2,
++                                              plan.ne0, plan.k, plan.nq, eps_states, eps_out, scale,
++                                              get_pointer(red_acc), item);
++                         });
++    });
++}
++
++void ggml_sycl_loop_control(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
++    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/5);
++
++    const ggml_tensor * cur    = dst->src[0];
++    const ggml_tensor * msg    = dst->src[1];
++    const ggml_tensor * down   = dst->src[2];
++    const ggml_tensor * gain   = dst->src[3];
++    const ggml_tensor * forget = dst->src[4];
++
++    GGML_ASSERT(ggml_loop_control_refuse(cur, msg, down, gain, forget) == nullptr);
++    GGML_ASSERT(dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst));
++
++    // the kernel is the f32 one; the f16 weights are converted in the host-side copy path
++    // (ggml_loop_control_refuse admits f32 or f16 weights, all three of one type)
++    GGML_ASSERT(down->type == GGML_TYPE_F32 && gain->type == GGML_TYPE_F32 && forget->type == GGML_TYPE_F32);
++
++    const int ne0  = (int) cur->ne[0];
++    const int nt   = (int) cur->ne[1];
++    const int rank = (int) down->ne[1];
++    GGML_ASSERT(rank == GGML_LOOP_CONTROL_RANK);
++    GGML_ASSERT(ne0 % 256 == 0 && ne0 <= 256 * SYCL_LOOP_CONTROL_EL);
++
++    const float eps = ggml_get_op_params_f32(dst, 0);
++
++    dpct::queue_ptr stream = ctx.stream();
++    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
++
++    const int nsg = 256 / WARP_SIZE;   // 16 sub-groups of 16 lanes in the 256-wide work-group
++    const size_t local_floats = (size_t) (2 * nsg + 2 * nsg * rank + rank);
++
++    // host values only: the [=] lambda is the device code, a host ggml_tensor* must not cross it
++    const char * cur_d = (const char *) cur->data;
++    const char * msg_d = (const char *) msg->data;
++    const char * down_d = (const char *) down->data;
++    const char * gain_d = (const char *) gain->data;
++    const char * forget_d = (const char *) forget->data;
++    char * dst_d = (char *) dst->data;
++    const int64_t nbc1 = cur->nb[1], nbm1 = msg->nb[1], nbw1 = down->nb[1];
++    const int64_t nbg1 = gain->nb[1], nbf1 = forget->nb[1], nbd1 = dst->nb[1];
++
++    stream->submit([&](sycl::handler & cgh) {
++        sycl::local_accessor<float, 1> red_acc(sycl::range<1>(local_floats), cgh);
++        cgh.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) nt) * 256, sycl::range<1>(256)),
++                         [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
++                             loop_control_kernel(cur_d, nbc1,
++                                                 msg_d, nbm1,
++                                                 down_d, nbw1,
++                                                 gain_d, nbg1,
++                                                 forget_d, nbf1,
++                                                 dst_d, nbd1,
++                                                 ne0, nt, rank, eps, get_pointer(red_acc), item);
++                         });
++    });
++}
++
++void ggml_sycl_dyn_conv(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
++    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/5);
++
++    const ggml_tensor * x   = dst->src[0];
++    const ggml_tensor * w   = dst->src[1];
++    const ggml_tensor * dyn = dst->src[2];
++
++    GGML_ASSERT(dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst));
++
++    const float   scale = ggml_get_op_params_f32(dst, 0);
++    const float   bias  = ggml_get_op_params_f32(dst, 1);
++    const int64_t n_h   = ggml_get_op_params_i32(dst, 2);
++    const int64_t nc    = w->ne[0];
++
++    dpct::queue_ptr stream = ctx.stream();
++    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
++
++    if (ggml_get_op_params_i32(dst, 3) == GGML_DYN_CONV_LAYOUT_DIRECT) {
++        // 0296: the direct layout: cur, the history's view, the taps and the stream where they lie
++        const ggml_tensor * past = dst->src[3];
++        const ggml_tensor * st   = dst->src[4];
++        GGML_ASSERT(ggml_dyn_conv_direct_refuse(x, past, w, dyn, st) == nullptr);
++        GGML_ASSERT(nc == 4);
++        const int C   = (int) x->ne[0];
++        const int S   = (int) past->ne[2];
++        const int T   = (int) x->ne[1] / S;
++        const int cph = dyn != nullptr ? C / (int) n_h : 1;
++
++        const char * dyn_d = dyn ? (const char *) dyn->data : nullptr;
++        const int64_t nb21 = dyn ? dyn->nb[1] : 0;
++        const int has_dyn  = dyn != nullptr;
++        const char * st_d  = st ? (const char *) st->data : nullptr;
++        const int64_t nb41 = st ? st->nb[1] : 0;
++        const int has_st   = st != nullptr;
++        // host values only: the [=] lambda is the device code, a host ggml_tensor* must not cross it
++        const char * x_d    = (const char *) x->data;
++        const char * past_d = (const char *) past->data;
++        const char * w_d    = (const char *) w->data;
++        char * dst_d        = (char *) dst->data;
++        const int64_t nbx01 = x->nb[1], nbp31 = past->nb[1], nbp32 = past->nb[2], nbw11 = w->nb[1], nbd1 = dst->nb[1];
++
++        const sycl::range<3> block_dims(1, 1, 64);
++        const sycl::range<3> block_nums((size_t) S, (size_t) T, (size_t) ((C + 63) / 64));
++        stream->submit([&](sycl::handler & cgh) {
++            cgh.parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims),
++                             [=](sycl::nd_item<3> item) {
++                                 dyn_conv_direct_kernel(x_d, nbx01,
++                                                        past_d, nbp31, nbp32,
++                                                        w_d, nbw11,
++                                                        dyn_d, nb21, has_dyn,
++                                                        st_d, nb41, has_st,
++                                                        dst_d, nbd1,
++                                                        C, T, (int) nc, scale, bias, cph, item);
++                             });
++        });
++        return;
++    }
++
++    // 0294: the x layout (the chain's convolve() input)
++    GGML_ASSERT(ggml_dyn_conv_refuse(x, w, dyn) == nullptr);
++    GGML_ASSERT(nc == 4);
++    const int C   = (int) x->ne[1];
++    const int T   = (int) (x->ne[0] - (nc - 1));
++    const int S   = (int) x->ne[2];
++    const int cph = C / (int) n_h;
++
++    // host values only: the [=] lambda is the device code, a host ggml_tensor* must not cross it
++    const char * x_d   = (const char *) x->data;
++    const char * w_d   = (const char *) w->data;
++    const char * dyn_d = (const char *) dyn->data;
++    char * dst_d       = (char *) dst->data;
++    const int64_t nbx01 = x->nb[1], nbx02 = x->nb[2], nbw11 = w->nb[1], nb21 = dyn->nb[1], nbd1 = dst->nb[1];
++
++    const sycl::range<3> block_dims(1, 1, 64);
++    const sycl::range<3> block_nums((size_t) S, (size_t) T, (size_t) ((C + 63) / 64));
++    stream->submit([&](sycl::handler & cgh) {
++        cgh.parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims),
++                         [=](sycl::nd_item<3> item) {
++                             dyn_conv_x_kernel(x_d, nbx01, nbx02,
++                                               w_d, nbw11,
++                                               dyn_d, nb21,
++                                               dst_d, nbd1,
++                                               C, T, (int) nc, scale, bias, cph, item);
++                         });
++    });
++}
++
++void ggml_sycl_conv_state_store(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
++    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/6);
++
++    const ggml_tensor * past = dst->src[1];
++
++    const int n_src  = ggml_get_op_params_i32(dst, 0);
++    const int kw     = ggml_get_op_params_i32(dst, 1);
++    const int n_t    = ggml_get_op_params_i32(dst, 2);
++    const int n_cols = (int) dst->ne[0];
++    const int C      = (int) dst->ne[2];
++    const int S      = (int) dst->ne[3];
++
++    GGML_ASSERT(ggml_conv_state_store_refuse(dst->src[0], past, dst->src + 2, n_src, kw) == nullptr);
++
++    // the sources' first channels: an absent source starts at C, so no channel reaches it
++    const char * sbuf[4] = { nullptr, nullptr, nullptr, nullptr };
++    int64_t snb1[4] = { 0, 0, 0, 0 };
++    int first[4] = { 0, C, C, C };
++    int c0 = 0;
++    for (int i = 0; i < 4; ++i) {
++        const ggml_tensor * src = dst->src[2 + (i < n_src ? i : 0)];
++        sbuf[i] = (const char *) src->data;
++        snb1[i] = src->nb[1];
++        if (i < n_src) {
++            first[i] = c0;
++            c0 += (int) src->ne[0];
++        }
++    }
++    GGML_ASSERT(c0 == C);
++
++    dpct::queue_ptr stream = ctx.stream();
++    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
++
++    // host values only: the [=] lambda is the device code, a host ggml_tensor* must not cross it
++    const char * past_d = (const char *) past->data;
++    char * dst_d = (char *) dst->data;
++    const int64_t nbp1 = past->nb[1], nbp2 = past->nb[2];
++    const int64_t nbd1 = dst->nb[1], nbd2 = dst->nb[2], nbd3 = dst->nb[3];
++
++    const sycl::range<3> block_dims(1, 1, 64);
++    const sycl::range<3> block_nums((size_t) S, (size_t) ((size_t) kw * n_cols), (size_t) ((C + 63) / 64));
++    stream->submit([&](sycl::handler & cgh) {
++        cgh.parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims),
++                         [=](sycl::nd_item<3> item) {
++                             conv_state_store_kernel(past_d, nbp1, nbp2,
++                                                     sbuf[0], snb1[0], sbuf[1], snb1[1],
++                                                     sbuf[2], snb1[2], sbuf[3], snb1[3],
++                                                     first[1], first[2], first[3],
++                                                     dst_d, nbd1, nbd2, nbd3,
++                                                     n_cols, n_t, C, item);
++                         });
++    });
++}
+diff --git a/ggml/src/ggml-sycl/inkling2-ops.hpp b/ggml/src/ggml-sycl/inkling2-ops.hpp
+new file mode 100644
+index 0000000..a5b86c5
+--- /dev/null
++++ b/ggml/src/ggml-sycl/inkling2-ops.hpp
+@@ -0,0 +1,21 @@
++#pragma once
++
++#include "common.hpp"
++
++// ARC-LAB 0710: ggml-sycl support for arcint's Inkling-2 dedicated ops
++// (GGML_OP_NORM_CLIP, GGML_OP_DEPTH_MIX, GGML_OP_LOOP_CONTROL, GGML_OP_DYN_CONV,
++// GGML_OP_CONV_STATE_STORE), the SYCL counterpart of the OpenCL kernels
++// norm_clip.cl, depth_mix.cl, loop_control.cl, dyn_conv.cl, conv_direct.cl and
++// conv_store.cl. Each op keeps the CPU reference's arithmetic (ggml-cpu/ops.cpp);
++// the DYN_CONV and CONV_STATE_STORE kernels are bit-exact against the chain by
++// construction (the twin cases of test-backend-ops compare 32-bit patterns).
++
++void ggml_sycl_norm_clip(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
++
++void ggml_sycl_depth_mix(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
++
++void ggml_sycl_loop_control(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
++
++void ggml_sycl_dyn_conv(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
++
++void ggml_sycl_conv_state_store(ggml_backend_sycl_context & ctx, ggml_tensor * dst);

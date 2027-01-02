@@ -22,7 +22,7 @@
 
 --- a/ggml/src/ggml-opencl/ggml-opencl.cpp
 +++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
-@@ -9043,6 +9043,43 @@ static void ggml_backend_opencl_set_tensor_async(ggml_backend_t backend, ggml_te
+@@ -9043,7 +9043,44 @@ static void ggml_backend_opencl_set_tensor_async(ggml_backend_t backend, ggml_te
  static void ggml_backend_opencl_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
 -    (void) backend;
 -    (void) tensor;
@@ -72,7 +72,7 @@
 +    CL_CHECK(clEnqueueReadBuffer(bc->queue, extra->data_device, CL_FALSE,
 +            extra->offset + tensor->view_offs + offset, size, data, 0, NULL, NULL));
  }
-@@ -11471,7 +11508,11 @@ static const ggml_backend_i ggml_backend_opencl_interface = {
+@@ -11471,3 +11508,5 @@ static const ggml_backend_i ggml_backend_opencl_interface = {
      /* .set_tensor_async        = */ ggml_backend_opencl_set_tensor_async,
 -    /* .get_tensor_async        = */ NULL,
 +    // Opt-in via GGML_OPENCL_GET_TENSOR_ASYNC=1 during B70 bring-up; once proven,

@@ -1,0 +1,315 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Fri, 01 Jan 2027 13:15:00 +0100
+Subject: [PATCH] sycl: 0769 - eliminate silent private-VRAM local arrays in depth_mix & gdn_rpl (TQ #541)
+
+An Xe2 ISA audit (bmg-g21 AOT disassembly) found two hot ggml-sycl
+kernels where runtime-indexed local C arrays bypassed ocloc's spill
+diagnostic and silently lowered to private VRAM (store.ugm.wb.wb /
+ss[a0.0]) and indirect register-file indexing (r[a0.]):
+
+1. ggml/src/ggml-sycl/inkling2-ops.cpp (ggml_sycl_depth_mix):
+   - Replace pointer arrays rows[7]/rows4[7] and qptr[4] with inline
+     register address arithmetic (get_row/get_row4 lambdas + scalar
+     qptr0..qptr3 and dq0..dq3).
+   - Unroll the state (SYCL_DEPTH_MIX_STATE) and output-chunk (k4 < 4)
+     loops with compile-time indices and s_i < ns / idx < n4 guards so
+     inv[], dotv[], pw[], and out4[] stay 100% in GRFs.
+   - Eliminates 3x store.ugm.wb.wb (56 B private-VRAM writes per WG) +
+     in-loop private load.ugm.d64x1t + 20x r[a0.] indirect GRF ops ->
+     0 priv_st, 0 ss[], 0 r[a0.] in bmg-g21 ISA, 0 warnings / 0 spills
+     on both bmg-g21 and bmg-g31 AOT.
+
+2. ggml/src/ggml-sycl/gated_delta_net.cpp (launch_gated_delta_net_rpl):
+   - Replace per-work-item float dl[C] array (indexed by runtime lane)
+     with a single scalar register float dl_lane updated via
+     dl_lane = (lane == c) ? delta_col : dl_lane inside the unrolled
+     c-loop.
+   - Eliminates 5x ss[a0.0] scratch-VRAM ops per token -> 100% clean
+     (0 priv_st, 0 ss[], 0 r[a0.], 0 spills on both bmg-g21 & bmg-g31).
+
+Zero new switches. Zero functional changes.
+
+Co-Authored-By: Antigravity <noreply@example.invalid>
+---
+--- a/ggml/src/ggml-sycl/inkling2-ops.cpp
++++ b/ggml/src/ggml-sycl/inkling2-ops.cpp
+@@ -132,21 +132,19 @@
+     const int ns   = k + 1;
+     const int np   = ns * (1 + nq);   // the first reduction's quantities; the norm's sit past them
+ 
+-    // the row of state s at this token (blocks are k rows, cur is the last state)
+-    const float * rows[SYCL_DEPTH_MIX_STATE];
+-#pragma unroll
+-    for (int s = 0; s < SYCL_DEPTH_MIX_STATE; ++s) {
+-        rows[s] = (s < k)
+-            ? (const float *) (blk + (int64_t) s * nb1 + (int64_t) t * nb2)
+-            : (const float *) (cur + (int64_t) t * nbc1);
+-    }
++    // compute state row pointers inline in registers (zero private-VRAM array)
++    const char *  blk_t = blk + (int64_t) t * nb2;
++    const float * cur_t = (const float *) (cur + (int64_t) t * nbc1);
++    auto get_row = [&](int s) -> const float * {
++        return (s < k) ? (const float *) (blk_t + (int64_t) s * nb1) : cur_t;
++    };
+ 
+     // pass A: sum of squares each state, and the query dots; streamed from L1/L2, the sub-groups
+     // reduce in registers, the partials land in SLM (one float a sub-group a quantity)
+ #pragma unroll
+     for (int s = 0; s < SYCL_DEPTH_MIX_STATE; ++s) {
+         if (s < ns) {
+-            const float * src = rows[s];
++            const float * src = get_row(s);
+             float v = 0.0f;
+ #pragma unroll
+             for (int i = 0; i < SYCL_DEPTH_MIX_EL; ++i) {
+@@ -168,7 +166,7 @@
+ #pragma unroll
+             for (int s = 0; s < SYCL_DEPTH_MIX_STATE; ++s) {
+                 if (s < ns) {
+-                    const float * src = rows[s];
++                    const float * src = get_row(s);
+                     float d = 0.0f;
+ #pragma unroll
+                     for (int i = 0; i < SYCL_DEPTH_MIX_EL; ++i) {
+@@ -247,7 +245,7 @@
+ #pragma unroll
+                 for (int s = 0; s < SYCL_DEPTH_MIX_STATE; ++s) {
+                     if (s < ns) {
+-                        o += pw[s] * rows[s][lane + i * SYCL_DEPTH_MIX_LS];
++                        o += pw[s] * get_row(s)[lane + i * SYCL_DEPTH_MIX_LS];
+                     }
+                 }
+                 outv[i] = o;
+@@ -850,97 +848,120 @@
+                 constexpr int NSG = SYCL_DEPTH_MIX_LS / 16;
+                 float *     red  = get_pointer(red_acc);
+ 
+-                const sycl::float4 * rows4[SYCL_DEPTH_MIX_STATE];
+-                #pragma unroll
+-                for (int s_i = 0; s_i < SYCL_DEPTH_MIX_STATE; ++s_i) {
+-                    rows4[s_i] = (s_i < kk)
+-                        ? reinterpret_cast<const sycl::float4 *>(blk_d + (int64_t) s_i * nb1 + (int64_t) t * nb2)
+-                        : reinterpret_cast<const sycl::float4 *>(cur_d + (int64_t) t * nbc1);
+-                }
+-                const sycl::float4 * qptr[SYCL_DEPTH_MIX_Q];
+-                #pragma unroll
+-                for (int q = 0; q < SYCL_DEPTH_MIX_Q; ++q) {
+-                    qptr[q] = (q < nq) ? reinterpret_cast<const sycl::float4 *>(qry_d + (int64_t) q * nbq1) : nullptr;
+-                }
++                // Compute row pointers inline in registers (eliminates private-VRAM rows4[7] spill & r[a0.] loads)
++                const char *         blk_t  = blk_d + (int64_t) t * nb2;
++                const sycl::float4 * cur_t4 = reinterpret_cast<const sycl::float4 *>(cur_d + (int64_t) t * nbc1);
++                auto get_row4 = [&](int s_i) -> const sycl::float4 * {
++                    return (s_i < kk)
++                        ? reinterpret_cast<const sycl::float4 *>(blk_t + (int64_t) s_i * nb1)
++                        : cur_t4;
++                };
++                const sycl::float4 * qptr0 = (0 < nq) ? reinterpret_cast<const sycl::float4 *>(qry_d + (int64_t) 0 * nbq1) : nullptr;
++                const sycl::float4 * qptr1 = (1 < nq) ? reinterpret_cast<const sycl::float4 *>(qry_d + (int64_t) 1 * nbq1) : nullptr;
++                const sycl::float4 * qptr2 = (2 < nq) ? reinterpret_cast<const sycl::float4 *>(qry_d + (int64_t) 2 * nbq1) : nullptr;
++                const sycl::float4 * qptr3 = (3 < nq) ? reinterpret_cast<const sycl::float4 *>(qry_d + (int64_t) 3 * nbq1) : nullptr;
+ 
+                 // Single pass over each state row s_i: sum-of-squares + all nq query dots
+                 for (int s_i = 0; s_i < ns; ++s_i) {
+-                    const sycl::float4 * src4 = rows4[s_i];
++                    const sycl::float4 * src4 = get_row4(s_i);
+                     float v = 0.0f;
+-                    float dq[SYCL_DEPTH_MIX_Q] = { 0.0f, 0.0f, 0.0f, 0.0f };
++                    float dq0 = 0.0f, dq1 = 0.0f, dq2 = 0.0f, dq3 = 0.0f;
+                     for (int idx = lane; idx < n4; idx += SYCL_DEPTH_MIX_LS) {
+                         const sycl::float4 xv = src4[idx];
+                         v += sycl::dot(xv, xv);
+-                        #pragma unroll
+-                        for (int q = 0; q < SYCL_DEPTH_MIX_Q; ++q) {
+-                            if (q < nq) {
+-                                dq[q] += sycl::dot(xv, qptr[q][idx]);
+-                            }
+-                        }
++                        if (0 < nq) { dq0 += sycl::dot(xv, qptr0[idx]); }
++                        if (1 < nq) { dq1 += sycl::dot(xv, qptr1[idx]); }
++                        if (2 < nq) { dq2 += sycl::dot(xv, qptr2[idx]); }
++                        if (3 < nq) { dq3 += sycl::dot(xv, qptr3[idx]); }
+                     }
+                     v = sycl::reduce_over_group(sg_g, v, sycl::plus<float>());
+                     if (sl == 0) {
+                         red[s_i * NSG + sg] = v;
+                     }
+-                    #pragma unroll
+-                    for (int q = 0; q < SYCL_DEPTH_MIX_Q; ++q) {
+-                        if (q < nq) {
+-                            float dv = sycl::reduce_over_group(sg_g, dq[q], sycl::plus<float>());
+-                            if (sl == 0) {
+-                                red[(ns + q * ns + s_i) * NSG + sg] = dv;
+-                            }
+-                        }
+-                    }
++                    if (0 < nq) { float dv = sycl::reduce_over_group(sg_g, dq0, sycl::plus<float>()); if (sl == 0) red[(ns + 0 * ns + s_i) * NSG + sg] = dv; }
++                    if (1 < nq) { float dv = sycl::reduce_over_group(sg_g, dq1, sycl::plus<float>()); if (sl == 0) red[(ns + 1 * ns + s_i) * NSG + sg] = dv; }
++                    if (2 < nq) { float dv = sycl::reduce_over_group(sg_g, dq2, sycl::plus<float>()); if (sl == 0) red[(ns + 2 * ns + s_i) * NSG + sg] = dv; }
++                    if (3 < nq) { float dv = sycl::reduce_over_group(sg_g, dq3, sycl::plus<float>()); if (sl == 0) red[(ns + 3 * ns + s_i) * NSG + sg] = dv; }
+                 }
+                 item.barrier(sycl::access::fence_space::local_space);
+ 
++                // Compile-time unrolled state/chunk indices keep inv[], dotv[], pw[], out4[] 100% in GRFs
+                 float inv[SYCL_DEPTH_MIX_STATE];
+-                for (int s_i = 0; s_i < ns; ++s_i) {
+-                    float tot = 0.0f;
+-                    #pragma unroll
+-                    for (int p_i = 0; p_i < NSG; ++p_i) {
+-                        tot += red[s_i * NSG + p_i];
++                #pragma unroll
++                for (int s_i = 0; s_i < SYCL_DEPTH_MIX_STATE; ++s_i) {
++                    if (s_i < ns) {
++                        float tot = 0.0f;
++                        #pragma unroll
++                        for (int p_i = 0; p_i < NSG; ++p_i) {
++                            tot += red[s_i * NSG + p_i];
++                        }
++                        inv[s_i] = sycl::rsqrt(tot / (float) ne0 + eps_states);
++                    } else {
++                        inv[s_i] = 0.0f;
+                     }
+-                    inv[s_i] = sycl::rsqrt(tot / (float) ne0 + eps_states);
+                 }
+ 
+                 for (int q = 0; q < nq; ++q) {
+                     float dotv[SYCL_DEPTH_MIX_STATE];
+                     float mx = -INFINITY;
+-                    for (int s_i = 0; s_i < ns; ++s_i) {
+-                        float tot = 0.0f;
+-                        #pragma unroll
+-                        for (int p_i = 0; p_i < NSG; ++p_i) {
+-                            tot += red[(ns + q * ns + s_i) * NSG + p_i];
++                    #pragma unroll
++                    for (int s_i = 0; s_i < SYCL_DEPTH_MIX_STATE; ++s_i) {
++                        if (s_i < ns) {
++                            float tot = 0.0f;
++                            #pragma unroll
++                            for (int p_i = 0; p_i < NSG; ++p_i) {
++                                tot += red[(ns + q * ns + s_i) * NSG + p_i];
++                            }
++                            dotv[s_i] = tot;
++                            mx = sycl::fmax(mx, scale * inv[s_i] * tot);
++                        } else {
++                            dotv[s_i] = 0.0f;
+                         }
+-                        dotv[s_i] = tot;
+-                        mx = sycl::fmax(mx, scale * inv[s_i] * tot);
+                     }
+                     float pw[SYCL_DEPTH_MIX_STATE];
+                     float tot = 0.0f;
+-                    for (int s_i = 0; s_i < ns; ++s_i) {
+-                        pw[s_i] = sycl::exp(scale * inv[s_i] * dotv[s_i] - mx);
+-                        tot += pw[s_i];
++                    #pragma unroll
++                    for (int s_i = 0; s_i < SYCL_DEPTH_MIX_STATE; ++s_i) {
++                        if (s_i < ns) {
++                            pw[s_i] = sycl::exp(scale * inv[s_i] * dotv[s_i] - mx);
++                            tot += pw[s_i];
++                        } else {
++                            pw[s_i] = 0.0f;
++                        }
+                     }
+                     const float inv_tot = 1.0f / tot;
+-                    for (int s_i = 0; s_i < ns; ++s_i) {
+-                        pw[s_i] = pw[s_i] * inv_tot * inv[s_i];
++                    #pragma unroll
++                    for (int s_i = 0; s_i < SYCL_DEPTH_MIX_STATE; ++s_i) {
++                        if (s_i < ns) {
++                            pw[s_i] = pw[s_i] * inv_tot * inv[s_i];
++                        }
+                     }
+ 
+                     sycl::float4 out4[4];
+-                    int k4 = 0;
+-                    for (int idx = lane; idx < n4; idx += SYCL_DEPTH_MIX_LS) {
+-                        sycl::float4 o(0.0f);
+-                        for (int s_i = 0; s_i < ns; ++s_i) {
+-                            o += pw[s_i] * rows4[s_i][idx];
++                    #pragma unroll
++                    for (int k4 = 0; k4 < 4; ++k4) {
++                        const int idx = lane + k4 * SYCL_DEPTH_MIX_LS;
++                        if (idx < n4) {
++                            sycl::float4 o(0.0f);
++                            #pragma unroll
++                            for (int s_i = 0; s_i < SYCL_DEPTH_MIX_STATE; ++s_i) {
++                                if (s_i < ns) {
++                                    o += pw[s_i] * get_row4(s_i)[idx];
++                                }
++                            }
++                            out4[k4] = o;
++                        } else {
++                            out4[k4] = sycl::float4(0.0f);
+                         }
+-                        out4[k4++] = o;
+                     }
+                     sycl::float4 * o4 = reinterpret_cast<sycl::float4 *>(dst_d + (int64_t) q * nbd2 + (int64_t) t * nbd1);
+                     if (has_nw) {
+                         float vv = 0.0f;
+-                        for (int j = 0; j < k4; ++j) {
+-                            vv += sycl::dot(out4[j], out4[j]);
++                        #pragma unroll
++                        for (int k4 = 0; k4 < 4; ++k4) {
++                            if (lane + k4 * SYCL_DEPTH_MIX_LS < n4) {
++                                vv += sycl::dot(out4[k4], out4[k4]);
++                            }
+                         }
+                         vv = sycl::reduce_over_group(sg_g, vv, sycl::plus<float>());
+                         if (sl == 0) {
+@@ -954,15 +975,21 @@
+                         }
+                         const float onorm = sycl::rsqrt(tot2 / (float) ne0 + eps_out);
+                         const sycl::float4 * w4 = reinterpret_cast<const sycl::float4 *>(nw_d + (int64_t) q * nbn1);
+-                        int j = 0;
+-                        for (int idx = lane; idx < n4; idx += SYCL_DEPTH_MIX_LS) {
+-                            o4[idx] = out4[j++] * onorm * w4[idx];
++                        #pragma unroll
++                        for (int k4 = 0; k4 < 4; ++k4) {
++                            const int idx = lane + k4 * SYCL_DEPTH_MIX_LS;
++                            if (idx < n4) {
++                                o4[idx] = out4[k4] * onorm * w4[idx];
++                            }
+                         }
+                         item.barrier(sycl::access::fence_space::local_space);
+                     } else {
+-                        int j = 0;
+-                        for (int idx = lane; idx < n4; idx += SYCL_DEPTH_MIX_LS) {
+-                            o4[idx] = out4[j++];
++                        #pragma unroll
++                        for (int k4 = 0; k4 < 4; ++k4) {
++                            const int idx = lane + k4 * SYCL_DEPTH_MIX_LS;
++                            if (idx < n4) {
++                                o4[idx] = out4[k4];
++                            }
+                         }
+                     }
+                 }
+--- a/ggml/src/ggml-sycl/gated_delta_net.cpp
++++ b/ggml/src/ggml-sycl/gated_delta_net.cpp
+@@ -989,7 +989,7 @@
+         float out_lane = 0.0f;
+         const float g_val = sycl::native::exp(*g_t);
+ 
+-        float dl[C];
++        float dl_lane = 0.0f;
+ #pragma unroll
+         for (int c = 0; c < C; c++) {
+             // x: kv[col] = (S^T k)[col], y: (S^T q)[col]
+@@ -1003,7 +1003,7 @@
+ 
+             // delta[col] = (v[col] - g * kv[col]) * beta
+             const float delta_col = (v_reg[c] - g_val * acc.x()) * beta_val;
+-            dl[c]                 = delta_col;
++            dl_lane               = (lane == c) ? delta_col : dl_lane;
+ 
+             // S[i][col] = g * S[i][col] + k[i] * delta[col]
+ #pragma unroll
+@@ -1034,7 +1034,7 @@
+         } else if (t > t_base) {
+             float * rt = rec_out + (t - t_base - 1) * R;
+             if (lane < C) {
+-                rt[h_idx * S_v + col0 + lane] = dl[lane];
++                rt[h_idx * S_v + col0 + lane] = dl_lane;
+             }
+ #pragma unroll
+             for (int r = 0; r < rows_per_lane; r++) {

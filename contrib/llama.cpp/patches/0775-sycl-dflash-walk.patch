@@ -1,0 +1,438 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Fri, 01 Jan 2027 17:00:00 +0100
+Subject: [PATCH] sycl: 0775 - ggml_backend_sycl_dflash_walk: the DFlash2 lattice walk on the device
+
+DFlash2's selector lattice sits in the draft context's h_nextn device buffer
+(llama_set_embeddings_nextn_dev) and the serving side walked it on the host
+after pulling every block's rows back. On SYCL that pull is the only path:
+llama_context::dflash_walk_dev resolves its kernel through the backend
+registry's get_proc_address as "ggml_backend_opencl_dflash_walk" - an
+OpenCL-only name - so the pointer is null and every round falls back to the
+host walk over the [n_rows, stride] lattice. ARCINT_DFLASH_WALK is
+structurally dead on SYCL, not merely unproven (movetosycl §27).
+
+ggml-sycl gains the twin. dflash-walk.cpp carries 0600's kernel_dflash_walk
+rule in SYCL: one work-group a draft lane, 16 work-items in the sub-group
+(the reqd_sub_group_size(16) attribute, as inkling2-ops.cpp's kernels carry).
+Row 0 of a block is the anchor's and is skipped; from row 1 on the pick is the
+argmax of the transition row of the previous pick (a tie keeps the lowest
+index - the host walk's std::max_element rule, through
+sycl::reduce_over_group with sycl::maximum<float> then sycl::minimum<int>),
+stopped before drafting a pick whose softmax mass is below p_min, at most
+max_draft and n_max each. ggml_backend_sycl_dflash_walk refuses what the
+OpenCL proc refuses (a lattice shape the tensor cannot answer, top_k +
+top_k^2 > stride, a block past the buffer's rows) and copies back the same
+(n_parts * max_draft + n_parts) int32: the rows stay on the card. The
+registry serves it as "ggml_backend_sycl_dflash_walk"; llama-context.cpp's
+dflash dispatch resolves the SYCL proc when the OpenCL one is null, so a
+round walks the lattice on either card.
+
+tests/test-sycl-dflash-walk.cpp mirrors test-opencl-dflash-walk: the picks,
+the budget, the p_min stop, a tie's lowest index, a skipped lane and the
+refusals, against the host rule on synthetic lattices. It skips without a
+card. Like 0751's test-sycl-verify-walk it is added as a source and
+deliberately not registered as a ctest target here: the shared-ggml SYCL
+configuration that builds the llama.cpp test targets carries
+-fsycl-targets without -fsycl on libggml.so's link line, which icpx
+rejects. The card row below is the standalone binary linked against the
+static libggml-sycl.a.
+
+Evidence class: code + measured-here. The kernel transposes 0600's
+dflash_walk.cl rule to SYCL - the same strided lane loop, the same
+group-reduce pair, the same p_min stop - and the proc's contract and refusals
+are the OpenCL proc's at ggml-opencl.cpp. On Arc Pro B60 (8086:e211, Xe2
+bmg-g21, oneAPI 2026.1.1, JIT spir64) the standalone test reports
+"dflash-walk: 6 checks, 0 failed" (rc=0); its red case (a tie keeping the
+highest index instead of the lowest) reports "6 checks, 3 failed" (rc=1) on
+the greedy, budget and ties cases. Zero new switches: the proc is resolved
+only where the OpenCL one is null, and ARCINT_DFLASH_WALK keeps its pinned
+default.
+
+Co-Authored-By: pi ds41-flash <noreply@example.invalid>
+
+---
+diff --git a/ggml/src/ggml-sycl/dflash-walk.cpp b/ggml/src/ggml-sycl/dflash-walk.cpp
+new file mode 100644
+index 0000000..4a9e73a
+--- /dev/null
++++ b/ggml/src/ggml-sycl/dflash-walk.cpp
+@@ -0,0 +1,160 @@
++// DFlash2's selector lattice walk on the device (0777), the SYCL twin of the OpenCL kernel
++// kernel_dflash_walk in ggml-opencl/kernels/dflash_walk.cl (patch 0600): one work-group a draft
++// lane, 16 work-items in the sub-group. A row of the lattice is `stride` floats - the first top_k
++// are the candidate token ids, then top_k transition rows of top_k scores. Row 0 is the anchor's
++// and is skipped; from row 1 on the pick is the argmax of the transition row of the previous pick
++// (lowest index on a tie, the host walk's std::max_element rule), stopped before drafting a pick
++// whose softmax mass is below p_min. The drafted ids and their counts cross back; the rows stay on
++// the card.
++#include "dflash-walk.hpp"
++
++#include "common.hpp"
++#include "ggml-backend-impl.h"   // the complete ggml_backend: the proc reads backend->context
++
++#include <cstdint>
++
++namespace {
++
++// One work-group a draft lane, 16 work-items in the sub-group: the walk over the lane's lattice
++// rows in place. `beg[part]` is the lane's first row in the lattice buffer (-1: no lane), `n_max`
++// its budget; the ids land in out_ids[part * max_draft ..], the count in out_count[part].
++void dflash_walk_sycl(const float * lattice, const int32_t * beg, const int32_t * n_max, int32_t * out_ids,
++                      int32_t * out_count, const int n_rows, const int stride, const int top_k, const float p_min,
++                      const int max_draft, const int n_parts, queue_ptr stream) {
++    const int          block_size = 16;
++    const sycl::range<1> block_dims((size_t) block_size);
++    const sycl::range<1> grid_dims((size_t) n_parts);
++
++    stream->submit([&](sycl::handler & cgh) {
++        cgh.parallel_for(sycl::nd_range<1>(grid_dims * block_dims, block_dims),
++                         [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
++                             const auto sg   = item.get_sub_group();
++                             const int  part = (int) item.get_group(0);
++                             const int  lane = (int) item.get_local_id(0);
++                             if (part >= n_parts) {
++                                 return;
++                             }
++                             const int b    = beg[part];
++                             const int nmax = n_max[part] < max_draft ? n_max[part] : max_draft;
++
++                             int32_t * ids   = out_ids + (size_t) part * (size_t) max_draft;
++                             int32_t * count_out = out_count + part;
++
++                             if (b < 0 || nmax <= 0 || top_k <= 0 || top_k + top_k * top_k > stride) {
++                                 if (lane == 0) {
++                                     count_out[0] = 0;
++                                 }
++                                 return;
++                             }
++
++                             const float * base = lattice + (size_t) b * (size_t) stride;
++
++                             int pred  = 0;
++                             int count = 0;
++
++                             for (int i = 1; i < n_rows && count < nmax; ++i) {
++                                 const float * row    = base + (size_t) i * (size_t) stride;
++                                 const float * scores = row + top_k + pred * top_k;
++
++                                 // the local best over the lane's strided indices; a tie keeps the lower index
++                                 float best_v = -INFINITY;
++                                 int   best_j = top_k;
++                                 for (int j = lane; j < top_k; j += 16) {
++                                     const float v = scores[j];
++                                     if (v > best_v || (v == best_v && j < best_j)) {
++                                         best_v = v;
++                                         best_j = j;
++                                     }
++                                 }
++                                 const float gmax = sycl::reduce_over_group(sg, best_v, sycl::maximum<float>());
++                                 const int   cand = (best_v == gmax) ? best_j : top_k;
++                                 const int   best = sycl::reduce_over_group(sg, cand, sycl::minimum<int>());
++
++                                 if (p_min > 0.0f) {
++                                     float lsum = 0.0f;
++                                     for (int j = lane; j < top_k; j += 16) {
++                                         lsum += sycl::exp(scores[j] - gmax);
++                                     }
++                                     const float sum = sycl::reduce_over_group(sg, lsum, sycl::plus<float>());
++                                     if (1.0f / sum < p_min) {
++                                         break;
++                                     }
++                                 }
++
++                                 if (lane == 0) {
++                                     ids[count] = (int) row[best];
++                                 }
++                                 ++count;
++                                 pred = best;
++                             }
++
++                             if (lane == 0) {
++                                 count_out[0] = count;
++                             }
++                         });
++    });
++}
++
++} // namespace
++
++// DFlash2's selector lattice walk on the device: the h_nextn rows of a draft decode are read in
++// place, one work-group a draft lane, and only the drafted ids and counts cross back to the caller
++// (n_parts * max_draft + n_parts int32). The caller synchronizes the graph's write event first.
++// Returns false where the shape or a precondition fails, and the caller keeps its host walk. The
++// SYCL twin of ggml_backend_opencl_dflash_walk (0600), same contract and same refusals.
++bool ggml_backend_sycl_dflash_walk(ggml_backend_t backend, const ggml_tensor * lattice, int n_parts,
++                                   const int32_t * beg, const int32_t * n_max, int n_rows, int top_k,
++                                   float p_min, int max_draft, int32_t * out_ids, int32_t * out_count) {
++    if (backend == nullptr || backend->context == nullptr || lattice == nullptr || beg == nullptr ||
++        n_max == nullptr || out_ids == nullptr || out_count == nullptr) {
++        return false;
++    }
++    ggml_backend_sycl_context * ctx = (ggml_backend_sycl_context *) backend->context;
++    if (lattice->type != GGML_TYPE_F32 || lattice->ne[0] <= 0 || lattice->ne[1] <= 0 || lattice->ne[2] != 1 ||
++        lattice->ne[3] != 1 || lattice->nb[1] != (size_t) lattice->ne[0] * sizeof(float)) {
++        return false;
++    }
++    const int stride = (int) lattice->ne[0];
++    if (n_parts <= 0 || n_rows <= 0 || top_k <= 0 || max_draft <= 0 ||
++        (long long) top_k + (long long) top_k * (long long) top_k > (long long) stride ||
++        (long long) n_parts * (long long) max_draft > (long long) INT32_MAX) {
++        return false;
++    }
++    for (int p = 0; p < n_parts; ++p) {
++        const int b = beg[p];
++        if (b < 0) {
++            continue;
++        }
++        if ((long long) b + (long long) n_rows > (long long) lattice->ne[1]) {
++            return false;
++        }
++    }
++    // SYCL tensors carry their device pointer in ->data (views included: ggml sets it to
++    // view_src->data + view_offs), so the lattice rows are read where they lie
++    const float * lattice_dev = static_cast<const float *>(lattice->data);
++    if (lattice_dev == nullptr) {
++        return false;
++    }
++
++    queue_ptr stream = ctx->stream();
++    // one scratch: the lane inputs (beg then n_max, host -> device) and the answer (the ids the
++    // walk kernel writes, then the counts; device -> host). The pool is the established
++    // temporary-scratch allocation (ggml_sycl_pool_alloc), freed on scope exit - after the answer's
++    // copy back has waited.
++    ggml_sycl_pool_alloc<int32_t> scratch(ctx->pool(), (size_t) 2 * (size_t) n_parts +
++                                                         (size_t) n_parts * (size_t) max_draft + (size_t) n_parts);
++    int32_t * in_dev  = scratch.ptr;
++    int32_t * ids_dev = scratch.ptr + 2 * n_parts;
++    int32_t * cnt_dev = ids_dev + (size_t) n_parts * (size_t) max_draft;
++
++    SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(in_dev, beg, (size_t) n_parts * sizeof(int32_t)).wait()));
++    SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(in_dev + n_parts, n_max, (size_t) n_parts * sizeof(int32_t)).wait()));
++
++    dflash_walk_sycl(lattice_dev, in_dev, in_dev + n_parts, ids_dev, cnt_dev, n_rows, stride, top_k, p_min,
++                     max_draft, n_parts, stream);
++
++    SYCL_CHECK(CHECK_TRY_ERROR(
++            stream->memcpy(out_ids, ids_dev, (size_t) n_parts * (size_t) max_draft * sizeof(int32_t)).wait()));
++    SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(out_count, cnt_dev, (size_t) n_parts * sizeof(int32_t)).wait()));
++    return true;
++}
+diff --git a/ggml/src/ggml-sycl/dflash-walk.hpp b/ggml/src/ggml-sycl/dflash-walk.hpp
+new file mode 100644
+index 0000000..6f1c810
+--- /dev/null
++++ b/ggml/src/ggml-sycl/dflash-walk.hpp
+@@ -0,0 +1,21 @@
++#pragma once
++
++#include "common.hpp"
++
++// 0777: DFlash2's selector lattice walk on the device, the SYCL twin of the OpenCL proc
++// (ggml_backend_opencl_dflash_walk, patch 0600). A DFlash2 draft round leaves its selector
++// lattice in the draft context's h_nextn device buffer; walking it on the card - one work-group
++// a draft lane, 16 work-items in the sub-group - reads the rows where they lie and copies back
++// only the drafted ids and their counts (n_parts * max_draft + n_parts int32) instead of the
++// [n_rows, stride] lattice. The rule is the host walk's (src/exec/dflash_walk.h at the caller,
++// common/speculative.cpp at the pin): row 0 is the anchor's and is not read; from row 1 on the
++// pick is the argmax of the transition row of the previous pick (lowest index on a tie), stopped
++// before drafting a pick whose softmax mass is below p_min, at most max_draft and n_max each.
++//
++// Resolved through the backend registry's get_proc_address as
++// "ggml_backend_sycl_dflash_walk"; the caller (llama_context::dflash_walk_dev) waits the h_nextn
++// write event first. Returns false where the shape or a precondition fails, and the caller keeps
++// its host walk.
++bool ggml_backend_sycl_dflash_walk(ggml_backend_t backend, const ggml_tensor * lattice, int n_parts,
++                                   const int32_t * beg, const int32_t * n_max, int n_rows, int top_k,
++                                   float p_min, int max_draft, int32_t * out_ids, int32_t * out_count);
+diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
+index 24c1f3e..6821327 100644
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -107,6 +107,7 @@ thread_local const char * g_sycl_ftrace_kernel = nullptr;
+ #include "ggml-sycl/cross_entropy_loss.hpp"
+ #include "ggml-sycl/inkling2-ops.hpp"
+ #include "ggml-sycl/verify-walk.hpp"
++#include "ggml-sycl/dflash-walk.hpp"
+ 
+ #define MEM_SIZE_2M	0x00200000
+ #define MEM_SIZE_1G	0x40000000
+@@ -10065,6 +10066,16 @@ static void *ggml_backend_sycl_reg_get_proc_address(ggml_backend_reg_t reg, cons
+         return (void *)ggml_backend_sycl_verify_walk;
+     }
+ 
++    // 0777: DFlash2's selector lattice walk on the device - the SYCL twin of the OpenCL proc
++    // (ggml_backend_opencl_dflash_walk, patch 0600). A draft round's selector lattice sits in the
++    // draft context's h_nextn device buffer; the walk runs one work-group a draft lane over the
++    // rows in place and copies back only the drafted ids and counts (n_parts * max_draft +
++    // n_parts int32), replacing the [n_rows, stride] lattice pull and the host walk. Resolved
++    // through the backend registry's get_proc_address as "ggml_backend_sycl_dflash_walk".
++    if (strcmp(name, "ggml_backend_sycl_dflash_walk") == 0) {
++        return (void *)ggml_backend_sycl_dflash_walk;
++    }
++
+     // SYCL doesn't support registering host memory, left here for reference
+     // "ggml_backend_register_host_buffer"
+     // "ggml_backend_unregister_host_buffer"
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index a9b7c1a..897d342 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -2656,7 +2656,14 @@ bool llama_context::dflash_walk_dev(int32_t n_parts, const int32_t * beg, const
+     }
+     typedef bool (*dflash_walk_fn)(ggml_backend_t, const ggml_tensor *, int, const int32_t *, const int32_t *, int, int,
+                                    float, int, int32_t *, int32_t *);
+-    const dflash_walk_fn fn = (dflash_walk_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_opencl_dflash_walk");
++    dflash_walk_fn fn = (dflash_walk_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_opencl_dflash_walk");
++    // 0777: the SYCL twin. The name above is the OpenCL proc's; on a SYCL backend it is null and
++    // the device walk was structurally dead (every round fell back to the host walk over the
++    // pulled lattice). Resolve the SYCL proc when there is no OpenCL one - same contract, same
++    // refusals, so a round walks the lattice on either card.
++    if (fn == nullptr) {
++        fn = (dflash_walk_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_sycl_dflash_walk");
++    }
+     if (fn == nullptr) {
+         return false;
+     }
+diff --git a/tests/test-sycl-dflash-walk.cpp b/tests/test-sycl-dflash-walk.cpp
+new file mode 100644
+index 0000000..c13a532
+--- /dev/null
++++ b/tests/test-sycl-dflash-walk.cpp
+@@ -0,0 +1,137 @@
++// The SYCL DFlash2 lattice walk (patch 0777): the backend's proc over a device-resident lattice
++// against the host walk's rule on synthetic lattices - the picks, a tie's lowest index, the p_min
++// stop, a skipped lane, and the refusals (the selector's precondition, a block past the buffer).
++// The SYCL twin of test-opencl-dflash-walk (0600); skips without a card.
++#include "ggml.h"
++#include "ggml-backend.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <vector>
++
++typedef bool (*walk_fn)(ggml_backend_t, const ggml_tensor *, int, const int32_t *, const int32_t *, int, int, float,
++                        int, int32_t *, int32_t *);
++
++static std::vector<int> walk_ref(const float * rows, int n_rows, int stride, int top_k, float p_min, int n_max) {
++    std::vector<int> out;
++    if (rows == nullptr || top_k <= 0 || n_max <= 0 ||
++        static_cast<size_t>(top_k) + static_cast<size_t>(top_k) * static_cast<size_t>(top_k) > static_cast<size_t>(stride)) {
++        return out;
++    }
++    const size_t k = static_cast<size_t>(top_k);
++    size_t pred = 0;
++    for (size_t i = 1; i < static_cast<size_t>(n_rows) && static_cast<int>(out.size()) < n_max; ++i) {
++        const float * row = rows + i * stride;
++        const float * scores = row + k + pred * k;
++        pred = static_cast<size_t>(std::max_element(scores, scores + k) - scores);
++        if (p_min > 0.0f) {
++            float sum = 0.0f;
++            for (size_t j = 0; j < k; ++j) sum += std::exp(scores[j] - scores[pred]);
++            if (1.0f / sum < p_min) break;
++        }
++        out.push_back(static_cast<int>(row[pred]));
++    }
++    return out;
++}
++
++static void fill_lattice(std::vector<float> & data, int total_rows, int stride, int top_k, bool tie_row2) {
++    std::fill(data.begin(), data.end(), 0.0f);
++    for (int i = 0; i < total_rows; ++i) {
++        // the id row of block position i is i % 5; rows 0 and 5 are the two blocks' anchors
++        const int pos = i % 5;
++        for (int j = 0; j < top_k; ++j) {
++            data[i * stride + j] = static_cast<float>(pos * 100 + j);
++        }
++        for (int pred = 0; pred < top_k; ++pred) {
++            for (int j = 0; j < top_k; ++j) {
++                float v = static_cast<float>((i * 13 + pred * 5 + j * 3) % 9) / 4.0f;
++                if (tie_row2 && pos == 2) v = 1.0f;   // every candidate of a transition row ties
++                data[i * stride + top_k + pred * top_k + j] = v;
++            }
++        }
++    }
++}
++
++int main(void) {
++    ggml_backend_dev_t dev = nullptr;
++    ggml_backend_reg_t reg = nullptr;
++    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
++        ggml_backend_dev_t d = ggml_backend_dev_get(i);
++        ggml_backend_reg_t r = ggml_backend_dev_backend_reg(d);
++        if (r != nullptr && ggml_backend_reg_name(r) != nullptr && std::strcmp(ggml_backend_reg_name(r), "SYCL") == 0) {
++            dev = d; reg = r; break;
++        }
++    }
++    if (dev == nullptr || reg == nullptr) {
++        printf("dflash-walk: no SYCL device, skipped\n");
++        return 0;
++    }
++    walk_fn fn = (walk_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_sycl_dflash_walk");
++    if (fn == nullptr) {
++        printf("dflash-walk: no SYCL walk proc, skipped\n");
++        return 0;
++    }
++    const int stride = 32, top_k = 4, max_draft = 7, n_rows = 5, n_parts = 2, total_rows = 10;
++    ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
++    if (backend == nullptr) {
++        printf("dflash-walk: backend init failed\n");
++        return 1;
++    }
++    ggml_init_params params = { ggml_tensor_overhead(), nullptr, true };
++    ggml_context * ctx = ggml_init(params);
++    ggml_tensor * lattice = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, stride, total_rows);
++    ggml_set_name(lattice, "lattice");
++    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_dev_buffer_type(dev));
++    if (buf == nullptr) {
++        printf("dflash-walk: allocation failed\n");
++        return 1;
++    }
++    std::vector<float> data((size_t) stride * total_rows), tie_data((size_t) stride * total_rows);
++    fill_lattice(data, total_rows, stride, top_k, false);
++    fill_lattice(tie_data, total_rows, stride, top_k, true);
++    ggml_backend_tensor_set(lattice, data.data(), 0, data.size() * sizeof(float));
++
++    int failures = 0;
++    auto check = [&](const char * name, const std::vector<float> & lat, int32_t pmin_k, float p_min, int nmx,
++                     bool expect_refusal, int bad_beg) {
++        ggml_backend_tensor_set(lattice, lat.data(), 0, lat.size() * sizeof(float));
++        const int32_t beg[2] = { bad_beg >= 0 ? bad_beg : 0, -1 };
++        const int32_t nmax[2] = { nmx, 0 };
++        std::vector<int32_t> ids((size_t) n_parts * max_draft, -7), cnt(n_parts, -7);
++        const bool ok = fn(backend, lattice, n_parts, beg, nmax, n_rows, pmin_k, p_min, max_draft, ids.data(), cnt.data());
++        if (expect_refusal) {
++            if (ok) { printf("dflash-walk %s: expected a refusal\n", name); ++failures; }
++            return;
++        }
++        if (!ok) { printf("dflash-walk %s: the walk was refused\n", name); ++failures; return; }
++        const std::vector<int> ref = walk_ref(lat.data(), n_rows, stride, pmin_k, p_min, nmx);
++        if (cnt[0] != (int32_t) ref.size() || cnt[1] != 0) {
++            printf("dflash-walk %s: count %d (lane 1 %d), expected %zu\n", name, cnt[0], cnt[1], ref.size());
++            ++failures; return;
++        }
++        for (size_t j = 0; j < ref.size(); ++j) {
++            if (ids[j] != ref[j]) {
++                printf("dflash-walk %s: id %zu = %d, expected %d\n", name, j, ids[j], ref[j]);
++                ++failures; return;
++            }
++        }
++    };
++
++    check("greedy", data, top_k, 0.0f, max_draft, false, -1);
++    check("budget", data, top_k, 0.0f, 3, false, -1);
++    check("min-p", data, top_k, 0.95f, max_draft, false, -1);
++    check("ties", tie_data, top_k, 0.0f, max_draft, false, -1);
++    // the selector's precondition: top_k + top_k^2 <= stride (6 + 36 > 32)
++    check("precondition", data, 6, 0.0f, max_draft, true, -1);
++    // a block whose rows run past the lattice's buffer
++    check("row bound", data, top_k, 0.0f, max_draft, true, 7);
++
++    ggml_backend_buffer_free(buf);
++    ggml_free(ctx);
++    ggml_backend_free(backend);
++    printf("dflash-walk: %d checks, %d failed\n", 6, failures);
++    return failures == 0 ? 0 : 1;
++}

@@ -14,7 +14,7 @@
 # (docs/history.md), and older tags are built with the recipe at their tag.
 set -euo pipefail
 
-PKGVER=2.0.0
+PKGVER=2.0.1
 UPSTREAM_TAG=v${PKGVER}
 PKGREL=1
 # The public repository, not the fleet one. The fleet repo (still named
@@ -22,9 +22,9 @@ PKGREL=1
 # and carries operator-local notes; the published tree is the same code without
 # them, so the package is built from what anyone can check.
 SRC_URL="https://github.com/marfrit/arcint/archive/refs/tags/${UPSTREAM_TAG}.tar.gz"
-# sha256 of https://github.com/marfrit/arcint/archive/refs/tags/v2.0.0.tar.gz,
+# sha256 of https://github.com/marfrit/arcint/archive/refs/tags/v2.0.1.tar.gz,
 # taken after the tag was pushed (recorded in the follow-up commit, as for every tag).
-ARCINT_TARBALL_SHA256=${ARCINT_TARBALL_SHA256:-d1612bf7e83fed8638ddb7c6f977cdbddfc43d3f6cabfb98c499b7094a227a25}
+ARCINT_TARBALL_SHA256=${ARCINT_TARBALL_SHA256:-187436bbf12c59b4b7514db847210087439650a5e5f4cc9c1cebcadfdfa17e6b}
 # The libllama engine (--engine llama) builds against llama.cpp at this pin
 # with contrib/llama.cpp/patches applied (contrib/llama.cpp/README.md): the
 # GitHub tarball of the commit, checked by sha256.

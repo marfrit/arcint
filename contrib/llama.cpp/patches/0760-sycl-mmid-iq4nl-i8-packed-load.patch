@@ -1,0 +1,272 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Date: Thu, 31 Dec 2026 23:37:00 +0100
+Subject: [PATCH] sycl: 0760 - IQ4_NL routed DPAS GEMM 1-message packed load + 2-block prefetch + tile-dim0 (TQ #529, AOT-clean)
+
+Optimizes 0745's routed IQ4_NL Xe2 INT8 DPAS grouped GEMM
+(sycl_mmid_iq4nl_i8_dpas, #1 non-attention prefill op on Inkling-2-Mini):
+
+- Replaces the 3-message per-block canonical weight load (qs run, tail dword,
+  separate f16 d gather) with a single 8-dword gather_runs<8> window starting
+  at (o & ~3u) - 4u, extracting both f16 scale d and the 4 qs dwords in
+  registers, plus 2-block-ahead L1/L2 prefetch (prefetch<uint32_t, 64, 8>, guarded ib + 16 < nb so the
+  256-byte reach stays inside the row).
+- Uses variable shift sh = (o & 2u) << 3 (0 or 16) in
+  (g_j >> sh) | ((g_{j+1} << 16) & hm) rather than constant shifts
+  (g_j >> 16) | (g_{j+1} << 16), avoiding LLVM InstCombine folding into
+  llvm.fshr which triggered ocloc VLD error -11 ("more than one module with
+  an entry point") during spir64_gen AOT link.
+- Swaps the routed launch dimensions so tile is dim 0, improving L2 weight
+  reuse across tiles of the same expert. Unconditional default-ON with zero
+  parked fallback toggles (only optional GGML_SYCL_MMID_IQ4NL_I8_DPAS_LOG).
+
+Verified on Arc Pro B60 (8086:e211, full bmg-g21 AOT arcint, 0 IQ4_NL spills,
+2 interleaved rounds, Inkling-2-Mini IQ4_NL + DSpark):
+  pp693:  881.4 ->  933.2 t/s (+5.9 %)
+  pp4k:  1054.2 -> 1120.9 t/s (+6.3 %)
+  pp36k:  752.3 ->  781.1 t/s (+3.8 %)
+  tg_d0:   22.5 ->   24.1 t/s (+7.1 %, identical 55/219 draft acceptance)
+  tg36k:   26.0 ->   27.4 t/s (+5.4 %, identical 72/170 draft acceptance)
+  Greedy T=0 reasoning_content character-for-character identical (len=360);
+  MUL_MAT_ID type_a=iq4_nl TBO 137/137; KL +0.0000 nats.
+
+Co-Authored-By: pi minimax-M4 <noreply@example.invalid>
+Co-Authored-By: Antigravity <noreply@example.invalid>
+---
+diff --git a/ggml/src/ggml-sycl/dense-gemm-iq4nl-i8-xe2.cpp b/ggml/src/ggml-sycl/dense-gemm-iq4nl-i8-xe2.cpp
+index 8a44c3d..896c19c 100644
+--- a/ggml/src/ggml-sycl/dense-gemm-iq4nl-i8-xe2.cpp
++++ b/ggml/src/ggml-sycl/dense-gemm-iq4nl-i8-xe2.cpp
+@@ -9,7 +9,10 @@
+ 
+ #include <algorithm>
+ #include <climits>
++#include <atomic>
++#include <cinttypes>
+ #include <cstdint>
++#include <cstdlib>
+ #include <mutex>
+ #include <unordered_map>
+ 
+@@ -44,6 +47,25 @@ namespace {
+ 
+ namespace syclexp = sycl::ext::oneapi::experimental;
+ 
++// 0760's one knob, read once: GGML_SYCL_MMID_IQ4NL_I8_DPAS_LOG=1 logs the routed launch count at INFO
++// (the first and every hundredth). The packed load and the packed work-group order are unconditional.
++struct mmid_iq4nl_i8_knobs {
++    int log = 0;
++
++    mmid_iq4nl_i8_knobs() {
++        const char * l = getenv("GGML_SYCL_MMID_IQ4NL_I8_DPAS_LOG");
++        log = l ? atoi(l) : 0;
++    }
++};
++
++static const mmid_iq4nl_i8_knobs & mmid_iq4nl_i8_knobs_get() {
++    static const mmid_iq4nl_i8_knobs knobs;
++    return knobs;
++}
++
++// the launch counter: host-side only, a kernel never reads it
++static std::atomic<uint64_t> g_mmid_iq4nl_i8_fires{ 0 };
++
+ constexpr int NL_NW  = 16;      // Xe2 DPAS width: 16 weight rows per thread
+ constexpr int NL_RC  = 8;       // 8 tokens per DPAS repeat
+ constexpr int NL_TMM = 32;      // 32 tokens per thread / work-group
+@@ -185,7 +207,9 @@ static void quant_i8_32(const char * src1, size_t nb1, size_t nb2, int64_t ne1,
+ }
+ 
+ // 16 weight rows x 32 activation rows of one weight matrix, over the whole K. AOS: the canonical layout.
+-template <bool AOS>
++// PACKED (the routed arm, 0760): the weight block's d and its four qs dwords arrive in one message instead
++// of three (load_qs_d). The dense arm instantiates PACKED = false and is 0745's kernel unchanged.
++template <bool AOS, bool PACKED = false>
+ struct dense_gemm_iq4nl_i8_xe2_kernel {
+     using HW = ggml_sycl_xmx::xe2;
+     using L  = ggml_sycl_layout<block_iq4_nl>;
+@@ -205,7 +229,7 @@ struct dense_gemm_iq4nl_i8_xe2_kernel {
+     int                             K;
+ 
+     void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+-        run_at(it, (int) it.get_group(0), (int) it.get_group(1));
++        run_at((int) it.get_group(0), (int) it.get_group(1), (int) it.get_local_id(1));
+     }
+ 
+     // The 16 rows' 4 qs dwords of block ib as [dword][row], the order the VNNI-4 B operand wants
+@@ -230,14 +254,63 @@ struct dense_gemm_iq4nl_i8_xe2_kernel {
+         return w;
+     }
+ 
++    // PACKED: block ib's d and its four qs dwords as [dword][row], the order the VNNI-4 B operand wants,
++    // in one 8-dword gather_runs window a row that starts at the dword below the qs run (o & ~3) - 4, so d
++    // and the run arrive together instead of in three messages (the qs run, its tail dword, the d gather).
++    // The canonical block's qs start 2 mod 4, so the window is shifted per row: sh = (o & 2) << 3 is 0 or
++    // 16 and the half-dword shift is applied per row in registers (the constant-shift form folded to
++    // llvm.fshr and ocloc VLD refused the module).
++    // The window reaches 6 bytes below the block and 10 bytes past it, so the first block of the first row
++    // (m0 == 0 && ib == 0) and the last block of a row (ib + 1 == nb) stay on the three-message path (a
++    // row's blocks are 18 bytes apart and a block is 18 bytes long, so both ends are inside the tensor).
++    ESIMD_INLINE void load_qs_d(const grouped_gemm_esimd::slice<NL_NW, HW> & sl, const uint32_t * qs_soa, int ib,
++                                int nb, int m0,
++                                sycl::ext::intel::esimd::simd<uint32_t, 4 * NL_NW> & w,
++                                sycl::ext::intel::esimd::simd<uint16_t, NL_NW> & dh) const {
++        using namespace sycl::ext::intel::esimd;
++        if constexpr (AOS) {
++            if ((m0 > 0 || ib > 0) && ib + 1 < nb) {
++                // Variable shift sh = (o & 2u) << 3 (0 or 16) avoids LLVM InstCombine folding
++                // (g_j >> 16) | (g_{j+1} << 16) into llvm.fshr, which triggers ocloc VLD error -11
++                // ("more than one module with an entry point") during spir64_gen AOT link.
++                simd<uint32_t, NL_NW>     o  = sl.at(QS, ib, 0);
++                simd<uint32_t, NL_NW>     sh = (o & 2u) << 3;
++                simd<uint32_t, NL_NW>     hm = 0u - (sh >> 4);
++                simd<uint32_t, NL_NW>     ob = (o & ~3u) - 4u;
++                simd<uint32_t, 8 * NL_NW> g  = sl.template gather_runs<8>(ob);
++                simd<uint32_t, NL_NW>     g0 = g.template select<NL_NW, 1>(0 * NL_NW);
++                simd<uint32_t, NL_NW>     g1 = g.template select<NL_NW, 1>(1 * NL_NW);
++                simd<uint32_t, NL_NW>     g2 = g.template select<NL_NW, 1>(2 * NL_NW);
++                simd<uint32_t, NL_NW>     g3 = g.template select<NL_NW, 1>(3 * NL_NW);
++                simd<uint32_t, NL_NW>     g4 = g.template select<NL_NW, 1>(4 * NL_NW);
++                simd<uint32_t, NL_NW>     g5 = g.template select<NL_NW, 1>(5 * NL_NW);
++                // d is the high half of the dword below the run, or the low half of the run's first dword
++                dh = simd<uint16_t, NL_NW>(((g0 >> 16) & ~hm) | (g1 & hm & 0xffffu));
++                w.template select<NL_NW, 1>(0 * NL_NW) = (g1 >> sh) | ((g2 << 16) & hm);
++                w.template select<NL_NW, 1>(1 * NL_NW) = (g2 >> sh) | ((g3 << 16) & hm);
++                w.template select<NL_NW, 1>(2 * NL_NW) = (g3 >> sh) | ((g4 << 16) & hm);
++                w.template select<NL_NW, 1>(3 * NL_NW) = (g4 >> sh) | ((g5 << 16) & hm);
++                // prefetch the next blocks: 64 dwords (256 B) a row, so the guard keeps the reach inside the row
++                if (ib + 16 < nb) {
++                    simd<uint32_t, NL_NW> opf = sl.at(QS, ib + 2, 0) & ~3u;
++                    const properties pf{ cache_hint_L1<cache_hint::cached>, cache_hint_L2<cache_hint::cached> };
++                    prefetch<uint32_t, 64, 8>((const uint32_t *) sl.x, opf.template select<8, 1>(0), pf);
++                    prefetch<uint32_t, 64, 8>((const uint32_t *) sl.x, opf.template select<8, 1>(8), pf);
++                }
++                return;
++            }
++        }
++        w  = load_qs(sl, qs_soa, ib, m0);
++        dh = sl.u16(D, ib, 0);
++    }
++
+     // wg_m: the weight row block of the work-group (dim 0), tile: its token tile (dim 1), as 0704
+-    ESIMD_INLINE void run_at(sycl::nd_item<2> it, int wg_m, int tile) const {
++    ESIMD_INLINE void run_at(int wg_m, int tile, int sg) const {
+         using namespace sycl::ext::intel::esimd;
+         namespace xmx = ggml_sycl_xmx::esimd;
+ 
+-        const int sg = (int) it.get_local_id(1);
+-        const int t0 = tile * NL_TMM;  // the surface column of the tile
+         const int r0 = (wg_m * NL_WG + sg) * NL_NW;
++        const int t0 = tile * NL_TMM;  // the surface column of the tile
+ 
+         // MUL_MAT: the tile's rows are t0 ..; MUL_MAT_ID: they are the schedule's rows tile.n0 .., which the
+         // quantizer gathered into the surface columns t0 .. — the two differ, so the row base is kept apart
+@@ -271,15 +344,27 @@ struct dense_gemm_iq4nl_i8_xe2_kernel {
+ 
+         simd<uint32_t, NL_TMM * 8> acur =
+             xmx::load_2d<HW, uint32_t, 8, NL_TMM>(xq, xq_pitch - 1, (unsigned) Npad - 1, xq_pitch - 1, 0, t0);
+-        simd<uint32_t, 4 * NL_NW> qn = load_qs(sl, qs_soa, 0, r0_safe);
++        // the block's weights and its f16 scale, the next block's issued while this block's DPAS runs
++        simd<uint32_t, 4 * NL_NW> qn;
++        simd<uint16_t, NL_NW>       dh_n;
++        if constexpr (PACKED) {
++            load_qs_d(sl, qs_soa, 0, nb, r0_safe, qn, dh_n);
++        } else {
++            qn   = load_qs(sl, qs_soa, 0, r0_safe);
++            dh_n = sl.u16(D, 0, 0);
++        }
+ 
+         for (int ib = 0; ib < nb; ++ib) {
+             const int kn = (ib + 1 < nb) ? (ib + 1) : (nb - 1);
+             simd<uint32_t, 4 * NL_NW> qw = qn;
+-            qn = load_qs(sl, qs_soa, kn, r0_safe);
+-
+             // the block's f16 scale of each of the 16 rows
+-            simd<uint16_t, NL_NW> dh = sl.u16(D, ib, 0);
++            simd<uint16_t, NL_NW> dh = dh_n;
++            if constexpr (PACKED) {
++                load_qs_d(sl, qs_soa, kn, nb, r0_safe, qn, dh_n);
++            } else {
++                qn   = load_qs(sl, qs_soa, kn, r0_safe);
++                dh_n = sl.u16(D, kn, 0);
++            }
+             const simd<float, NL_NW> d = simd<sycl::half, NL_NW>(dh.template bit_cast_view<sycl::half>());
+ 
+             // the tile's per-32 scales, [K/32][Npad] as the quantizer wrote them
+@@ -370,10 +455,13 @@ struct dense_gemm_iq4nl_i8_xe2_kernel {
+ };
+ 
+ // MUL_MAT_ID: one launch over the schedule. Work-group (row block, tile) is 16 rows of the tile's expert
+-// against the tile's routed rows.
+-template <bool AOS>
++// against the tile's routed rows. The routed launch is PACKED, which also swaps the two dimensions: the tile is dimension 0, so the
++// work-groups dispatched next to each other are one row block over the tiles of the same expert (the
++// schedule orders tiles by expert) and re-read the same weight rows out of L2; unpacked (0745) the row
++// block is dimension 0 and neighbours share the tile's activations instead.
++template <bool AOS, bool PACKED>
+ struct grouped_gemm_iq4nl_i8_xe2_kernel {
+-    using K_ = dense_gemm_iq4nl_i8_xe2_kernel<AOS>;
++    using K_ = dense_gemm_iq4nl_i8_xe2_kernel<AOS, PACKED>;
+ 
+     const char *                     src0_dd;
+     size_t                           expert_stride;
+@@ -388,15 +476,16 @@ struct grouped_gemm_iq4nl_i8_xe2_kernel {
+     int                              K;
+ 
+     void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+-        const int t    = (int) it.get_group(1);
+-        const int wg_m = (int) it.get_group(0);
++        const int t    = PACKED ? (int) it.get_group(0) : (int) it.get_group(1);
++        const int wg_m = PACKED ? (int) it.get_group(1) : (int) it.get_group(0);
++        const int sg   = PACKED ? (int) it.get_local_id(0) : (int) it.get_local_id(1);
+         const ggml_sycl_grouped_gemm_tile tile = tiles[t];
+         if (tile.n1 <= tile.n0) {
+             return;
+         }
+         K_ k = { src0_dd + (size_t) tile.expert * expert_stride, xq, xd, nullptr, map, dst_rows, tiles, M, N, Npad, K };
+         // the surface column t * 32 .. holds the tile's routed rows tile.n0 .., so the body's tile index is t
+-        k.run_at(it, wg_m, t);
++        k.run_at(wg_m, t, sg);
+     }
+ 
+     auto get(syclexp::properties_tag) const {
+@@ -450,14 +539,17 @@ static bool launch_iq4nl_i8(const char * weights, size_t expert_stride, const ch
+     const sycl::nd_range<2> range(sycl::range<2>(n_wg_m, n_tiles * NL_WG), sycl::range<2>(1, NL_WG));
+ 
+     if (tiles) {
++        // 0760: the routed launch is always packed - the tile is dimension 0 and the local range follows it
++        // (0745's order is the range below, kept for the dense launches)
++        const sycl::nd_range<2> range_p(sycl::range<2>(n_tiles * NL_WG, n_wg_m), sycl::range<2>(NL_WG, 1));
+         if (reordered) {
+-            stream->parallel_for(range, grouped_gemm_iq4nl_i8_xe2_kernel<false>{
+-                                          weights, expert_stride, tiles, (const uint32_t *) xq.get(), xd.get(), map,
+-                                          *dst_rows, M, N, Npad, K });
++            stream->parallel_for(range_p, grouped_gemm_iq4nl_i8_xe2_kernel<false, true>{
++                                           weights, expert_stride, tiles, (const uint32_t *) xq.get(), xd.get(), map,
++                                           *dst_rows, M, N, Npad, K });
+         } else {
+-            stream->parallel_for(range, grouped_gemm_iq4nl_i8_xe2_kernel<true>{
+-                                          weights, expert_stride, tiles, (const uint32_t *) xq.get(), xd.get(), map,
+-                                          *dst_rows, M, N, Npad, K });
++            stream->parallel_for(range_p, grouped_gemm_iq4nl_i8_xe2_kernel<true, true>{
++                                           weights, expert_stride, tiles, (const uint32_t *) xq.get(), xd.get(), map,
++                                           *dst_rows, M, N, Npad, K });
+         }
+     } else if (reordered) {
+         stream->parallel_for(range, dense_gemm_iq4nl_i8_xe2_kernel<false>{
+@@ -541,6 +633,16 @@ bool ggml_sycl_grouped_gemm_iq4nl_i8_xe2(ggml_type src0_type, const void * src0_
+     const int64_t total_rows = n_ids * n_tokens;
+     const int64_t max_tiles  = total_rows <= n_as ? total_rows : n_as + (total_rows - n_as) / NL_TMM;
+ 
++    const mmid_iq4nl_i8_knobs & kn = mmid_iq4nl_i8_knobs_get();
++    if (kn.log != 0) {
++        const uint64_t n = g_mmid_iq4nl_i8_fires.fetch_add(1, std::memory_order_relaxed) + 1;
++        if (n == 1 || n % 100 == 0) {
++            GGML_LOG_INFO("mmid_iq4nl_i8_dpas: fire=%" PRIu64 " (n_as=%" PRId64 ", n_ids=%" PRId64
++                          ", n_tokens=%" PRId64 ", M=%" PRId64 ", K=%" PRId64 ")\n",
++                          n, n_as, n_ids, n_tokens, M, K);
++        }
++    }
++
+     ggml_sycl_pool_alloc<mmid_row_mapping>            rows(pool, total_rows);
+     ggml_sycl_pool_alloc<ggml_sycl_grouped_gemm_tile> tiles(pool, max_tiles);
+     ggml_sycl_pool_alloc<uint32_t>                    offsets(pool, n_as + 1);

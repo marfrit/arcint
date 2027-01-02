@@ -123,7 +123,9 @@ public:
     // think-block's closer id is forced as the next sampled token, through the
     // loop guard's own forced-closer seam.
     // The thinking budget (params.think_budget) arrives here too, the tighter of
-    // the two limits (think_turn_budget).
+    // the two limits (think_turn_budget). When IT is the limit counted, the
+    // token that opened the block is a marker and does not spend it (observe());
+    // the context guard counts every token inside the block.
     // by_think_budget says which limit won, so a budget's close is not reported
     // as a context guard's.
     void set_think_ctx_budget(int budget, bool by_think_budget = false);
@@ -185,9 +187,9 @@ public:
     }
     // -vv, the served check of the one-feed rule: the think tracker's calls
     // (observe_think_, every entry) against the observed tokens, and how many
-    // of those landed inside the block (the opener included, the closer not:
-    // the context guard's count). A decode path that feeds the tracker once
-    // per emitted token shows calls == emitted. No response key.
+    // of those landed inside the block (the opener included, the closer not).
+    // A decode path that feeds the tracker once per emitted token shows
+    // calls == emitted. No response key.
     struct ThinkFeedCounts {
         int tracker_calls = 0;
         int emitted       = 0;
