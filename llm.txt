@@ -126,7 +126,7 @@
 - **SYCL (`GGML_SYCL_*`):** `GGML_SYCL_ENABLE_FUSION` (master fusion switch, default on),
   `GGML_SYCL_DFLASH2_CONV` (default on), `GGML_SYCL_DENSE_I8_DPAS`, `GGML_SYCL_ENABLE_ESIMD`,
   `GGML_SYCL_MMID_ESIMD`, `GGML_SYCL_DENSE_ESIMD_MAX_COLS`, `GGML_SYCL_ENABLE_DNN`,
-  `GGML_SYCL_FUSE_CONV_WINDOW`, `GGML_SYCL_MMID_IQ3S_DPAS`, `GGML_SYCL_GRAPH`,
+  `GGML_SYCL_FUSE_CONV_WINDOW`, `GGML_SYCL_MMID_IQ3S_I8_DPAS`, `GGML_SYCL_GRAPH`,
   `GGML_SYCL_DNN_DETERMINISTIC`, `GGML_SYCL_FUSIONATOR_TRACE` / `_STEPS` / `_SKIP` / `_FLAGS`,
   `GGML_SYCL_FTRACE_DRAIN`.
 - **OpenCL (`GGML_OPENCL_*`):** `GGML_OPENCL_FA_PORT`, `GGML_OPENCL_FA_PORT_SPLIT`,
@@ -135,7 +135,9 @@
 - **Test / fault-injection (never on serving units):** `GGML_OPENCL_FA_PORT_PROBE`,
   `GGML_OPENCL_FA_PORT_RED`, `GGML_OPENCL_CPY_TRANSPOSE_RED`, `GGML_OPENCL_DEPTH_MIX_OPTS`,
   `GGML_OPENCL_FA_BIAS_GQA_FAIL`.
-- Every switch, its class, its default and its evidence row: **`docs/switches.md`**.
+- Every switch the series and `arcint` read, its class, its default and its evidence row:
+  **`docs/switches.md`**. The SYCL fusion master switches above are also declared in the
+  trace's `fusion_catalogue` (`docs/fusionator.md`).
 
 ## Repository Layout
 
