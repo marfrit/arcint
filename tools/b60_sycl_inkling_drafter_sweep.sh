@@ -5,12 +5,16 @@
 # What this proves, per the mneme 1113185 MANDATORY RULE (regime-matched,
 # fires > 0, binary settlement — and per AGENTS.md's Speculative Decoding SOP,
 # the DFlash2 -> MTP/native-drafter fallback chain):
-#   1. No DFlash2 drafter exists for Inkling-2-Mini: the model is served
-#      with the Inkling 2 DSpark drafter (inkling2-dspark-w1f32.gguf, converted by
-#      tools/inkling2_dspark_to_gguf.py). DSpark is the model's only native drafter
-#      — it carries no MTP tensors (the 704-tensor scan of Inkling-2-Mini-IQ4_NL.gguf
-#      found none) and the movetosycl §27.4 settle table records that the served
-#      Inkling-2 config has no DFlash2 lane. This sweep verifies DSpark end to end.
+#   1. The model's only native drafter is Inkling 2's DSpark (inkling2-dspark-w1f32.gguf,
+#      converted by tools/inkling2_dspark_to_gguf.py): Inkling-2-Mini carries no MTP
+#      tensors (the 704-tensor scan of Inkling-2-Mini-IQ4_NL.gguf found none) and the
+#      movetosycl §27.4 settle table records that the served Inkling-2 config has no
+#      DFlash2 lane. This sweep verifies DSpark end to end.
+#      A DFlash2 drafter for Inkling-2-Mini (Inkling-2-Mini-DFlash2-BF16.gguf) exists as
+#      a community artifact; pass --dflash2 (the Q4_K_M serving-ready cast of it, see
+#      the offline recipe below) to verify it end to end on top of the DSpark legs.
+#      A DFlash2 arm is the AGENTS.md Speculative Decoding SOP's step-1 evidence when
+#      one is available; DSpark is the step-2 fallback and is the default leg set.
 #   2. T=0 parity (byte-exactness at the answer): every DSpark leg's greedy leg
 #      (T=0, K={2,3,4} x shortlist={256,512} x {short,30k}) must produce
 #      byte-identical reasoning_content + content to the plain (no-drafter) leg
@@ -39,6 +43,7 @@
 #   tools/b60_sycl_inkling_drafter_sweep.sh --arcint /path/to/arcint \
 #       --model /path/to/Inkling-2-Mini-IQ4_NL.gguf \
 #       --drafter /path/to/inkling2-dspark-w1f32.gguf \
+#       [--dflash2 /path/to/Inkling-2-Mini-DFlash2-Q4_K_M.gguf] \
 #       [--port 19020] [--out DIR] [--max-tokens 128] \
 #       [--long-prompt FILE] [--legs plain-t0-short,dspark-k2-sl256-t0-short,...] \
 #       [--dry-run] [-- extra server args]
@@ -47,15 +52,33 @@
 # <arm>.req2.json (measured), summary.txt (one tab-separated line per leg).
 #
 # Note: DSpark reads no ARCINT_DFLASH_* env flags — the device handoff (target
-# layer inputs) is hardwired in the drafter's constructor with a loud fallback,
-# and ARCINT_DFLASH_FEAT_DEV / ARCINT_DFLASH_WALK / ARCINT_DFLASH_WALK_CHECK are
-# DFlash2-only levers. The SYCL laminar env for a DSpark leg is
-# ARCINT_VERIFY_WALK_DEV (greedy) / ARCINT_SPEC_TOPK (T > 0) + LLAMA_DECODE_TIMING.
+# layer inputs) is hardwired in the drafter's constructor with a loud fallback.
+# ARCINT_DFLASH_FEAT_DEV / ARCINT_DFLASH_WALK / ARCINT_DFLASH_WALK_CHECK are
+# DFlash2-only levers; a DFlash2 leg arms them on top of the same laminar env.
+#
+# DFlash2 legs (--dflash2 <gguf>, optional): the Inkling-2-Mini DFlash2 drafter
+# (Inkling-2-Mini-DFlash2-BF16.gguf, converted once offline to a serving-ready
+# Q4_K_M drafter with F32 norms and F32 conv bases — see the offline recipe in
+# contrib/llama.cpp/patches/0787-dflash2-inkling-loader-557.patch:
+# norms/conv bases forced F32 + Q4_K_M weights, ~300 MiB) verified end to end
+# (T=0, K={3,5} x {short,30k} + T=0.7 legs + a CHECK-arm exactness leg).
+# A DFlash2 leg arms ARCINT_DFLASH_FEAT_DEV=1 + ARCINT_DFLASH_WALK=1 (the device
+# handoff + the device lattice walk; ARCINT_DFLASH_WALK_CHECK=1 for the exactness
+# leg) on top of ARCINT_VERIFY_WALK_DEV (T=0, greedy) / ARCINT_SPEC_TOPK (T>0) +
+# LLAMA_DECODE_TIMING. DFlash2 has no --llama-dflash-shortlist (the shortlist is a
+# DSpark lever; the DFlash2 drafter takes no shortlist) — the legs carry K only.
+# The exactness leg arms ARCINT_DFLASH_FEAT_DEV_CHECK=1 + ARCINT_DFLASH_WALK_CHECK=1
+# and must log 0 mismatches in both CHECK arms.
+#
+# A DFlash2 drafter is a BF16 artifact on disk; the serving-ready Q4_K_M cast
+# is produced once offline (recipe in the patch), not per leg — the sweep does
+# NOT quantize anything.
 set -euo pipefail
 
 ARCINT_BIN="${ARCINT_BIN:-arcint}"
 MODEL=""
 DRAFTER=""
+DFLASH2=""
 PORT=19020
 OUT=""
 MAX_TOKENS=128
@@ -64,13 +87,14 @@ LEGS=""
 DRY_RUN=0
 EXTRA_ARGS=()
 
-usage() { sed -n '2,55p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,75p' "$0" | sed 's/^# \{0,1\}//'; }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --arcint)       ARCINT_BIN="$2"; shift 2 ;;
         --model)        MODEL="$2"; shift 2 ;;
         --drafter)      DRAFTER="$2"; shift 2 ;;
+        --dflash2)      DFLASH2="$2"; shift 2 ;;
         --port)         PORT="$2"; shift 2 ;;
         --out)          OUT="$2"; shift 2 ;;
         --max-tokens)   MAX_TOKENS="$2"; shift 2 ;;
@@ -83,7 +107,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-[[ -n "$MODEL" && -n "$DRAFTER" ]] || { echo "error: --model and --drafter are required" >&2; exit 2; }
+[[ -n "$MODEL" && ( -n "$DRAFTER" || -n "$DFLASH2" ) ]] || { echo "error: --model and at least one of --drafter / --dflash2 are required" >&2; exit 2; }
 if [[ "$PORT" == "8092" || "$PORT" == "8079" ]]; then
     echo "error: refusing --port $PORT (reserved for live serving units)" >&2
     exit 2
@@ -107,16 +131,17 @@ trap cleanup_server EXIT INT TERM
 if [[ "$DRY_RUN" -eq 0 ]]; then
     [[ -x "$(command -v "$ARCINT_BIN" || true)" ]] || { echo "error: arcint not executable: $ARCINT_BIN" >&2; exit 2; }
     [[ -f "$MODEL"  ]] || { echo "error: model not found: $MODEL" >&2; exit 2; }
-    [[ -f "$DRAFTER" ]] || { echo "error: drafter not found: $DRAFTER" >&2; exit 2; }
+    [[ -z "$DRAFTER" || -f "$DRAFTER" ]] || { echo "error: drafter not found: $DRAFTER" >&2; exit 2; }
+    [[ -z "$DFLASH2" || -f "$DFLASH2" ]] || { echo "error: dflash2 drafter not found: $DFLASH2" >&2; exit 2; }
     [[ -z "$LONG_PROMPT" || -f "$LONG_PROMPT" ]] || { echo "error: long prompt not found: $LONG_PROMPT" >&2; exit 2; }
     OUT="${OUT:-b60-inkling-drafter-sweep-$(date +%Y%m%d-%H%M%S)}"
     mkdir -p "$OUT"
     {
-        printf 'date=%s\narcint=%s\narcint_sha=%s\nmodel=%s\ndrafter=%s\n' \
-            "$(date -Iseconds)" "$ARCINT_BIN" "$(sha256sum "$ARCINT_BIN" | cut -d' ' -f1)" "$MODEL" "$DRAFTER"
+        printf 'date=%s\narcint=%s\narcint_sha=%s\nmodel=%s\ndrafter=%s\ndflash2=%s\n' \
+            "$(date -Iseconds)" "$ARCINT_BIN" "$(sha256sum "$ARCINT_BIN" | cut -d' ' -f1)" "$MODEL" "${DRAFTER:--}" "${DFLASH2:--}"
         printf 'max_tokens=%s\nlong_prompt=%s\n' \
             "$MAX_TOKENS" "${LONG_PROMPT:--}"
-        printf 'env=LLAMA_DECODE_TIMING=1 ARCINT_VERIFY_WALK_DEV=1 ARCINT_SPEC_TOPK=1 (per-leg: greedy legs arm the walk, T>0 legs arm top-k)\n'
+        printf 'env=LLAMA_DECODE_TIMING=1; DSpark legs arm ARCINT_VERIFY_WALK_DEV=1 (greedy) or ARCINT_SPEC_TOPK=1 (T>0); DFlash2 legs arm ARCINT_DFLASH_FEAT_DEV=1 ARCINT_DFLASH_WALK=1 (+FEAT_DEV_CHECK/WALK_CHECK on the exactness leg) and the same verify levers\n'
     } > "$OUT/meta.txt"
     printf 'Write a concise technical explanation of sliding-window attention and KV cache reuse.' > "$OUT/prompt-short.txt"
     [[ -n "$LONG_PROMPT" ]] && cp "$LONG_PROMPT" "$OUT/prompt-long.txt"
@@ -128,7 +153,7 @@ fi
 
 want_leg() { [[ -z "$LEGS" ]] || [[ ",$LEGS," == *",$1,"* ]]; }
 
-# run_arm <name> <plain|dspark> <K> <shortlist> <temp> <prompt short|long> [extra ENV=VAL ...]
+# run_arm <name> <plain|dspark|dflash2> <K> <shortlist> <temp> <prompt short|long> [extra ENV=VAL ...]
 run_arm() {
     local name="$1" kind="$2" K="$3" shortlist="$4" temp="$5" pkind="$6"
     shift 6
@@ -151,11 +176,19 @@ run_arm() {
     else
         envs+=(ARCINT_SPEC_TOPK=1 ARCINT_VERIFY_WALK_DEV=0)
     fi
+    # DFlash2 legs arm the device handoff (target layer inputs -> the drafter)
+    # and the device lattice walk over the h_nextn buffer; the CHECK arm is an
+    # extra --extra-envs on the exactness leg only.
+    if [[ "$kind" == "dflash2" ]]; then
+        envs+=(ARCINT_DFLASH_FEAT_DEV=1 ARCINT_DFLASH_WALK=1)
+    fi
     envs+=("${extra_envs[@]+"${extra_envs[@]}"}")
 
     local -a srv_cmd=("$ARCINT_BIN" --gguf "$MODEL" --port "$PORT" "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}")
     if [[ "$kind" == "dspark" ]]; then
         srv_cmd+=(--llama-dflash-gguf "$DRAFTER" --llama-dflash "$K" --llama-dflash-shortlist "$shortlist")
+    elif [[ "$kind" == "dflash2" ]]; then
+        srv_cmd+=(--llama-dflash-gguf "$DFLASH2" --llama-dflash "$K")
     fi
 
     if [[ "$DRY_RUN" -eq 1 ]]; then
@@ -249,11 +282,23 @@ PY
         printf '%s\ttopk_fallbacks=%s (must be 0)\n' "$name" "${tkf:-0}" >> "$OUT/summary.txt"
     fi
 
-    # DSpark legs: the drafter must have fired (drafts proposed > 0)
-    if [[ "$kind" == "dspark" ]]; then
+    # DSpark and DFlash2 legs: the drafter must have fired (drafts proposed > 0)
+    if [[ "$kind" == "dspark" || "$kind" == "dflash2" ]]; then
         local dp
         dp=$(grep -oE "draft accept [0-9.]+% \([0-9]+/[0-9]+\)" "$log" | grep -oE "\([0-9]+/[0-9]+\)" | tail -n 1 | tr -d '()' | cut -d/ -f2 || true)
         printf '%s\tdraft_proposed=%s (must be > 0)\n' "$name" "${dp:-0}" >> "$OUT/summary.txt"
+    fi
+    # DFlash2 exactness leg: 0 mismatches in both CHECK arms (the feature handoff
+    # and the device lattice walk). The CHECK arms log a summary line each.
+    if [[ "${extra_envs[*]:-}" == *FEAT_DEV_CHECK* ]]; then
+        local mm
+        mm=$(grep -oE "feature device CHECK: [0-9]+ rows compared against the host extraction, [0-9]+ mismatches" "$log" | grep -oE "[0-9]+ mismatches" | grep -oE "^[0-9]+" | tail -n 1 || true)
+        printf '%s\tfeat_check_mismatches=%s (must be 0)\n' "$name" "${mm:-0}" >> "$OUT/summary.txt"
+    fi
+    if [[ "${extra_envs[*]:-}" == *ARCINT_DFLASH_WALK_CHECK* ]]; then
+        local wd
+        wd=$(grep -oE "total-differ=[0-9]+" "$log" | tail -n 1 | grep -oE "[0-9]+" || true)
+        printf '%s\twalk_check_mismatches=%s (must be 0)\n' "$name" "${wd:-0}" >> "$OUT/summary.txt"
     fi
     echo "  done: tps=$tps sha256=$sha256 (log: $log)"
 }
@@ -265,16 +310,32 @@ run_arm plain-t0-30k     plain 0 0 0   long
 run_arm plain-t07-short  plain 0 0 0.7 short
 run_arm plain-t07-30k    plain 0 0 0.7 long
 # DSpark, K={2,3,4} x shortlist={256,512} x T={0,0.7} x {short,30k}
-for K in 2 3 4; do
-    for SL in 256 512; do
-        run_arm "dspark-k${K}-sl${SL}-t0-short"  dspark "$K" "$SL" 0   short
-        run_arm "dspark-k${K}-sl${SL}-t0-30k"    dspark "$K" "$SL" 0   long
-        run_arm "dspark-k${K}-sl${SL}-t07-short" dspark "$K" "$SL" 0.7 short
-        run_arm "dspark-k${K}-sl${SL}-t07-30k"   dspark "$K" "$SL" 0.7 long
+# (DSpark legs run only when a drafter is given; --dflash2 alone serves the DFlash2 legs)
+if [[ -n "$DRAFTER" ]]; then
+    for K in 2 3 4; do
+        for SL in 256 512; do
+            run_arm "dspark-k${K}-sl${SL}-t0-short"  dspark "$K" "$SL" 0   short
+            run_arm "dspark-k${K}-sl${SL}-t0-30k"    dspark "$K" "$SL" 0   long
+            run_arm "dspark-k${K}-sl${SL}-t07-short" dspark "$K" "$SL" 0.7 short
+            run_arm "dspark-k${K}-sl${SL}-t07-30k"   dspark "$K" "$SL" 0.7 long
+        done
     done
-done
-# exactness: the greedy device walk's CHECK arm, 0 differences
-run_arm exactness-t0-short dspark 3 512 0 short "ARCINT_VERIFY_WALK_DEV_CHECK=1"
+    # exactness: the greedy device walk's CHECK arm, 0 differences
+    run_arm exactness-t0-short dspark 3 512 0 short "ARCINT_VERIFY_WALK_DEV_CHECK=1"
+fi
+
+# DFlash2, K={3,5} x T={0,0.7} x {short,30k}: the device handoff + the device lattice walk
+if [[ -n "$DFLASH2" ]]; then
+    for K in 3 5; do
+        run_arm "dflash2-k${K}-t0-short"  dflash2 "$K" 0 0   short
+        run_arm "dflash2-k${K}-t0-30k"    dflash2 "$K" 0 0   long
+        run_arm "dflash2-k${K}-t07-short" dflash2 "$K" 0 0.7 short
+        run_arm "dflash2-k${K}-t07-30k"   dflash2 "$K" 0 0.7 long
+    done
+    # exactness: 0 mismatches in both CHECK arms (feature handoff + device lattice walk)
+    run_arm exactness-dflash2-t0-short dflash2 3 0 0 short \
+        "ARCINT_DFLASH_FEAT_DEV_CHECK=1" "ARCINT_DFLASH_WALK_CHECK=1"
+fi
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
     exit 0
@@ -301,14 +362,24 @@ parity_pair() { # plain-leg dspark-leg
         fail=1
     fi
 }
-for K in 2 3 4; do
-    for SL in 256 512; do
-        parity_pair plain-t0-short "dspark-k${K}-sl${SL}-t0-short"
-        parity_pair plain-t0-30k   "dspark-k${K}-sl${SL}-t0-30k"
+if [[ -n "$DRAFTER" ]]; then
+    for K in 2 3 4; do
+        for SL in 256 512; do
+            parity_pair plain-t0-short "dspark-k${K}-sl${SL}-t0-short"
+            parity_pair plain-t0-30k   "dspark-k${K}-sl${SL}-t0-30k"
+        done
     done
-done
+fi
+# DFlash2: T=0 parity vs the plain greedy path (both K legs)
+if [[ -n "$DFLASH2" ]]; then
+    parity_pair plain-t0-short "dflash2-k3-t0-short"
+    parity_pair plain-t0-30k   "dflash2-k3-t0-30k"
+    parity_pair plain-t0-short "dflash2-k5-t0-short"
+    parity_pair plain-t0-30k   "dflash2-k5-t0-30k"
+fi
 
 # fires: every DSpark leg must show the lever's fires line, > 0
+if [[ -n "$DRAFTER" ]]; then
 for K in 2 3 4; do
     for SL in 256 512; do
         for P in short 30k; do
@@ -334,11 +405,39 @@ for K in 2 3 4; do
         done
     done
 done
+fi
 
 # exactness leg: 0 CHECK-arm mismatches
 if grep -q "^exactness-t0-short" "$OUT/summary.txt" 2>/dev/null; then
     mm=$(awk -F'\t' '/^exactness-t0-short/ {for(i=1;i<=NF;i++) if ($i ~ /^verify_walk_check_mismatches=/) {sub(/^verify_walk_check_mismatches=/,"",$i); sub(/ .*/,"",$i); print $i}}' "$OUT/summary.txt")
     [[ "${mm:-0}" == "0" ]] && echo "EXACTNESS (walk CHECK arm): PASS (0 mismatches)" || { echo "EXACTNESS: FAIL (mismatches=$mm)"; fail=1; }
+fi
+# DFlash2 exactness: 0 feature-handoff mismatches and 0 device-walk mismatches
+if [[ -n "$DFLASH2" ]] && grep -q "^exactness-dflash2-t0-short" "$OUT/summary.txt" 2>/dev/null; then
+    fm=$(awk -F'\t' '/^exactness-dflash2-t0-short/ {for(i=1;i<=NF;i++) if ($i ~ /^feat_check_mismatches=/) {sub(/^feat_check_mismatches=/,"",$i); sub(/ .*/,"",$i); print $i}}' "$OUT/summary.txt")
+    wm=$(awk -F'\t' '/^exactness-dflash2-t0-short/ {for(i=1;i<=NF;i++) if ($i ~ /^walk_check_mismatches=/) {sub(/^walk_check_mismatches=/,"",$i); sub(/ .*/,"",$i); print $i}}' "$OUT/summary.txt")
+    [[ "${fm:-0}" == "0" ]] && echo "EXACTNESS (DFlash2 feature CHECK arm): PASS (0 mismatches)" || { echo "EXACTNESS (DFlash2 feature CHECK arm): FAIL (mismatches=$fm)"; fail=1; }
+    [[ "${wm:-0}" == "0" ]] && echo "EXACTNESS (DFlash2 lattice-walk CHECK arm): PASS (0 mismatches)" || { echo "EXACTNESS (DFlash2 lattice-walk CHECK arm): FAIL (mismatches=$wm)"; fail=1; }
+fi
+# DFlash2 fires: greedy legs must show the device verify walk > 0 and the drafter > 0
+if [[ -n "$DFLASH2" ]]; then
+    for K in 3 5; do
+        for P in short 30k; do
+            leg="dflash2-k${K}-t0-${P}"
+            vw=$(awk -F'\t' -v n="$leg" '$1==n {for(i=1;i<=NF;i++) if ($i ~ /^verify_walk_fires=/) {sub(/^verify_walk_fires=/,"",$i); sub(/ .*/,"",$i); print $i}}' "$OUT/summary.txt")
+            if [[ -z "$vw" ]]; then echo "FIRES $leg: SKIPPED"; continue; fi
+            [[ "$vw" -gt 0 ]] && echo "FIRES $leg: PASS ($vw rounds on the card)" || { echo "FIRES $leg: FAIL ($vw)"; fail=1; }
+            dp=$(awk -F'\t' -v n="$leg" '$1==n {for(i=1;i<=NF;i++) if ($i ~ /^draft_proposed=/) {sub(/^draft_proposed=/,"",$i); sub(/ .*/,"",$i); print $i}}' "$OUT/summary.txt")
+            if [[ -z "$dp" ]]; then echo "FIRES $leg: SKIPPED"; continue; fi
+            [[ "$dp" -gt 0 ]] && echo "FIRES $leg (DFlash2 drafter): PASS ($dp drafts proposed)" || { echo "FIRES $leg (DFlash2 drafter): FAIL ($dp)"; fail=1; }
+        done
+        for P in short 30k; do
+            leg="dflash2-k${K}-t07-${P}"
+            tk=$(awk -F'\t' -v n="$leg" '$1==n {for(i=1;i<=NF;i++) if ($i ~ /^topk_fires=/) {sub(/^topk_fires=/,"",$i); sub(/ .*/,"",$i); print $i}}' "$OUT/summary.txt")
+            if [[ -z "$tk" ]]; then echo "FIRES $leg: SKIPPED"; continue; fi
+            [[ "$tk" -gt 0 ]] && echo "FIRES $leg: PASS ($tk rounds served by the device's k pairs)" || { echo "FIRES $leg: FAIL ($tk)"; fail=1; }
+        done
+    done
 fi
 
 # downgrades: no leg may carry a path=cpu / DOWNGRADE line
@@ -352,5 +451,5 @@ fi
 
 echo
 echo "summary: $OUT/summary.txt"
-echo "note: the 30k legs need --long-prompt; plain vs DSpark T=0 byte-identity is the parity gate."
+echo "note: the 30k legs need --long-prompt; plain vs DSpark T=0 byte-identity is the parity gate. With --dflash2, plain vs DFlash2 T=0 byte-identity is added for K={3,5}."
 [[ "$fail" -eq 0 ]] || exit 1
