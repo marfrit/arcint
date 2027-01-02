@@ -117,8 +117,25 @@ public:
         }
         const int n_vocab_dft = llama_vocab_n_tokens(llama_model_get_vocab(model));
         const int n_vocab_tgt = llama_vocab_n_tokens(llama_model_get_vocab(tgt));
-        if (n_vocab_dft != n_vocab_tgt) {
-            err = log::format("the drafter's vocabulary (%d) is not the model's (%d)", n_vocab_dft, n_vocab_tgt);
+        n_vocab_tgt_ = n_vocab_tgt;
+        int n_vocab_tgt_padded = n_vocab_tgt;
+        {
+            char tgt_arch[64] = {};
+            if (llama_model_meta_val_str(tgt, "general.architecture", tgt_arch, sizeof(tgt_arch)) >= 0) {
+                char key[96] = {};
+                std::snprintf(key, sizeof(key), "%s.vocab_size", tgt_arch);
+                if (llama_model_meta_val_str(tgt, key, meta, sizeof(meta)) >= 0) {
+                    const int v = std::atoi(meta);
+                    if (v > n_vocab_tgt_padded) n_vocab_tgt_padded = v;
+                }
+            }
+        }
+        if (n_vocab_dft != n_vocab_tgt && n_vocab_dft != n_vocab_tgt_padded) {
+            if (n_vocab_tgt_padded != n_vocab_tgt)
+                err = log::format("the drafter's vocabulary (%d) is not the model's (%d, padded %d)",
+                                  n_vocab_dft, n_vocab_tgt, n_vocab_tgt_padded);
+            else
+                err = log::format("the drafter's vocabulary (%d) is not the model's (%d)", n_vocab_dft, n_vocab_tgt);
             return;
         }
         if (static_cast<size_t>(top_k_) + static_cast<size_t>(top_k_) * static_cast<size_t>(top_k_) >
@@ -492,6 +509,15 @@ public:
                 *p.out = dflash_walk(lattice + static_cast<size_t>(beg[k]) * stride, static_cast<size_t>(n_block), stride,
                                      top_k_, min_p_, nmax);
             }
+            // Padded-vocab drafters (e.g. 201024 vs unpadded 200058) can emit a padding id
+            // outside [0, n_vocab_tgt_); truncate at the first out-of-range id so the target's
+            // verify batch never fails with an invalid token id.
+            for (size_t i = 0; i < p.out->size(); ++i) {
+                if ((*p.out)[i] < 0 || (*p.out)[i] >= n_vocab_tgt_) {
+                    p.out->resize(i);
+                    break;
+                }
+            }
 #if ARCINT_DFLASH_RED != 4
             // the block leaves; the verify's features land at pos0.. next
             llama_memory_seq_rm(llama_get_memory(ctx_dft_), p.seq, static_cast<llama_pos>(p.pos0), -1);
@@ -794,6 +820,7 @@ private:
     std::vector<Lane>     lanes_;
     float                 min_p_       = 0.0f;
     int                   n_draft_     = 0;
+    int                   n_vocab_tgt_ = 0;
     int                   top_k_       = 0;
     int                   n_embd_tgt_  = 0;
     int                   n_embd_dec_  = 0;
