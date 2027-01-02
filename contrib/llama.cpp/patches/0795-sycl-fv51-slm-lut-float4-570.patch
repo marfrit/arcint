@@ -1,0 +1,560 @@
+From: Antigravity <noreply@example.invalid>
+Date: Fri, 2 Jan 2027 19:45:00 +0100
+Subject: [PATCH] sycl: 0795 - Neutrino-2 FV51 4 KiB SLM LUT + float4 x_s + cnt==1 + SLM route_pack (TQ #570)
+
+Fusionator B70 analysis of Neutrino-2 FV51 identified
+sycl_fv51_trellis_mm_id_bm4 as the #1 hotspot (42.84 ms/verify = 52.4%)
+due to random 256 KiB global cb65k[idx] gathers thrashing Xe2 L1, scalar
+x_s staging/loads, inner-loop cnt branching, and serial double-read
+route_pack.
+
+Across all four trellis kernels (trellis_mm_n1, trellis_mm_bm4,
+trellis_mm_id_bm4, trellis_mm_id_single):
+- Stage the 1024 x uint32 codebook LUT (4 KiB) into SLM once per WG and
+  decode via cb4_from_slm_lut() (register Wellons mix16 + single SLM
+  uint32 load + bit-rotate + saturating sign flip, bit-exact with
+  pack_cb65k_entry + cb4_from_u32).
+- Stage and read 576-float activation tiles as coalesced sycl::float4
+  (144 x float4, alignment-checked fallback).
+- Specialize cnt == 1 fast inner loop in BM=4 kernels (zero inner-loop
+  cnt branches or extra accumulators).
+- Stage ids[0..tot_pairs-1] into SLM in parallel in route_pack for
+  tot_pairs <= 256 (eliminating the second global ids pass).
+
+Verified: 0 register spills on bmg-g31, local B70 qwen4-35b-a3b review
+PASS, and live B70 Window #15 head-to-head A/B on Neutrino-2 FV51 (0 xe
+faults, exact T=0 SHA parity across all 4 runs):
+- Plain decode: 27.6 -> 30.0 t/s (+8.7%), 27.7 -> 30.1 t/s (+8.7%)
+- EAGLE-3 v2 NF4 (K=3): P1 22.4 -> 27.4 t/s (+22.3%, verify -20%),
+  P2 38.6 -> 45.8 t/s (+18.7%, verify -17%)
+- Prefill (54 tok): 137.6 -> 183.5 t/s (+33.4%)
+
+Co-Authored-By: Antigravity <noreply@example.invalid>
+---
+--- a/ggml/src/ggml-sycl/fv51.cpp
++++ b/ggml/src/ggml-sycl/fv51.cpp
+@@ -163,6 +163,46 @@
+     }
+ }
+ 
++// 0795 (TQ #570): SLM-resident 4 KiB LUT codebook decode (zero 256 KiB global cb65k gathers).
++// Bit-exact with pack_cb65k_entry() + cb4_from_u32() (saturates -128 -> 127 on negate).
++static inline f4 cb4_from_slm_lut(const uint32_t * lut_s, uint32_t idx) {
++    const uint32_t m    = mix16(idx);
++    const uint32_t pack = lut_s[m & 1023u];
++    const uint32_t sgn  = (m >> 10) & 0x0Fu;
++    const uint32_t sh   = ((m >> 14) & 3u) << 3;
++    const uint32_t rpk  = (sh == 0u) ? pack : ((pack >> sh) | (pack << (32u - sh)));
++    int v0 = static_cast<int8_t>( rpk        & 0xFFu);
++    int v1 = static_cast<int8_t>((rpk >>  8) & 0xFFu);
++    int v2 = static_cast<int8_t>((rpk >> 16) & 0xFFu);
++    int v3 = static_cast<int8_t>((rpk >> 24) & 0xFFu);
++    if (sgn & 1u) v0 = (v0 == -128) ? 127 : -v0;
++    if (sgn & 2u) v1 = (v1 == -128) ? 127 : -v1;
++    if (sgn & 4u) v2 = (v2 == -128) ? 127 : -v2;
++    if (sgn & 8u) v3 = (v3 == -128) ? 127 : -v3;
++    return {
++        static_cast<float>(v0),
++        static_cast<float>(v1),
++        static_cast<float>(v2),
++        static_cast<float>(v3),
++    };
++}
++
++// Coalesced float4 staging of a 576-float (144 x float4) activation tile into SLM.
++static inline void load_x4_slm(
++        sycl::float4 * dst_x4, const float * xm, int lid, int lsz) {
++    if ((reinterpret_cast<uintptr_t>(xm) & 15u) == 0u) {
++        const sycl::float4 * xm4 = reinterpret_cast<const sycl::float4 *>(xm);
++        for (int k = lid; k < 144; k += lsz) {
++            dst_x4[k] = xm4[k];
++        }
++    } else {
++        for (int k = lid; k < 144; k += lsz) {
++            const int j = k << 2;
++            dst_x4[k] = sycl::float4(xm[j + 0], xm[j + 1], xm[j + 2], xm[j + 3]);
++        }
++    }
++}
++
+ struct fv51_cb65k_entry {
+     const ggml_backend_sycl_context * ctx_key = nullptr;
+     const void * lut_ptr = nullptr;
+@@ -173,7 +213,7 @@
+ static std::vector<fv51_cb65k_entry> g_fv51_cb65k_cache;
+ 
+ // Build or fetch 256 KiB L2-resident cb65k table for a (ctx, LUT) pair.
+-static uint32_t * fv51_get_cb65k(ggml_backend_sycl_context & ctx, const uint8_t * lut_ptr) {
++[[maybe_unused]] static uint32_t * fv51_get_cb65k(ggml_backend_sycl_context & ctx, const uint8_t * lut_ptr) {
+     {
+         std::lock_guard<std::mutex> lk(g_fv51_cb65k_mu);
+         for (const auto & e : g_fv51_cb65k_cache) {
+@@ -1034,7 +1074,7 @@
+         return;
+     }
+ 
+-    const uint32_t * cb65k = fv51_get_cb65k(ctx, static_cast<const uint8_t *>(lut_t->data));
++    const uint32_t * lut_p = reinterpret_cast<const uint32_t *>(lut_t->data);
+     const char * pay_p     = static_cast<const char *>(pay->data);
+     const uint8_t * al_p   = static_cast<const uint8_t *>(alpha->data);
+     const char * x_p       = static_cast<const char *>(x_t->data);
+@@ -1052,8 +1092,9 @@
+         g_sycl_ftrace_kernel = "sycl_fv51_trellis_mm_n1";
+         const size_t nbatch = static_cast<size_t>(ne12) * static_cast<size_t>(ne13);
+         q.submit([&](handler & cgh) {
+-            local_accessor<float, 1>   x_s(range<1>(576), cgh);
+-            local_accessor<uint8_t, 1> tile_s(range<1>(8 * 148), cgh);
++            local_accessor<uint32_t, 1>     lut_s(range<1>(1024), cgh);
++            local_accessor<sycl::float4, 1> x_s4(range<1>(144), cgh);
++            local_accessor<uint8_t, 1>      tile_s(range<1>(8 * 148), cgh);
+             cgh.parallel_for(
+                 nd_range<3>(range<3>(nbatch, r_pad, 16), range<3>(1, 8, 16)),
+                 [=](nd_item<3> item) [[sycl::reqd_sub_group_size(16)]] {
+@@ -1063,6 +1104,11 @@
+                     const int lid  = ly * 16 + lane;
+                     constexpr int lsz = 8 * 16;
+ 
++                    for (int i = lid; i < 1024; i += lsz) {
++                        lut_s[i] = lut_p[i];
++                    }
++                    const uint32_t * lut_ptr = &lut_s[0];
++
+                     const int row  = static_cast<int>(item.get_global_id(1));
+                     const int bidx = static_cast<int>(item.get_group(0));
+                     const int i12  = bidx % ne12;
+@@ -1075,10 +1121,7 @@
+ 
+                     float acc = 0.0f;
+                     for (int tile = 0; tile < ntr; ++tile) {
+-                        const float * xt = xp + static_cast<size_t>(tile) * 576u;
+-                        for (int k = lid; k < 576; k += lsz) {
+-                            x_s[k] = xt[k];
+-                        }
++                        load_x4_slm(&x_s4[0], xp + static_cast<size_t>(tile) * 576u, lid, lsz);
+                         item.barrier(access::fence_space::local_space);
+ 
+                         if (row < R) {
+@@ -1088,12 +1131,12 @@
+ 
+                             for (int t = lane; t < 144; t += 16) {
+                                 const uint32_t idx = trellis_idx_wrapped(tb, rate, t);
+-                                const f4 c = cb4_from_u32(cb65k[idx]);
+-                                const int k4 = t << 2;
+-                                acc = sycl::fma(c.s0, x_s[k4 + 0], acc);
+-                                acc = sycl::fma(c.s1, x_s[k4 + 1], acc);
+-                                acc = sycl::fma(c.s2, x_s[k4 + 2], acc);
+-                                acc = sycl::fma(c.s3, x_s[k4 + 3], acc);
++                                const f4 c = cb4_from_slm_lut(lut_ptr, idx);
++                                const sycl::float4 xv = x_s4[t];
++                                acc = sycl::fma(c.s0, xv.x(), acc);
++                                acc = sycl::fma(c.s1, xv.y(), acc);
++                                acc = sycl::fma(c.s2, xv.z(), acc);
++                                acc = sycl::fma(c.s3, xv.w(), acc);
+                             }
+                         }
+                         item.barrier(access::fence_space::local_space);
+@@ -1114,11 +1157,12 @@
+     }
+ 
+     g_sycl_ftrace_kernel = "sycl_fv51_trellis_mm_bm4";
+-    const int n_blk_n  = (N + 3) / 4;
+-    const size_t z_tot = static_cast<size_t>(n_blk_n) * static_cast<size_t>(ne12) * static_cast<size_t>(ne13);
++    const int n_tiles = (N + 3) / 4;
++    const size_t z_tot = static_cast<size_t>(n_tiles) * static_cast<size_t>(ne12) * static_cast<size_t>(ne13);
+     q.submit([&](handler & cgh) {
+-        local_accessor<float, 1>   x_s(range<1>(4 * 576), cgh);
+-        local_accessor<uint8_t, 1> tile_s(range<1>(8 * 148), cgh);
++        local_accessor<uint32_t, 1>     lut_s(range<1>(1024), cgh);
++        local_accessor<sycl::float4, 1> x_s4(range<1>(4 * 144), cgh);
++        local_accessor<uint8_t, 1>      tile_s(range<1>(8 * 148), cgh);
+         cgh.parallel_for(
+             nd_range<3>(range<3>(z_tot, r_pad, 16), range<3>(1, 8, 16)),
+             [=](nd_item<3> item) [[sycl::reqd_sub_group_size(16)]] {
+@@ -1128,13 +1172,18 @@
+                 const int lid  = ly * 16 + lane;
+                 constexpr int lsz = 8 * 16;
+ 
+-                const int row = static_cast<int>(item.get_global_id(1));
+-                const int z   = static_cast<int>(item.get_group(0));
+-                const int nb_i = z % n_blk_n;
+-                const int tmp  = z / n_blk_n;
+-                const int i12  = tmp % ne12;
+-                const int i13  = tmp / ne12;
+-                const int n0   = nb_i * 4;
++                for (int i = lid; i < 1024; i += lsz) {
++                    lut_s[i] = lut_p[i];
++                }
++                const uint32_t * lut_ptr = &lut_s[0];
++
++                const int row  = static_cast<int>(item.get_global_id(1));
++                const int z    = static_cast<int>(item.get_group(0));
++                const int nt_i = z % n_tiles;
++                const int bidx = z / n_tiles;
++                const int i12  = bidx % ne12;
++                const int i13  = bidx / ne12;
++                const int n0   = nt_i * 4;
+                 const int cnt  = (N - n0) < 4 ? (N - n0) : 4;
+ 
+                 const uint8_t * prows = reinterpret_cast<const uint8_t *>(
+@@ -1148,9 +1197,7 @@
+                             x_p + static_cast<size_t>(n0 + m) * nb_x1
+                                 + static_cast<size_t>(i12) * nb_x2
+                                 + static_cast<size_t>(i13) * nb_x3) + static_cast<size_t>(tile) * 576u;
+-                        for (int k = lid; k < 576; k += lsz) {
+-                            x_s[m * 576 + k] = xm[k];
+-                        }
++                        load_x4_slm(&x_s4[m * 144], xm, lid, lsz);
+                     }
+                     item.barrier(access::fence_space::local_space);
+ 
+@@ -1159,31 +1206,44 @@
+                         load_tile_slm(tb, prows + static_cast<size_t>(tile) * tile_bytes, tile_bytes, lane);
+                         group_barrier(sg);
+ 
+-                        for (int t = lane; t < 144; t += 16) {
+-                            const uint32_t idx = trellis_idx_wrapped(tb, rate, t);
+-                            const f4 c = cb4_from_u32(cb65k[idx]);
+-                            const int k4 = t << 2;
+-                            a0 = sycl::fma(c.s0, x_s[0 * 576 + k4 + 0], a0);
+-                            a0 = sycl::fma(c.s1, x_s[0 * 576 + k4 + 1], a0);
+-                            a0 = sycl::fma(c.s2, x_s[0 * 576 + k4 + 2], a0);
+-                            a0 = sycl::fma(c.s3, x_s[0 * 576 + k4 + 3], a0);
+-                            if (cnt > 1) {
+-                                a1 = sycl::fma(c.s0, x_s[1 * 576 + k4 + 0], a1);
+-                                a1 = sycl::fma(c.s1, x_s[1 * 576 + k4 + 1], a1);
+-                                a1 = sycl::fma(c.s2, x_s[1 * 576 + k4 + 2], a1);
+-                                a1 = sycl::fma(c.s3, x_s[1 * 576 + k4 + 3], a1);
+-                            }
+-                            if (cnt > 2) {
+-                                a2 = sycl::fma(c.s0, x_s[2 * 576 + k4 + 0], a2);
+-                                a2 = sycl::fma(c.s1, x_s[2 * 576 + k4 + 1], a2);
+-                                a2 = sycl::fma(c.s2, x_s[2 * 576 + k4 + 2], a2);
+-                                a2 = sycl::fma(c.s3, x_s[2 * 576 + k4 + 3], a2);
++                        if (cnt == 1) {
++                            for (int t = lane; t < 144; t += 16) {
++                                const uint32_t idx = trellis_idx_wrapped(tb, rate, t);
++                                const f4 c = cb4_from_slm_lut(lut_ptr, idx);
++                                const sycl::float4 x0 = x_s4[t];
++                                a0 = sycl::fma(c.s0, x0.x(), a0);
++                                a0 = sycl::fma(c.s1, x0.y(), a0);
++                                a0 = sycl::fma(c.s2, x0.z(), a0);
++                                a0 = sycl::fma(c.s3, x0.w(), a0);
+                             }
+-                            if (cnt > 3) {
+-                                a3 = sycl::fma(c.s0, x_s[3 * 576 + k4 + 0], a3);
+-                                a3 = sycl::fma(c.s1, x_s[3 * 576 + k4 + 1], a3);
+-                                a3 = sycl::fma(c.s2, x_s[3 * 576 + k4 + 2], a3);
+-                                a3 = sycl::fma(c.s3, x_s[3 * 576 + k4 + 3], a3);
++                        } else {
++                            for (int t = lane; t < 144; t += 16) {
++                                const uint32_t idx = trellis_idx_wrapped(tb, rate, t);
++                                const f4 c = cb4_from_slm_lut(lut_ptr, idx);
++                                const sycl::float4 x0 = x_s4[0 * 144 + t];
++                                a0 = sycl::fma(c.s0, x0.x(), a0);
++                                a0 = sycl::fma(c.s1, x0.y(), a0);
++                                a0 = sycl::fma(c.s2, x0.z(), a0);
++                                a0 = sycl::fma(c.s3, x0.w(), a0);
++                                const sycl::float4 x1 = x_s4[1 * 144 + t];
++                                a1 = sycl::fma(c.s0, x1.x(), a1);
++                                a1 = sycl::fma(c.s1, x1.y(), a1);
++                                a1 = sycl::fma(c.s2, x1.z(), a1);
++                                a1 = sycl::fma(c.s3, x1.w(), a1);
++                                if (cnt > 2) {
++                                    const sycl::float4 x2 = x_s4[2 * 144 + t];
++                                    a2 = sycl::fma(c.s0, x2.x(), a2);
++                                    a2 = sycl::fma(c.s1, x2.y(), a2);
++                                    a2 = sycl::fma(c.s2, x2.z(), a2);
++                                    a2 = sycl::fma(c.s3, x2.w(), a2);
++                                }
++                                if (cnt > 3) {
++                                    const sycl::float4 x3 = x_s4[3 * 144 + t];
++                                    a3 = sycl::fma(c.s0, x3.x(), a3);
++                                    a3 = sycl::fma(c.s1, x3.y(), a3);
++                                    a3 = sycl::fma(c.s2, x3.z(), a3);
++                                    a3 = sycl::fma(c.s3, x3.w(), a3);
++                                }
+                             }
+                         }
+                     }
+@@ -1220,28 +1280,28 @@
+     const int R        = static_cast<int>(dst->ne[0]);
+     const int n_used   = static_cast<int>(dst->ne[1]);
+     const int n_tok    = static_cast<int>(dst->ne[2]);
++    const int n_cols   = static_cast<int>(x_t->ne[0]);
++    const int ntr      = n_cols / 576;
+     const int n_expert = static_cast<int>(alpha->ne[1]);
+     const int ne11     = static_cast<int>(x_t->ne[1]);
+-    const int K        = static_cast<int>(x_t->ne[0]);
+-    const int ntr      = K / 576;
+     const int is_dn    = ggml_get_op_params_i32(dst, 0);
+     if (R <= 0 || n_used <= 0 || n_tok <= 0) {
+         return;
+     }
+ 
+-    const uint32_t * cb65k = fv51_get_cb65k(ctx, static_cast<const uint8_t *>(lut_t->data));
++    const uint32_t * lut_p = reinterpret_cast<const uint32_t *>(lut_t->data);
+     const char * pay_p     = static_cast<const char *>(pay->data);
+     const char * al_p      = static_cast<const char *>(alpha->data);
+     const char * meta_p    = static_cast<const char *>(meta->data);
+-    const char * ids_p     = static_cast<const char *>(ids->data);
+     const char * x_p       = static_cast<const char *>(x_t->data);
++    const char * ids_p     = static_cast<const char *>(ids->data);
+     char * dst_p           = static_cast<char *>(dst->data);
+ 
+     const size_t nb_a1 = alpha->nb[1];
+     const size_t nb_m1 = meta->nb[1];
+-    const size_t nbi0  = ids->nb[0], nbi1 = ids->nb[1];
+     const size_t nb_x1 = x_t->nb[1], nb_x2 = x_t->nb[2];
+     const size_t nb_d1 = dst->nb[1], nb_d2 = dst->nb[2];
++    const size_t nbi0  = ids->nb[0], nbi1  = ids->nb[1];
+     const size_t r_pad = ((static_cast<size_t>(R) + 7u) / 8u) * 8u;
+ 
+     queue & q = *ctx.stream();
+@@ -1259,10 +1319,11 @@
+         int32_t * out_chunks  = chunks_buf.get();
+         int32_t * out_nchunks = nchunks_buf.get();
+ 
+-        // 1. Device-side route-pack into expert-grouped BM=4 chunks (zero host sync).
++        // 1. Device-side route-pack into expert-grouped BM=4 chunks (SLM-staged ids, zero host sync).
+         q.submit([&](handler & cgh) {
+             local_accessor<int32_t, 1> lcnt(range<1>(257), cgh);
+             local_accessor<int32_t, 1> lcur(range<1>(257), cgh);
++            local_accessor<int32_t, 1> lids(range<1>(256), cgh);
+             cgh.parallel_for(
+                 nd_range<1>(range<1>(64), range<1>(64)),
+                 [=](nd_item<1> item) {
+@@ -1270,15 +1331,31 @@
+                     for (int i = tid; i <= n_expert; i += 64) {
+                         lcnt[i] = 0;
+                     }
++                    // Coalesced parallel stage of ids into SLM when tot_pairs <= 256 (covers all verify steps).
++                    if (tot_pairs <= 256) {
++                        for (int p = tid; p < tot_pairs; p += 64) {
++                            const int tok  = p / n_used;
++                            const int used = p % n_used;
++                            const int ex = *reinterpret_cast<const int32_t *>(
++                                ids_p + static_cast<size_t>(used) * nbi0 + static_cast<size_t>(tok) * nbi1);
++                            lids[p] = (ex >= 0 && ex < n_expert) ? ex : n_expert;
++                        }
++                    }
+                     item.barrier(access::fence_space::local_space);
+ 
+                     if (tid == 0) {
+-                        for (int tok = 0; tok < n_tok; ++tok) {
+-                            for (int used = 0; used < n_used; ++used) {
+-                                const int ex = *reinterpret_cast<const int32_t *>(
+-                                    ids_p + static_cast<size_t>(used) * nbi0 + static_cast<size_t>(tok) * nbi1);
+-                                const int b = (ex >= 0 && ex < n_expert) ? ex : n_expert;
+-                                lcnt[b] += 1;
++                        if (tot_pairs <= 256) {
++                            for (int p = 0; p < tot_pairs; ++p) {
++                                lcnt[lids[p]] += 1;
++                            }
++                        } else {
++                            for (int tok = 0; tok < n_tok; ++tok) {
++                                for (int used = 0; used < n_used; ++used) {
++                                    const int ex = *reinterpret_cast<const int32_t *>(
++                                        ids_p + static_cast<size_t>(used) * nbi0 + static_cast<size_t>(tok) * nbi1);
++                                    const int b = (ex >= 0 && ex < n_expert) ? ex : n_expert;
++                                    lcnt[b] += 1;
++                                }
+                             }
+                         }
+                         int off = 0;
+@@ -1301,24 +1378,33 @@
+                         }
+                         out_nchunks[0] = nc;
+ 
+-                        for (int tok = 0; tok < n_tok; ++tok) {
+-                            for (int used = 0; used < n_used; ++used) {
+-                                const int ex = *reinterpret_cast<const int32_t *>(
+-                                    ids_p + static_cast<size_t>(used) * nbi0 + static_cast<size_t>(tok) * nbi1);
+-                                const int b = (ex >= 0 && ex < n_expert) ? ex : n_expert;
+-                                out_pairs[lcur[b]++] = (tok << 16) | used;
++                        if (tot_pairs <= 256) {
++                            for (int p = 0; p < tot_pairs; ++p) {
++                                const int tok  = p / n_used;
++                                const int used = p % n_used;
++                                out_pairs[lcur[lids[p]]++] = (tok << 16) | used;
++                            }
++                        } else {
++                            for (int tok = 0; tok < n_tok; ++tok) {
++                                for (int used = 0; used < n_used; ++used) {
++                                    const int ex = *reinterpret_cast<const int32_t *>(
++                                        ids_p + static_cast<size_t>(used) * nbi0 + static_cast<size_t>(tok) * nbi1);
++                                    const int b = (ex >= 0 && ex < n_expert) ? ex : n_expert;
++                                    out_pairs[lcur[b]++] = (tok << 16) | used;
++                                }
+                             }
+                         }
+                     }
+                 });
+         });
+ 
+-        // 2. Route-packed BM=4 MoE trellis product.
++        // 2. Route-packed BM=4 MoE trellis product (4 KiB SLM LUT + float4 x_s + cnt==1 fast loop).
+         q.submit([&](handler & cgh) {
+-            local_accessor<float, 1>   x_s(range<1>(4 * 576), cgh);
+-            local_accessor<uint8_t, 1> tile_s(range<1>(8 * 148), cgh);
+-            local_accessor<int32_t, 1> l_tok(range<1>(4), cgh);
+-            local_accessor<int32_t, 1> l_used(range<1>(4), cgh);
++            local_accessor<uint32_t, 1>     lut_s(range<1>(1024), cgh);
++            local_accessor<sycl::float4, 1> x_s4(range<1>(4 * 144), cgh);
++            local_accessor<uint8_t, 1>      tile_s(range<1>(8 * 148), cgh);
++            local_accessor<int32_t, 1>      l_tok(range<1>(4), cgh);
++            local_accessor<int32_t, 1>      l_used(range<1>(4), cgh);
+             cgh.parallel_for(
+                 nd_range<3>(range<3>(static_cast<size_t>(max_chunks), r_pad, 16), range<3>(1, 8, 16)),
+                 [=](nd_item<3> item) [[sycl::reqd_sub_group_size(16)]] {
+@@ -1351,6 +1437,11 @@
+                         return;
+                     }
+ 
++                    for (int i = lid; i < 1024; i += lsz) {
++                        lut_s[i] = lut_p[i];
++                    }
++                    const uint32_t * lut_ptr = &lut_s[0];
++
+                     if (lid < cnt) {
+                         const int pr = out_pairs[start + lid];
+                         l_tok[lid]   = pr >> 16;
+@@ -1377,9 +1468,7 @@
+                             const float * xm = reinterpret_cast<const float *>(
+                                 x_p + static_cast<size_t>(x_slot) * nb_x1 + static_cast<size_t>(l_tok[m]) * nb_x2)
+                                 + static_cast<size_t>(tile) * 576u;
+-                            for (int k = lid; k < 576; k += lsz) {
+-                                x_s[m * 576 + k] = xm[k];
+-                            }
++                            load_x4_slm(&x_s4[m * 144], xm, lid, lsz);
+                         }
+                         item.barrier(access::fence_space::local_space);
+ 
+@@ -1388,31 +1477,44 @@
+                             load_tile_slm(tb, paid + row_off + static_cast<size_t>(tile) * tile_bytes, tile_bytes, lane);
+                             group_barrier(sg);
+ 
+-                            for (int t = lane; t < 144; t += 16) {
+-                                const uint32_t idx = trellis_idx_wrapped(tb, r, t);
+-                                const f4 c = cb4_from_u32(cb65k[idx]);
+-                                const int k4 = t << 2;
+-                                a0 = sycl::fma(c.s0, x_s[0 * 576 + k4 + 0], a0);
+-                                a0 = sycl::fma(c.s1, x_s[0 * 576 + k4 + 1], a0);
+-                                a0 = sycl::fma(c.s2, x_s[0 * 576 + k4 + 2], a0);
+-                                a0 = sycl::fma(c.s3, x_s[0 * 576 + k4 + 3], a0);
+-                                if (cnt > 1) {
+-                                    a1 = sycl::fma(c.s0, x_s[1 * 576 + k4 + 0], a1);
+-                                    a1 = sycl::fma(c.s1, x_s[1 * 576 + k4 + 1], a1);
+-                                    a1 = sycl::fma(c.s2, x_s[1 * 576 + k4 + 2], a1);
+-                                    a1 = sycl::fma(c.s3, x_s[1 * 576 + k4 + 3], a1);
++                            if (cnt == 1) {
++                                for (int t = lane; t < 144; t += 16) {
++                                    const uint32_t idx = trellis_idx_wrapped(tb, r, t);
++                                    const f4 c = cb4_from_slm_lut(lut_ptr, idx);
++                                    const sycl::float4 x0 = x_s4[t];
++                                    a0 = sycl::fma(c.s0, x0.x(), a0);
++                                    a0 = sycl::fma(c.s1, x0.y(), a0);
++                                    a0 = sycl::fma(c.s2, x0.z(), a0);
++                                    a0 = sycl::fma(c.s3, x0.w(), a0);
+                                 }
+-                                if (cnt > 2) {
+-                                    a2 = sycl::fma(c.s0, x_s[2 * 576 + k4 + 0], a2);
+-                                    a2 = sycl::fma(c.s1, x_s[2 * 576 + k4 + 1], a2);
+-                                    a2 = sycl::fma(c.s2, x_s[2 * 576 + k4 + 2], a2);
+-                                    a2 = sycl::fma(c.s3, x_s[2 * 576 + k4 + 3], a2);
+-                                }
+-                                if (cnt > 3) {
+-                                    a3 = sycl::fma(c.s0, x_s[3 * 576 + k4 + 0], a3);
+-                                    a3 = sycl::fma(c.s1, x_s[3 * 576 + k4 + 1], a3);
+-                                    a3 = sycl::fma(c.s2, x_s[3 * 576 + k4 + 2], a3);
+-                                    a3 = sycl::fma(c.s3, x_s[3 * 576 + k4 + 3], a3);
++                            } else {
++                                for (int t = lane; t < 144; t += 16) {
++                                    const uint32_t idx = trellis_idx_wrapped(tb, r, t);
++                                    const f4 c = cb4_from_slm_lut(lut_ptr, idx);
++                                    const sycl::float4 x0 = x_s4[0 * 144 + t];
++                                    a0 = sycl::fma(c.s0, x0.x(), a0);
++                                    a0 = sycl::fma(c.s1, x0.y(), a0);
++                                    a0 = sycl::fma(c.s2, x0.z(), a0);
++                                    a0 = sycl::fma(c.s3, x0.w(), a0);
++                                    const sycl::float4 x1 = x_s4[1 * 144 + t];
++                                    a1 = sycl::fma(c.s0, x1.x(), a1);
++                                    a1 = sycl::fma(c.s1, x1.y(), a1);
++                                    a1 = sycl::fma(c.s2, x1.z(), a1);
++                                    a1 = sycl::fma(c.s3, x1.w(), a1);
++                                    if (cnt > 2) {
++                                        const sycl::float4 x2 = x_s4[2 * 144 + t];
++                                        a2 = sycl::fma(c.s0, x2.x(), a2);
++                                        a2 = sycl::fma(c.s1, x2.y(), a2);
++                                        a2 = sycl::fma(c.s2, x2.z(), a2);
++                                        a2 = sycl::fma(c.s3, x2.w(), a2);
++                                    }
++                                    if (cnt > 3) {
++                                        const sycl::float4 x3 = x_s4[3 * 144 + t];
++                                        a3 = sycl::fma(c.s0, x3.x(), a3);
++                                        a3 = sycl::fma(c.s1, x3.y(), a3);
++                                        a3 = sycl::fma(c.s2, x3.z(), a3);
++                                        a3 = sycl::fma(c.s3, x3.w(), a3);
++                                    }
+                                 }
+                             }
+                         }
+@@ -1438,12 +1540,13 @@
+         return;
+     }
+ 
+-    // Single-token (or n_expert > 256) routed MoE trellis product.
++    // Single-token (or n_expert > 256) routed MoE trellis product (4 KiB SLM LUT + float4 x_s).
+     g_sycl_ftrace_kernel = "sycl_fv51_trellis_mm_id_single";
+     const size_t n_jobs = static_cast<size_t>(n_used) * static_cast<size_t>(n_tok);
+     q.submit([&](handler & cgh) {
+-        local_accessor<float, 1>   x_s(range<1>(576), cgh);
+-        local_accessor<uint8_t, 1> tile_s(range<1>(8 * 148), cgh);
++        local_accessor<uint32_t, 1>     lut_s(range<1>(1024), cgh);
++        local_accessor<sycl::float4, 1> x_s4(range<1>(144), cgh);
++        local_accessor<uint8_t, 1>      tile_s(range<1>(8 * 148), cgh);
+         cgh.parallel_for(
+             nd_range<3>(range<3>(n_jobs, r_pad, 16), range<3>(1, 8, 16)),
+             [=](nd_item<3> item) [[sycl::reqd_sub_group_size(16)]] {
+@@ -1470,6 +1573,11 @@
+                     return;
+                 }
+ 
++                for (int i = lid; i < 1024; i += lsz) {
++                    lut_s[i] = lut_p[i];
++                }
++                const uint32_t * lut_ptr = &lut_s[0];
++
+                 const int col_r = is_dn ? 1 : 0;
+                 const int col_o = is_dn ? 3 : 2;
+                 const uint32_t * meta_ex = reinterpret_cast<const uint32_t *>(
+@@ -1486,10 +1594,7 @@
+ 
+                 float acc = 0.0f;
+                 for (int tile = 0; tile < ntr; ++tile) {
+-                    const float * xt = xp + static_cast<size_t>(tile) * 576u;
+-                    for (int k = lid; k < 576; k += lsz) {
+-                        x_s[k] = xt[k];
+-                    }
++                    load_x4_slm(&x_s4[0], xp + static_cast<size_t>(tile) * 576u, lid, lsz);
+                     item.barrier(access::fence_space::local_space);
+ 
+                     if (row < R) {
+@@ -1499,12 +1604,12 @@
+ 
+                         for (int t = lane; t < 144; t += 16) {
+                             const uint32_t idx = trellis_idx_wrapped(tb, r, t);
+-                            const f4 c = cb4_from_u32(cb65k[idx]);
+-                            const int k4 = t << 2;
+-                            acc = sycl::fma(c.s0, x_s[k4 + 0], acc);
+-                            acc = sycl::fma(c.s1, x_s[k4 + 1], acc);
+-                            acc = sycl::fma(c.s2, x_s[k4 + 2], acc);
+-                            acc = sycl::fma(c.s3, x_s[k4 + 3], acc);
++                            const f4 c = cb4_from_slm_lut(lut_ptr, idx);
++                            const sycl::float4 xv = x_s4[t];
++                            acc = sycl::fma(c.s0, xv.x(), acc);
++                            acc = sycl::fma(c.s1, xv.y(), acc);
++                            acc = sycl::fma(c.s2, xv.z(), acc);
++                            acc = sycl::fma(c.s3, xv.w(), acc);
+                         }
+                     }
+                     item.barrier(access::fence_space::local_space);
