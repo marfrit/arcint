@@ -288,7 +288,7 @@ index a102bf8d5..d93264f5b 100644
      int       fa_dpas2_bq = 0, fa_dpas2_nthr = 0;
      // 0106: the build options of the head-256 prompt kernels, so that the
      // head-512 builds made on first use match them (sub-group, sub-groups a
-@@ -16760,6 +16768,160 @@ static bool ggml_opencl_fa512_intel_supported(ggml_backend_opencl_context * back
+@@ -16760,6 +16768,167 @@ static bool ggml_opencl_fa512_intel_supported(ggml_backend_opencl_context * back
      return true;
  }
  
@@ -322,6 +322,13 @@ index a102bf8d5..d93264f5b 100644
 +static bool ggml_cl_port_decide(ggml_backend_opencl_context * backend_ctx, const struct ggml_tensor * op, const char ** why) {
 +    if (!fa_port_gate_op(op, (size_t) backend_ctx->alignment, backend_ctx->max_workgroup_size,
 +                         backend_ctx->gpu_family == INTEL, why)) {
++        return false;
++    }
++    // A770 (Alchemist, sg8) has no cl_intel_subgroup_2d_block_io: the port kernel's
++    // __builtin_IB_subgroup_block_read_* builtins fault (CL_OUT_OF_HOST_MEMORY) there.
++    // Xe2 only, as in 0000-01's has_intel_dpas && has_intel_2d_block && !sg8 gate.
++    if (!backend_ctx->has_intel_2d_block) {
++        *why = "no-2d-block";
 +        return false;
 +    }
 +    if (ggml_cl_port_kernel(backend_ctx) == nullptr || backend_ctx->kernel_fa_port_q16 == nullptr) {
@@ -449,7 +456,7 @@ index a102bf8d5..d93264f5b 100644
  static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
      ggml_backend_opencl_device_context * dev_ctx     = (ggml_backend_opencl_device_context *)dev->context;
      ggml_backend_opencl_context *        backend_ctx = dev_ctx->backend_ctx;
-@@ -17409,6 +17571,26 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+@@ -17409,6 +17579,26 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
              // 0143: an indexed bias (table and bins at src 12/13) runs on the intel
              // split decode kernels, compiled on demand with -DFA_BIAS_TABLE=<n_bins>;
              // the prompt kernels have no bias yet, so those shapes go to ggml
@@ -476,7 +483,7 @@ index a102bf8d5..d93264f5b 100644
              if (ggml_flash_attn_ext_has_indexed_bias(op)) {
                  const ggml_tensor * q = op->src[0], * k = op->src[1], * v = op->src[2];
                  const ggml_tensor * mask = op->src[3];
-@@ -24299,6 +24481,12 @@ static void ggml_backend_opencl_reserve_gather(ggml_backend_dev_t dev, size_t q,
+@@ -24299,6 +24489,12 @@ static void ggml_backend_opencl_reserve_gather(ggml_backend_dev_t dev, size_t q,
  }
  
  static void * ggml_backend_opencl_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
@@ -489,7 +496,7 @@ index a102bf8d5..d93264f5b 100644
      if (strcmp(name, "ggml_backend_opencl_topk_moe_sigmoid_fused_count") == 0) {
          return (void *) ggml_backend_opencl_topk_moe_sigmoid_fused_count;
      }
-@@ -32238,6 +32426,194 @@ static void ggml_cl_fa_kv_stream_pages(ggml_backend_opencl_context * backend_ctx
+@@ -32238,6 +32434,194 @@ static void ggml_cl_fa_kv_stream_pages(ggml_backend_opencl_context * backend_ctx
      // the clReleaseMemObject -38 abort of window 280 (the 2-layer case's SoA host store)
  }
  
@@ -684,7 +691,7 @@ index a102bf8d5..d93264f5b 100644
  static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst) {
      const ggml_tensor * v = dst->src[2];
      const ggml_tensor * mask = dst->src[3];
-@@ -32257,6 +32633,13 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -32257,6 +32641,13 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
  
      ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
  
@@ -698,7 +705,7 @@ index a102bf8d5..d93264f5b 100644
      // 0123zzzzz3: this layer's streamed pages into its ring slot, before anything reads it
  
      const int n_q = q->ne[1];
-@@ -32516,6 +32899,12 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -32516,6 +32907,12 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
      {
          static const char * rb_env = getenv("GGML_OPENCL_FA_ROW_BLOCKS");
          static const bool   rb_on  = rb_env == nullptr || atoi(rb_env) != 0;
@@ -711,7 +718,7 @@ index a102bf8d5..d93264f5b 100644
          if (rb_on && kv_pages == nullptr && !gqa_wide && backend_ctx->gpu_family == INTEL && n_q > 8 && n_q <= 64 && n_batch == 1 &&
              q->type == GGML_TYPE_F32 && mask != nullptr && mask->ne[2] == 1) {
              for (int r0 = 0; r0 < n_q; r0 += 8) {
-@@ -32721,6 +33110,7 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
+@@ -32721,6 +33118,7 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
          max_bias == 0.0f && logit_softcap == 0.0f &&
          q->nb[0] == sizeof(float) && k->nb[0] == ggml_type_size(k->type) && v->nb[0] == ggml_type_size(v->type) &&
          (mask == nullptr || (mask->type == GGML_TYPE_F16 && mask->ne[0] >= n_kv && mask->ne[1] >= n_q));

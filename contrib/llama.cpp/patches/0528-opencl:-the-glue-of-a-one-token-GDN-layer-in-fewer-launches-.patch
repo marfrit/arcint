@@ -216,7 +216,7 @@ index 932548c..bf78b1a 100644
      f.env_scale_act         = getenv("GGML_OPENCL_FUSE_SCALE_ACT");
      f.env_topk_moe          = getenv("GGML_OPENCL_FUSE_TOPK_MOE");
      f.off_mv_scale_act      = !ggml_cl_fuse_env_on("GGML_OPENCL_FUSE_MV_SCALE_ACT");
-@@ -20163,6 +20233,509 @@ static bool ggml_cl_r5a_node(ggml_backend_t backend, const ggml_cgraph * cgraph,
+@@ -20163,6 +20233,510 @@ static bool ggml_cl_r5a_node(ggml_backend_t backend, const ggml_cgraph * cgraph,
      }
  }
  
@@ -475,6 +475,7 @@ index 932548c..bf78b1a 100644
 +    CL_CHECK(clSetKernelArg(k, idx++, sizeof(float),    &eps_k));
 +    CL_CHECK(clSetKernelArg(k, idx++, sizeof(float),    &post_k));
 +    CL_CHECK(clSetKernelArg(k, idx++, sizeof(cl_uint),  &opaque));
++    CL_CHECK(clSetKernelArg(k, idx++, sizeof(float) * 32, nullptr));
 +    size_t gws[1] = { (size_t) (C / 128) * 32 };
 +    size_t lws[1] = { 32 };
 +    ctx->enqueue_ndrange_kernel(k, 1, gws, lws, g->nodes[plan.last]);
@@ -726,7 +727,7 @@ index 932548c..bf78b1a 100644
  static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
      ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
      backend_ctx->graph_gen++;
-@@ -20331,6 +20904,42 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+@@ -20331,6 +20906,42 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
          if (backend_ctx->r5m_chk_t != nullptr && i > backend_ctx->r5m_chk_after) {
              ggml_cl_r5m_check_done(backend_ctx);
          }
@@ -769,7 +770,7 @@ index 932548c..bf78b1a 100644
          // patch 0114, before the shorter rms_norm patterns its first node also starts
          if (!backend_ctx->disable_fusion && node->op == GGML_OP_RMS_NORM && ggml_opencl_can_fuse_ngpt(backend_ctx, cgraph, i)) {
              ggml_cl_ngpt_fused(backend, cgraph->nodes + i);
-@@ -20920,6 +21529,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
+@@ -20920,6 +21531,7 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
          }
      }
  
@@ -800,7 +801,7 @@ new file mode 100644
 index 0000000..775d8e2
 --- /dev/null
 +++ b/ggml/src/ggml-opencl/kernels/gdn_glue_r5g.cl
-@@ -0,0 +1,203 @@
+@@ -0,0 +1,214 @@
 +#pragma OPENCL EXTENSION cl_khr_fp16 : enable
 +
 +#ifdef cl_intel_subgroups
@@ -847,11 +848,11 @@ index 0000000..775d8e2
 +        int   ne00,
 +        float eps_q, float post_q,
 +        float eps_k, float post_k,
-+        uint  opaque
++        uint  opaque,
++        local float * sum
 +) {
 +    const int grp  = get_group_id(0);
-+    const int lane = get_sub_group_local_id();
-+    const int ch   = grp * 128 + lane * 4;
++    const int ch   = grp * 128 + get_local_id(0) * 4;
 +
 +    global const float * st  = (global const float *)(st_buf + off_st) + (ulong) ch * 3;
 +    global const float * w   = (global const float *)(w_buf + off_w) + (ulong) ch * 4;
@@ -909,15 +910,27 @@ index 0000000..775d8e2
 +        float4 sumf = 0;
 +        sumf += xv * xv;
 +        float all_sum = sumf.s0 + sumf.s1 + sumf.s2 + sumf.s3;
-+        all_sum = sub_group_reduce_add(all_sum);
++        if (get_sub_group_size() == 32) {
++            all_sum = sub_group_reduce_add(all_sum);
++        } else {
++            sum[get_local_id(0)] = all_sum;
++            barrier(CLK_LOCAL_MEM_FENCE);
++            if (get_local_id(0) == 0) {
++                float tot = 0.0f;
++                for (int i = 0; i < 32; i++) { tot += sum[i]; }
++                sum[0] = tot;
++            }
++            barrier(CLK_LOCAL_MEM_FENCE);
++            all_sum = sum[0];
++        }
 +        float mean = as_float(as_uint(all_sum) ^ opaque);
 +        mean /= ne00;
 +        mean = as_float(as_uint(mean) ^ opaque);
 +        const float eps   = in_q ? eps_q : eps_k;
 +        const float post  = in_q ? post_q : post_k;
 +        const float scale = 1.0f / sqrt(mean + eps);
-+        global float * nd = in_q ? (global float *)(qn_buf + off_qn) + (ulong)(grp - q0) * 128 + lane * 4
-+                                 : (global float *)(kn_buf + off_kn) + (ulong)(grp - k0) * 128 + lane * 4;
++        global float * nd = in_q ? (global float *)(qn_buf + off_qn) + (ulong)(grp - q0) * 128 + get_local_id(0) * 4
++                                 : (global float *)(kn_buf + off_kn) + (ulong)(grp - k0) * 128 + get_local_id(0) * 4;
 +        vstore4(as_float4(as_uint4(xv * scale) ^ opaque) * post, 0, nd);
 +    }
 +}
