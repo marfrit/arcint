@@ -19,6 +19,8 @@ Measured on B70 (Neutrino-2 FV51):
 - Plain decode: 10.6 -> 27.6 t/s (2.60x)
 - LOOP_CONTROL device time: 1.40 ms/verify (1.7% of step, Fusionator trace)
 - 0 xe faults.
+
+Co-Authored-By: Antigravity <noreply@example.invalid>
 ---
 --- a/ggml/src/ggml-sycl/ggml-sycl.cpp	2027-01-02 17:23:42.357800883 +0100
 +++ b/ggml/src/ggml-sycl/ggml-sycl.cpp	2027-01-02 16:49:12.256714231 +0100

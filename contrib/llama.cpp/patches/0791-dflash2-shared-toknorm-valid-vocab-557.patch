@@ -1,0 +1,68 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Subject: [PATCH] dflash: 0791 - share target tok_norm and unpadded vocab size for DFlash2 (TQ #557)
+
+Origin: arcint
+Author: Markus Fritsche
+
+Inkling-2-Mini applies token_embd_norm.weight (model.tok_norm) right after token
+embedding lookup (inkling2.cpp) and slices its padded 201024-row output.weight
+to vocab.n_tokens() (200058). Inkling-2-Mini-DFlash2 shares tok_embd and output
+from the target via ctx_other, carries no tok_norm tensor of its own, and
+declares dflash.vocab_size = 201024.
+
+1. In llama_model_dflash::graph_base::build_layers, fall back to
+   llama_get_model(cparams.ctx_other)->tok_norm when model.tok_norm == nullptr
+   and model.tok_embd == nullptr (shared-embedding mode only).
+2. In llama_model_dflash::graph_base::build_logits, slice padded shared lm_head
+   logits to llama_get_model(cparams.ctx_other)->vocab.n_tokens() when
+   model.output == nullptr (matching the target's real vocabulary before top-k).
+
+Measured live on B60 (Inkling-2-Mini-IQ4_NL + laminar Inkling-2-Mini-DFlash2-Q4_K_M,
+0 BF16 tensors, DFLASHWALK-CHECK differ=0 across all sites, 0 xe faults):
+- Plain: 25.2 t/s
+- DSpark K=3: 53.6 t/s (2,031 MiB draft+KV, 99.0% VRAM @ 262K ctx)
+- DFlash2 Q4_K_M K=3: 49.0 t/s (55.9% accept, 2.60 tok/verify)
+- DFlash2 Q4_K_M K=5: 56.8 t/s (38.7% accept, 2.88 tok/verify)
+- DFlash2 Q4_K_M K=7: 71.9 t/s @ 32K / 65.4 t/s @ 262K (44.6% accept, 4.03 tok/verify,
+  419 MiB draft+KV = -1,612 MiB VRAM saved vs DSpark, 92.4% card @ 262K ctx).
+
+Co-Authored-By: Antigravity <noreply@example.invalid>
+---
+--- a/src/models/dflash.cpp	2027-01-02 18:23:49.637556575 +0100
++++ b/src/models/dflash.cpp	2027-01-02 18:09:38.233616243 +0100
+@@ -509,8 +509,14 @@
+     ggml_tensor * inpL = model.dspark_mask_embd
+         ? build_dspark_inp_block(*this, model, inp_tokens)
+         : ggml_get_rows(ctx0, get_tok_embd(*this, model), inp_tokens);
+-    if (model.tok_norm && !model.dspark_mask_embd) {
+-        inpL = build_norm(inpL, model.tok_norm, nullptr, LLM_NORM_RMS, -1);
++    ggml_tensor * tok_norm = model.tok_norm;
++    if (!tok_norm && !model.tok_embd && cparams.ctx_other != nullptr) {
++        if (const auto * model_other = llama_get_model(cparams.ctx_other)) {
++            tok_norm = model_other->tok_norm;
++        }
++    }
++    if (tok_norm && !model.dspark_mask_embd) {
++        inpL = build_norm(inpL, tok_norm, nullptr, LLM_NORM_RMS, -1);
+     }
+     if (hparams.f_embedding_scale != 0.0f) {
+         inpL = ggml_scale(ctx0, inpL, hparams.f_embedding_scale);
+@@ -628,9 +634,15 @@
+     auto * output = get_lm_head(*this, model);
+     cur = build_lora_mm(output, cur);
+ 
+-    // a padded lm head (e.g. shared from the target): drop the rows past the vocabulary
+-    if (!model.d2t && cur->ne[0] > (int64_t) model.vocab.n_tokens()) {
+-        cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, model.vocab.n_tokens(), cur->ne[1], cur->nb[1], 0));
++    // a padded lm head (e.g. shared from the target): drop the rows past the real vocabulary
++    int64_t n_vocab_valid = (int64_t) model.vocab.n_tokens();
++    if (!model.output && cparams.ctx_other != nullptr) {
++        if (const auto * model_other = llama_get_model(cparams.ctx_other)) {
++            n_vocab_valid = std::min<int64_t>(n_vocab_valid, (int64_t) model_other->vocab.n_tokens());
++        }
++    }
++    if (!model.d2t && cur->ne[0] > n_vocab_valid) {
++        cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, n_vocab_valid, cur->ne[1], cur->nb[1], 0));
+     }
+ 
+     // DFlash2 feeds these logits to the selector, so they need the target's output
