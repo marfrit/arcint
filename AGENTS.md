@@ -130,3 +130,11 @@ minute fill, four watchdog-killed card legs, a downed dev host, and a
 mechanism that cannot work.
 
 **RTFM first. Every turn.**
+
+## Mandatory Speculative Decoding SOP (Every Served Model)
+
+For every model bring-up or major backend cutover on B60/B70, evaluate speculative decoding in strict priority order before settling the production systemd unit (`mneme id=1176793`):
+
+1. **DFlash2 first:** Check whether a compatible DFlash2 drafter GGUF exists (community, HF, `/flash-model/df3-gguf/`, or house-trained). If available, run a regime-matched card A/B with laminar flags (`ARCINT_DFLASH_FEAT_DEV=1`, `ARCINT_DFLASH_WALK=1`, `ARCINT_VERIFY_WALK_DEV=1`, `ARCINT_SPEC_TOPK=1`, `GGML_SYCL_DFLASH2_CONV=1` [default-ON since `0780`]): require `fires > 0`, `T=0` parity, `0` downgrades, `0` check mismatches, spill-guard fit at prod `--n-ctx`, across `short + 30k` and `K={3,5,7}`. Enable DFlash2 in the prod unit whenever net-positive and bit-exact (e.g. Qwen4-35B-A3B B70 + `dflash2-ref-q4km` `K=3`: `119.9 t/s` vs `92.4 t/s` plain SYCL base).
+2. **Fallback to MTP / architecture-native drafter:** If no DFlash2 drafter exists (or DFlash2 loses A/B), evaluate native MTP (`--llama-mtp`, e.g. Qwen3.8/Flash-Next) or the model's native drafter (e.g. Inkling-2 DSpark / Dory-2 loop draft) under the same parity + spill-guard + A/B gate.
+3. **Plain (no drafter) last:** Serve without a drafter only if neither DFlash2 nor MTP/native drafter is available or both lose in measured A/B. Document checked candidates and A/B numbers in the systemd unit header and TQ/`mneme`.
