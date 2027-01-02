@@ -1,0 +1,170 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Subject: [PATCH] sycl: concat's o[dim] private-VRAM spill to SSA scalars + the B70 unitrace D2D audit (0784, TQ #556)
+
+Origin: arcint
+Author: Markus Fritsche
+
+0784 carries the two cleanups the 2027-01-02 B70 live unitrace capture
+called for (TQ #556): one kernel fix and one audit, with the audit's
+disposition recorded here because it closes the D2D question the capture
+opened.
+
+Task A - concat_T_sycl_non_cont<float>'s 1024 B private memory.
+
+The capture's Kernel Properties reported Private Memory Per Thread
+= 1024 B for concat_T_sycl_non_cont<float> (SIMD32, GRF=128; the kernel
+itself: 1,380 calls, 14.66 ms exec over the capture). The cause is the
+dynamic-indexed local array in the kernel's src1 branch: the GEP on
+o[dim] (and the reads of o[0..3]) defeat SROA, and the compiler spills
+the whole o[4] to private VRAM - the same class 0770/0771 eliminated in
+depth_mix, gdn_rpl, topk-moe, ssm_conv and the lightning indexer (mneme
+1157660). Fix: four compile-time SSA scalars o0..o3 - o[dim] was "size
+along dim, 0 elsewhere", which the four ternaries state directly, and
+the loop body selects per element. Semantics identical; no switch.
+
+Verification (evidence class): `measured-here` - ISA ground truth on
+halzen (icx/icpx 2026.1.1, AOT spir64_gen with the production bmg-g31
+backend options -ze-intel-greater-than-4GB-buffer-required and
+-ze-opt-enable-auto-large-GRF-mode): the standalone repro
+(unitrace-556/repro-concat-556.cpp; v0 = current code, v1 = this fix)
+zeinfos v0 with grf_count 128, simd_size 32, private_size 1024, and v1
+with grf_count 128, simd_size 32 and no private_size field (0).
+Functional parity: which=0 mismatch=0 / which=1 mismatch=0 (the src1
+half of the destination, exact). Full-tree build verification (halzen,
+serialized under /home/moe/.build.lock): the pin+495 tree with this patch
+applied (git apply --check clean on the pristine tree, zero fuzz) builds
+static-only (-DBUILD_SHARED_LIBS=OFF, icx/icpx 2026.1.1,
+-DGGML_SYCL_DEVICE_ARCH=bmg-g31, the production option set) with
+build-rc=0 for the explicit targets llama and test-sycl-fusions, and
+xe2-isa-lint.py --log <build.log> --max-spill 0 reports 0 kernel spills;
+the patched concat.cpp TU also compiles standalone (rc=0) under the
+production bmg-g31 backend options. The tree TU's IGC shader dump produced
+no zeinfo under 2026.1 (the repro's identical flags do), so the kernel-level
+repro zeinfo above is the private-memory evidence of record - the same
+kernel-level standard 0770/0771's verification used.
+
+Task B - the D2D memcpy storm: audit and disposition.
+
+The capture counted zeCommandListAppendMemoryCopy(D2D) at 11,905 calls
+= 82.08 ms exec (mean 6.9 us, min 520 ns, max 294 us) plus 1.65 s of
+submit-queue time, over 2 requests x 64 tokens (23 verifies each, ~46-50
+graph steps) - naively ~183 D2D/step, which lined up with the trace's
+181 CPY nodes/step and made the CPY storm the suspect. The audit falsifies
+that alignment. Findings, each with its evidence class:
+
+1. `measured-here` - the per-step CPY population is not the D2D source.
+   The Fusionator trace (trace-fires.jsonl, 16 decode steps) splits the
+   181 CPY nodes/step into 150 absorbed by gdn_cache_fused - the exporter
+   records them launches: 0, device_us_absent: "fused-member": the fused
+   GDN kernel writes the recurrent state and the pending k/v/g/beta rows
+   straight into the cache in-kernel (cache->data / rep.st[],
+   gated_delta_net.cpp) - and 31 solo CPYs (cache_r x30 + ple_r x1) that
+   take the contiguous memcpy path (cpy.cpp) or the ggml_cpy_f32_f32_sycl
+   kernel per their layout. The unitrace kernel table's 2,638 f32->f32 CPY
+   kernel calls (~53/step) match the trace's 53 CONT nodes/step plus the
+   non-contiguous solo CPYs. An earlier pass of this audit hypothesized
+   the fusion "still emits a stream->memcpy per cache tensor"; the trace
+   refutes it - the members are absorbed, not emitted.
+
+2. `measured-here` - the capture's other copy buckets are accounted:
+   H2D 5,133 (~103/step = the scheduler's graph-input copies, the
+   SYCL0#...#0 leaves; its 933.9 ms queue time, 34.6% of API time, is
+   dominated by the one-time 21.6 GiB weight + PLE-table upload), D2H 246
+   (~5/step: outputs, dflash/verify-walk answers), D2M 267 + M2D 127
+   (small, managed-memory edges).
+
+3. `code` - every other per-step SYCL path is pure kernel, no memcpy:
+   CONCAT takes concat_T_sycl / concat_T_sycl_non_cont for all 656 decode
+   CONCAT nodes (the dim==3 memcpy path at concat.cpp:264/314 never fires:
+   Qwen4's graph builder emits no dim-3 concat); GET_ROWS (getrows.cpp,
+   no memcpy at all); SET_ROWS f32 (kernel); the GDN fused cache
+   (in-kernel writes); the elementwise/fusion catalogue. dflash_walk
+   (dflash-walk.cpp:150-158) and verify_walk (verify-walk.cpp:148-151)
+   are H2D-in + D2H-answer only (42 walks -> 84 H2D + 84 D2H, consistent
+   with the D2H total).
+
+4. `code` - the reorder_qw_*_moe chunk staging (one stream->memcpy of a
+   <=32 MB chunk through tmp_buf per chunk, ggml-sycl.cpp) is load-time
+   only: it is gated one-shot by extra->optimized_feature.reorder, set
+   during graph recording (check_graph_compatibility -> opt_for_reorder_id
+   / reorder_qw). The capture's 584 reorder kernel calls (240 q4_k + 288
+   q5_k + 56 q6_k) are the load-time reorder of the routed expert
+   weights; they are part of the 11,905 and explain the 294 us max D2D
+   (a full chunk) and a large share of the 82 ms exec (~15 GiB of expert
+   weights crossing tmp_buf once). Not per-step; not this patch's target.
+
+5. `code` - the single-device configuration (one B70, no tensor split)
+   excludes every cross-device site: dev2dev_memcpy (ggml-sycl.cpp:1277,
+   multi-device only), the split-buffer set/get (1856/1912, host<->device
+   and split-only), the mmid row-mapping copies (6573/6581, split-only),
+   the two-device comm path (11139-11178). The MoE expert cache
+   (llama-context.cpp:4683/4694, the device->device tensor_set_async) is
+   disabled on this unit ("expert cache 0 MiB" in the spill guard). The
+   checkpoint save/restore ggml_backend_tensor_copy_n paths
+   (llama-context.cpp:5050/5150/5225) are event-driven - the session
+   shows exactly one restore (69.8 MiB, 12.9 ms) - not per-step.
+
+6. `measured-here` + gap - the residual: 11,905 minus the solo-CPY
+   memcpys (<=31/step x ~46-50 steps, <=~1.5k) minus the load-time
+   reorder (~0.6-1.2k chunk copies) leaves ~9k D2D copies with no
+   per-step call site in ggml-sycl or llama-context that the code
+   enumeration above can produce. The one artifact that could attribute
+   them per event - the unitrace timeline JSON (the log names
+   arcint-0780-bmg.2153107.json) - was not retained (unitrace-out/ is
+   empty). The residual's rate and size distribution are consistent with
+   library-internal staging below the ggml-sycl boundary (oneDNN/DNNL
+   under the ~101/step sgemm_nocopy_tn_* f32 GEMMs and the oneDNN FA path
+   issue their own zeCommandListAppendMemoryCopy calls, which unitrace
+   buckets as D2D) - that is a hypothesis, not a finding: it cannot be
+   confirmed without the timeline or per-site counters on a live card,
+   and it cannot be fixed by a localized patch in this tree.
+
+Disposition: there is no clean, localized per-step D2D offender in
+ggml-sycl to fix. The graph-level #1 suspect (the GDN cache CPYs,
+150/step) is already absorbed by 0740's fused-cache kernel; the reorder
+D2D is load-time by design; the residual sits below the library boundary.
+Per the lever & switch discipline there is no switch to default-ON or
+delete. Follow-up (separate TQ, not this patch): re-run the unitrace
+capture retaining the timeline JSON - or add per-site D2D counters behind
+GGML_SYCL_DEBUG - and attribute the residual before any further work.
+
+Series: git apply --check is clean against the series-applied tree on
+halzen (zero fuzz), and the 496-patch series parses (git apply --numstat)
+and counts under tests/python; the attribution lint carries 496 with the
+unknown count unchanged at 339 (this patch carries its trailer).
+
+Co-Authored-By: pi qwen4-35b-a3b <noreply@example.invalid>
+
+---
+--- a/ggml/src/ggml-sycl/concat.cpp
++++ b/ggml/src/ggml-sycl/concat.cpp
+@@ -140,8 +140,16 @@
+       int64_t i2 = item_ct1.get_group(1);
+       int64_t i1 = item_ct1.get_group(2);
+ 
+-      int64_t o[4] = { 0, 0, 0, 0 };
+-      o[dim]       = dim == 0 ? ne00 : (dim == 1 ? ne01 : (dim == 2 ? ne02 : ne03));
++      // 0784: o[dim] was a dynamic-indexed local array. The GEP on o[dim] (and the reads of
++      // o[0..3] in the src1 branch) defeat SROA, and the compiler spills the whole o[4] to
++      // private VRAM: the B70 unitrace capture reports private_size 1024 B for this kernel
++      // (SIMD32, GRF=128) - the same class 0770/0771 eliminated in depth_mix, gdn_rpl,
++      // topk-moe, ssm_conv and the lightning indexer. Pure SSA scalars keep it in GRFs: the
++      // ternaries fold per dim at compile time, and the loop body selects per element.
++      const int64_t o0 = dim == 0 ? ne00 : 0;
++      const int64_t o1 = dim == 1 ? ne01 : 0;
++      const int64_t o2 = dim == 2 ? ne02 : 0;
++      const int64_t o3 = dim == 3 ? ne03 : 0;
+ 
+       const T * x;
+ 
+@@ -149,8 +157,8 @@
+           if (i0 < ne00 && i1 < ne01 && i2 < ne02 && i3 < ne03) {
+               x = (const T *) (src0 + (i3) *nb03 + (i2) *nb02 + (i1) *nb01 + (i0) *nb00);
+           } else {
+-              x = (const T *) (src1 + (i3 - o[3]) * nb13 + (i2 - o[2]) * nb12 + (i1 - o[1]) * nb11 +
+-                                   (i0 - o[0]) * nb10);
++              x = (const T *) (src1 + (i3 - o3) * nb13 + (i2 - o2) * nb12 + (i1 - o1) * nb11 +
++                                   (i0 - o0) * nb10);
+           }
+ 
+           T *y = (T *)(dst + i3 * nb3 + i2 * nb2 + i1 * nb1 + i0 * nb0);
