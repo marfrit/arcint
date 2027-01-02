@@ -1,0 +1,183 @@
+From: Antigravity <noreply@example.invalid>
+Date: Fri, 2 Jan 2027 19:22:00 +0100
+Subject: [PATCH] sycl: 0793 - L1UC+L3UC uncached doorbell in miss-cpu.cpp (TQ #562)
+
+Live gdb + ocloc disassembly on Arc Pro B70 showed that miss_wait_kernel's
+sycl::atomic_ref::load() compiled to atomic_or.ugm.d32.a64 with default
+cache bits (L1UC_L3WB), hitting stale GPU L3 instead of host USM RAM while
+miss_coordinator had already completed and gone idle. In addition, pub
+stores and back payload loads used default cached UGM ops.
+
+Match OpenCL 0056/0077 (MISS_L1UC_L3UC) using Intel SYCL annotated_ptr
+cache_mode::uncached (L1 + L3 -> .uc.uc) guarded by __has_include for
+portability, with an __SYCL_DEVICE_ONLY__ anti-LICM barrier in the
+miss_wait_kernel poll loop so load.ugm.d32.a64.uc.uc stays inside the
+polling loop.
+
+Verified live on B70 (QFN IQ3_S + MTP-3, GGML_SYCL_BANK_STREAM=1 +
+LLAMA_EXPERT_CACHE_CPU_MISSES=1): 31.9 t/s cold (74.1% hit, 5.15x vs
+BANK_STREAM solo) -> 43.5 t/s warm (89.8% hit, 74.0% MTP accept), 0 xe
+faults.
+
+Co-Authored-By: Antigravity <noreply@example.invalid>
+---
+--- a/ggml/src/ggml-sycl/miss-cpu.cpp
++++ b/ggml/src/ggml-sycl/miss-cpu.cpp
+@@ -18,6 +18,15 @@
+ 
+ #include "ggml-impl.h"
+ #include "ggml-miss-cpu.h"
++#if defined(__has_include) && \
++    __has_include(<sycl/ext/intel/experimental/cache_control_properties.hpp>) && \
++    __has_include(<sycl/ext/oneapi/experimental/annotated_ptr/annotated_ptr.hpp>)
++#define GGML_SYCL_HAS_INTEL_CACHE_CTRL 1
++#include <sycl/ext/intel/experimental/cache_control_properties.hpp>
++#include <sycl/ext/oneapi/experimental/annotated_ptr/annotated_ptr.hpp>
++#else
++#define GGML_SYCL_HAS_INTEL_CACHE_CTRL 0
++#endif
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -298,50 +307,103 @@
+     }
+ }
+ 
+-// the SYCL publish kernel: the ids scan, the activation copy into USM host memory, the release store
++// the SYCL publish kernel: uncached (L1UC+L3UC) writes into USM host memory + per-lane system
++// release fence before the seq release store (twin of OpenCL 0056/0077)
+ static void miss_publish_kernel(const float * x, int32_t * ids, uint32_t * pub, int n_x, int n_ids,
+                                 uint32_t seq, int n_slots, int n_cpu_max, queue_ptr stream) {
++#if GGML_SYCL_HAS_INTEL_CACHE_CTRL
++    namespace sycl_exp = sycl::ext::oneapi::experimental;
++    namespace sycl_intel = sycl::ext::intel::experimental;
++    constexpr auto uc_write = sycl_exp::properties{
++        sycl_intel::write_hint<sycl_intel::cache_control<
++            sycl_intel::cache_mode::uncached,
++            sycl_intel::cache_level::L1,
++            sycl_intel::cache_level::L3>>
++    };
++#endif
+     const sycl::range<1> lws(256), gws(256);
+     stream->submit([&](sycl::handler & cgh) {
+         cgh.parallel_for(sycl::nd_range<1>(gws, lws), [=](sycl::nd_item<1> it) {
+             const int lid = (int) it.get_local_id(0);
++#if GGML_SYCL_HAS_INTEL_CACHE_CTRL
++            sycl_exp::annotated_ptr pub_uc{pub, uc_write};
++            sycl_exp::annotated_ptr px_uc{(float *) (pub + 512), uc_write};
++#else
++            uint32_t * pub_uc = pub;
++            float * px_uc = (float *) (pub + 512);
++#endif
+             if (lid == 0) {
+                 int n = 0;
+                 for (int p = 0; p < n_ids && n < n_cpu_max; ++p) {
+                     const int32_t c = ids[p];
+                     if (c >= n_slots) {
+-                        pub[16 + n] = (uint32_t) p;
+-                        pub[16 + MISS_PMAX + n] = (uint32_t) (c - n_slots);
++                        pub_uc[16 + n] = (uint32_t) p;
++                        pub_uc[16 + MISS_PMAX + n] = (uint32_t) (c - n_slots);
+                         ids[p] = -1;
+                         ++n;
+                     }
+                 }
+-                pub[1] = (uint32_t) n;
++                pub_uc[1] = (uint32_t) n;
+             }
+-            it.barrier(sycl::access::fence_space::global_and_local);
+-            float * px = (float *) (pub + 512);
+-            for (int i = lid; i < n_x; i += 256) px[i] = x[i];
++            for (int i = lid; i < n_x; i += 256) px_uc[i] = x[i];
++            sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
+             it.barrier(sycl::access::fence_space::global_and_local);
+             if (lid == 0) {
+                 sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
++#if GGML_SYCL_HAS_INTEL_CACHE_CTRL
++                pub_uc[0] = seq;
++                sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::system);
++#else
+                 sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::system> seq_ref(pub[0]);
+                 seq_ref.store(seq, sycl::memory_order::release);
++#endif
+             }
+         });
+     });
+ }
+ 
+-// the SYCL merge kernel: polls the done flag (a system-scope atomic load bypasses L1 on Xe), then
+-// copies the CPU's rows into the missed pairs; a lost call writes NaN (not a right token)
++// the SYCL merge kernel: polls the done flag and reads every CPU result word with L1UC+L3UC
++// uncached loads (exact SYCL twin of OpenCL 0077's __builtin_IB_lsc_load_global_uint L1UC_L3UC)
+ static void miss_wait_kernel(uint32_t * back, float * y, uint32_t seq, uint32_t limit, int n_embd, int y_rows,
+                              queue_ptr stream) {
++#if GGML_SYCL_HAS_INTEL_CACHE_CTRL
++    namespace sycl_exp = sycl::ext::oneapi::experimental;
++    namespace sycl_intel = sycl::ext::intel::experimental;
++    constexpr auto uc_read = sycl_exp::properties{
++        sycl_intel::read_hint<sycl_intel::cache_control<
++            sycl_intel::cache_mode::uncached,
++            sycl_intel::cache_level::L1,
++            sycl_intel::cache_level::L3>>
++    };
++#endif
+     const sycl::range<1> lws(256), gws(256);
+     stream->submit([&](sycl::handler & cgh) {
+         sycl::local_accessor<uint32_t, 1> lseen(sycl::range<1>(1), cgh);
+         cgh.parallel_for(sycl::nd_range<1>(gws, lws), [=](sycl::nd_item<1> it) {
+             const int lid = (int) it.get_local_id(0);
++#if GGML_SYCL_HAS_INTEL_CACHE_CTRL
++            sycl_exp::annotated_ptr back_uc{(const uint32_t *) back, uc_read};
++#else
++            const uint32_t * back_uc = back;
++#endif
+             if (lid == 0) {
+                 uint32_t polls = 0, ok = 0;
++#if GGML_SYCL_HAS_INTEL_CACHE_CTRL
++                const uint32_t * bp = back;
++                while (polls < limit) {
++                    // Prevent LLVM LICM from hoisting the poll load while keeping L1UC+L3UC (.uc.uc)
++#if defined(__SYCL_DEVICE_ONLY__)
++                    asm volatile("" : "+r"(bp) :: "memory");
++#endif
++                    sycl_exp::annotated_ptr bp_uc{bp, uc_read};
++                    const uint32_t v = bp_uc[16];
++                    if (v >= seq) { ok = 1; break; }
++                    sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::system);
++                    ++polls;
++                }
++                sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::system);
++                const uint32_t failed = ok && (back_uc[17] == seq);
++#else
+                 while (polls < limit) {
+                     uint32_t v;
+                     {
+@@ -356,9 +418,10 @@
+                     sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::system> fref(back[17]);
+                     failed = fref.load(sycl::memory_order::acquire) == seq;
+                 }
++#endif
+                 lseen[0] = ok && !failed;
+             }
+-            it.barrier(sycl::access::fence_space::local_space);
++            it.barrier(sycl::access::fence_space::global_and_local);
+             const uint32_t seen = lseen[0];
+             if (!seen) {
+                 const uint32_t nan_bits = 0x7FC00000u;
+@@ -366,12 +429,12 @@
+                 return;
+             }
+             sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::system);
+-            const uint32_t n = back[64];
++            const uint32_t n = back_uc[64];
+             for (uint32_t r = 0; r < n; ++r) {
+-                const uint32_t flat = back[65 + r];
+-                const uint32_t * src = back + 256 + (size_t) r * n_embd;
++                const uint32_t flat = back_uc[65 + r];
++                const size_t src_base = 256 + (size_t) r * n_embd;
+                 uint32_t * dst_row = (uint32_t *) y + (size_t) flat * n_embd;
+-                for (int w = lid; w < n_embd; w += 256) dst_row[w] = src[w];
++                for (int w = lid; w < n_embd; w += 256) dst_row[w] = back_uc[src_base + w];
+             }
+         });
+     });
