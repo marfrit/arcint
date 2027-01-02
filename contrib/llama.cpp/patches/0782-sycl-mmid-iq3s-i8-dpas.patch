@@ -1,0 +1,1640 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Subject: [PATCH] sycl: 0782 - Xe2 INT8 DPAS routed IQ3_S ESIMD GEMM for MUL_MAT_ID (TQ #553, Wave B)
+
+Origin: arcint
+Author: Markus Fritsche
+Co-Authored-By: pi minimax-M4 <noreply@example.invalid>
+Date: 2027-01-02
+
+Adds the Xe2 INT8 DPAS (s8xs8 -> int32) routed MoE GEMM for IQ3_S in
+ggml/src/ggml-sycl/dense-gemm-iq3s-i8-xe2.cpp, on 0704's tile and 0774's routed arm around it: one
+ESIMD thread owns 16 weight rows x 32 routed rows, the activations stay row-major int8 and are the
+DPAS A operand, the 16 weight rows are the VNNI-4 B operand, over the device-built route schedule
+with the tile on dimension 0. IQ3_S is the Qwen3.8-Flash-Next expert format (512 experts, top-10,
+gate/up K = 2560), which until now fell to the FP16 grouped-dequant GEMM - the last routed format of
+that model without an INT8 arm.
+
+What IQ3_S adds over 0774's formats is the weight decode, and only in registers:
+
+- A 110-byte super-block of 256 values is [d 2][qs 64][qh 8][signs 32][scales 4]. Value k of
+  sub-block sb is byte k % 4 of codebook entry k / 4, the entry index being qs[8*(sb/2) + k/4] with
+  bit 8 from bit k/4 of qh[2*(sb/2) + sb%2], negated where bit k of the sub-block's sign dword is
+  set, times d * (1 + 2 * 4-bit scale).
+- The 512-entry codebook (iq3s_grid, 2 KiB of uint32) goes to SLM once a work-group, as the FP16
+  grouped path does (its global gather cost 2.4x the kernel): the first thread writes it and the
+  work-group meets one barrier before the loop.
+- The sign spread is 0707's SWAR form: (nib * 0x00204081) & 0x01010101 puts bit b of the nibble on
+  the top bit of byte b and (g ^ (m * 255)) + m is -g there. No codebook byte is 0 (the values are
+  1..15), so the add never carries out of a byte - the test asserts that premise too.
+- The codebook values reach 1..15 against activations of -127..127, so one 32-term product reaches
+  32 * 15 * 127 = 60,960 and the per-sub-block scale product is taken in int32
+  (8 * 60,960 * 31 = 15.1 M). There is no minimum and no constant term, so the per-32 activation
+  sums of 0704's quantizer are not read and their surface is not allocated.
+
+Both weight layouts are read through grouped_gemm_esimd::slice: the canonical 110-byte block with
+the slice's unaligned dword gather (the block is not a multiple of 4, and the expert cache's USM
+host banks store canonical GGUF blocks), and the reorder (SoA) one - [qs][qh][signs][d scales]
+streams, written per expert slice by reorder_qw_iq3_s - with one transposed 2D block load a qs
+strip. The d + scales stream is 6 bytes a block (60 B for K = 2560, not 16-byte aligned), so it is
+read with the slice's u16 gather, as the FP16 path's load_sb does. A qs strip is four sub-blocks;
+one strip is live at a time and the next is issued before this one's DPAS. The sub-block index is a
+template argument, so no register is picked by a runtime index (the 0770 rule).
+
+Dispatch: GGML_SYCL_MMID_IQ3S_I8_DPAS (default 1) and the optional
+GGML_SYCL_MMID_IQ3S_I8_DPAS_LOG fire counter. ggml-ftrace tags the launch sycl_mmid_iq3s_i8_dpas.
+ggml_sycl_mul_mat_id_needs_sync asks the same predicate the launch asks
+(ggml_sycl_grouped_gemm_iq3s_i8_xe2_supported, which takes the launch's expert_stride and src1/dst
+row counts), so it is true for exactly the calls the launch refuses and graph recording stays
+enabled. The skipped-slot zero fill is 0774's own (ggml_sycl_mmid_kquant_zero_skipped_rows). A
+declined type, shape, layout or device falls back to the FP16 grouped GEMM.
+
+The reorder mirror: the arm reorders its weights through opt_for_reorder_id like the FP16 grouped
+path, and the reorder is an in-place kernel that is not idempotent, so the arm and
+mul_mat_id_reorders_src0() (which the graph recorder asks before it records) must ask the same
+question. They ask one function, ggml_sycl_mmid_iq3s_reorders_src0(src0, dst): the switch, the type,
+the device schedule eligibility and the dynamic precision.
+
+tests/test-sycl-mmid-iq3s.cpp is a device-free CPU twin of the arm: the decode against ggml's own
+dequantize_row_iq3_s with red cases that prove the check can fail, both layouts read through the
+slice's offsets (the unaligned dword chain of the canonical block, the SoA streams), and the
+assembled routed MUL_MAT_ID - schedule, skipped rows, quantizer, int32 accumulation, store - over
+the Flash-Next shapes K = 2560 with M = 1024 and 2560, T = 1, 4, 32, 64. It also reads the shipped
+kernel and dispatch sources as text, so the twin cannot drift from the kernel unnoticed.
+
+Verified: the AOT builds for bmg-g31 and bmg-g21 link with 0 register spills naming a kernel of this
+file, and the twin passes on both. Not run: the card window (test-backend-ops MUL_MAT_ID type_a=iq3_s
+and the paired A/B against the FP16 grouped path are the next step), so this patch ships the arm
+default-on on the strength of the 0-spill build and the twin only - the same position 0745 / 0765 /
+0767 / 0774 were in before their card rows.
+
+---
+diff --git a/ggml/src/ggml-sycl/common.hpp b/ggml/src/ggml-sycl/common.hpp
+index e1f20be..bc54a53 100644
+--- a/ggml/src/ggml-sycl/common.hpp
++++ b/ggml/src/ggml-sycl/common.hpp
+@@ -89,6 +89,8 @@ extern int g_ggml_sycl_mmid_iq4nl_i8_dpas;
+ extern int g_ggml_sycl_mmid_q4k_i8_dpas;
+ // 0773: the routed Q5_K / Q6_K / IQ4_XS INT8 DPAS arm (dense-gemm-kquant-i8-xe2.cpp)
+ extern int g_ggml_sycl_mmid_kquant_i8_dpas;
++// 0782: the routed IQ3_S INT8 DPAS arm (dense-gemm-iq3s-i8-xe2.cpp)
++extern int g_ggml_sycl_mmid_iq3s_i8_dpas;
+ extern int g_ggml_sycl_dense_q8_0_i8_dpas;
+ extern int g_ggml_sycl_dense_q8_0_i8_max_cols;
+ extern int64_t g_ggml_sycl_dense_q8_0_i8_min_weights;
+diff --git a/ggml/src/ggml-sycl/dense-gemm-i8.hpp b/ggml/src/ggml-sycl/dense-gemm-i8.hpp
+index a629519..6c76049 100644
+--- a/ggml/src/ggml-sycl/dense-gemm-i8.hpp
++++ b/ggml/src/ggml-sycl/dense-gemm-i8.hpp
+@@ -71,6 +71,27 @@ bool ggml_sycl_grouped_gemm_kquant_i8_xe2_supported(ggml_type src0_type, int64_t
+ // The device schedule drops skipped slots (id == -1): the routed arm zeroes their dst rows with this.
+ void ggml_sycl_mmid_kquant_zero_skipped_rows(const ggml_tensor * ids, ggml_tensor * dst, dpct::queue_ptr stream);
+ 
++// MUL_MAT_ID for IQ3_S on the 0704 tile over the device-built route schedule (ggml_sycl_build_mmid_schedule,
++// 32 routed rows a tile): one launch for every expert, the activation quantizer gathering the routed rows
++// into the int8 surface through the route map, the store mapping each routed row back to its slot and
++// token. Both weight layouts (the canonical 110-byte block_iq3_s, which the expert cache's USM host banks
++// also store, and the per-expert reorder of reorder_qw_iq3_s). Returns false before queuing work when the
++// type, shape, layout or device is not covered, so the caller falls back to the FP16 grouped GEMM.
++bool ggml_sycl_grouped_gemm_iq3s_i8_xe2(ggml_type src0_type, const void * src0_base, size_t expert_stride,
++                                        const ggml_sycl_grouped_gemm_rows & src1,
++                                        const ggml_sycl_grouped_gemm_rows & dst,
++                                        const int32_t * ids_dev, size_t ids_token_stride, int64_t n_as,
++                                        int64_t n_ids, int64_t n_tokens, int64_t M, int64_t K, bool reordered,
++                                        ggml_sycl_pool & pool, dpct::queue_ptr stream);
++
++// Everything ggml_sycl_grouped_gemm_iq3s_i8_xe2 checks before it queues work; queues nothing. It takes the
++// launch's expert_stride and src1/dst row counts, so it is true for exactly the calls the launch accepts
++// (ggml_sycl_mul_mat_id_needs_sync asks it in place of the launch).
++bool ggml_sycl_grouped_gemm_iq3s_i8_xe2_supported(ggml_type src0_type, int64_t n_as, int64_t n_ids,
++                                                  int64_t n_tokens, int64_t M, int64_t K, bool reordered,
++                                                  size_t expert_stride, int64_t src1_ne1, int64_t dst_ne1,
++                                                  dpct::queue_ptr stream);
++
+ // MUL_MAT_ID for Q4_K on the 0704 tile over the device-built route schedule (ggml_sycl_build_mmid_schedule,
+ // 32 routed rows a tile): one launch for every expert, the activation quantizer gathering the routed rows
+ // into the int8 surface through the route map, the store mapping each routed row back to its slot and
+diff --git a/ggml/src/ggml-sycl/dense-gemm-iq3s-i8-xe2.cpp b/ggml/src/ggml-sycl/dense-gemm-iq3s-i8-xe2.cpp
+new file mode 100644
+index 0000000..bd0da5e
+--- /dev/null
++++ b/ggml/src/ggml-sycl/dense-gemm-iq3s-i8-xe2.cpp
+@@ -0,0 +1,703 @@
++#include "dense-gemm-i8.hpp"
++
++#include "fused-gemm-esimd.hpp"
++#include "grouped-gemm-core.hpp"
++
++#include <sycl/ext/intel/esimd.hpp>
++#include <sycl/ext/intel/esimd/xmx/dpas.hpp>
++#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
++
++#include <algorithm>
++#include <atomic>
++#include <cinttypes>
++#include <climits>
++#include <cstdint>
++#include <cstdlib>
++#include <mutex>
++#include <unordered_map>
++
++// IQ3_S on the Xe2 INT8 DPAS of 0704 (dense-gemm-i8-xe2.cpp), for the routed MUL_MAT_ID (TQ #553, Wave B).
++//
++// The 0704 tile is kept, and 0774's routed arm around it: one ESIMD thread owns 16 weight rows x 32 routed
++// rows, the activations stay row-major int8 [Npad][K] and are the DPAS A operand ([8 tokens][32 k] a
++// repeat), the 16 weight rows are the VNNI-4 B operand, over the device-built route schedule
++// (ggml_sycl_build_mmid_schedule, 32 routed rows a tile), the store maps each routed row back to its slot
++// and token, masked to the tile's live columns; work-group (tile, row block) with the tile on dimension 0.
++//
++// What IQ3_S adds over 0774's formats is the weight decode, again only in registers:
++//
++//   - a 110-byte super-block of 256 values is [d 2][qs 64][qh 8][signs 32][scales 4]. Value k of sub-block
++//     sb (32 values) is byte k % 4 of grid entry k / 4, the entry index being qs[8 * (sb / 2) + k / 4] with
++//     bit 8 from bit k / 4 of qh[2 * (sb / 2) + sb % 2], negated where bit k of the sub-block's sign dword
++//     is set, times d * (1 + 2 * 4-bit scale).
++//   - the 512-entry codebook (iq3s_grid, 2 KiB of uint32) goes to SLM once a thread, as the FP16 grouped
++//     path does (the global gather of it cost 2.4x the kernel); the entries are read with slm_gather.
++//   - the sign spread is 0707's SWAR form: nib (4 sign bits) * 0x00204081 & 0x01010101 puts bit b of the
++//     nibble on the top bit of byte b, and (g ^ (m * 255)) + m is -g there. No per-value branch.
++//   - the codebook values reach 1..15 and the activations -127..127, so one 32-term product reaches
++//     32 * 15 * 127 = 60,960 and the per-sub-block scale product is taken in int32
++//     (8 * 60,960 * 31 = 15.1 M); there is no minimum and no constant term, so the per-32 activation
++//     sums of 0704's quantizer are not read.
++//
++// Both weight layouts are read through grouped_gemm_esimd::slice: the canonical 110-byte block with the
++// slice's unaligned dword gather (the block is not a multiple of 4, and the expert cache's USM host banks
++// store canonical GGUF blocks), and the reorder (SoA) one - [qs][qh][signs][d scales] streams, written per
++// expert slice by reorder_qw_iq3_s - with one transposed 2D block load a strip. The d + scales stream is
++// 6 bytes a block (60 B for K = 2560, not 16-byte aligned), so it is read with the slice's u16 gather, as
++// the FP16 path's load_sb does. The reorder is the tree's own MoE layout policy (the FP16 grouped path and
++// the decode mat-vec both call opt_for_reorder_id), so this arm asks for it too and takes whichever layout
++// the weight has.
++
++#if defined(GGML_SYCL_SUPPORT_XMX) && (!defined(GGML_SYCL_XMX_AOT_SG) || GGML_SYCL_XMX_AOT_SG == 16)
++
++namespace {
++
++namespace syclexp = sycl::ext::oneapi::experimental;
++
++constexpr int I3_NW    = 16;  // Xe2 DPAS width: 16 weight rows per thread
++constexpr int I3_RC    = 8;   // 8 tokens per DPAS repeat
++constexpr int I3_TMM   = 32;  // 32 routed rows per thread / work-group
++constexpr int I3_NGM   = I3_TMM / I3_RC;  // 4 groups of 8 tokens
++constexpr int I3_WG    = 16;  // 16 threads (256 weight rows) per work-group sharing L1 activations
++constexpr int I3_KSYNC = 32;  // work-group L1 sync cadence in 256-blocks (0704's KSYNC)
++constexpr int I3_QK    = QK_K;  // 256 values a super-block, 8 sub-blocks of 32
++constexpr int I3_BLK   = (int) sizeof(block_iq3_s);  // 110 bytes, not a multiple of 4
++constexpr int I3_SLM   = 512 * (int) sizeof(uint32_t);  // iq3s_grid
++
++// the schedule's tile is GGML_SYCL_FG_BN routed rows wide, the surface column count of one tile
++static_assert(I3_TMM == GGML_SYCL_FG_BN, "the grouped kernel's tile is the schedule's tile");
++
++// the one knob, read once: GGML_SYCL_MMID_IQ3S_I8_DPAS_LOG=1 logs the routed launch count at INFO (the
++// first and every hundredth). The kernel itself is unconditional.
++struct mmid_iq3s_i8_knobs {
++    int log = 0;
++
++    mmid_iq3s_i8_knobs() {
++        const char * l = getenv("GGML_SYCL_MMID_IQ3S_I8_DPAS_LOG");
++        log = l ? atoi(l) : 0;
++    }
++};
++
++static const mmid_iq3s_i8_knobs & mmid_iq3s_i8_knobs_get() {
++    static const mmid_iq3s_i8_knobs knobs;
++    return knobs;
++}
++
++// the launch counter: host-side only, a kernel never reads it
++static std::atomic<uint64_t> g_mmid_iq3s_i8_fires{ 0 };
++
++static bool device_supports_xe2_i8_dpas(dpct::queue_ptr stream) {
++    static std::mutex                             mtx;
++    static std::unordered_map<sycl::device, bool> cache;
++    const sycl::device dev = stream->get_device();
++    std::lock_guard<std::mutex> lock(mtx);
++    auto it = cache.find(dev);
++    if (it != cache.end()) {
++        return it->second;
++    }
++    bool ok = false;
++    try {
++        const auto combs = dev.get_info<syclexp::info::device::matrix_combinations>();
++        for (const auto & c : combs) {
++            const bool m_ok = (c.max_msize >= 8 || c.msize == 8);
++            const bool n_ok = (c.max_nsize >= 16 || c.nsize == 16);
++            const bool k_ok = (c.max_ksize >= 32 || c.ksize == 32);
++            const bool a_ok = (c.atype == syclexp::matrix::matrix_type::uint8 || c.atype == syclexp::matrix::matrix_type::sint8);
++            const bool b_ok = (c.btype == syclexp::matrix::matrix_type::sint8 || c.btype == syclexp::matrix::matrix_type::uint8);
++            if (m_ok && n_ok && k_ok && a_ok && b_ok) {
++                ok = true;
++                break;
++            }
++        }
++        GGML_LOG_INFO("grouped_gemm_iq3s_i8_xe2: Xe2 INT8 DPAS supported=%d (combinations=%zu)\n", (int) ok, combs.size());
++    } catch (...) {
++        ok = false;
++    }
++    cache[dev] = ok;
++    return ok;
++}
++
++// Zero-transpose coalesced activation quantizer (0704's quant_i8_256, over the routed rows; 0774's):
++//   xq [Npad][K]      int8_t     (row-major by routed row, the DPAS A operand)
++//   xd [K/256][Npad]  float      (per-256 scale amax / 127)
++// 0774's form also writes the per-32 quantized sums that Q5_K's constant term reads; IQ3_S has no
++// minimum and reads no sum, so this arm neither allocates that surface nor writes it.
++// Column c is route row tiles[c / 32].n0 + c % 32 of the schedule, gathered through the route map.
++//
++// The grid is 2D, (n_sb, n_col_blks): a work-group owns 16 consecutive surface columns of one 256-block (16
++// divides the 32-column tile), so ib and col come from the group ids, a work-group of an empty schedule
++// tile returns before it reads anything, and a column past its tile's last routed row is zeroed instead of
++// read. The 16 sub-groups' scales go through 64 B of SLM and leave as one coalesced 64-byte write to
++// xd[ib*Npad + col0 .. col0+15]. The arithmetic of a live column is 0704's, unchanged.
++static void quant_i8_256_routed(const char * src1, size_t nb1, size_t nb2, int64_t ne1,
++                                const mmid_row_mapping * map, const ggml_sycl_grouped_gemm_tile * tiles,
++                                uint32_t * xq_u32, float * xd, int Npad, int K, dpct::queue_ptr stream) {
++    const int     n_sb       = K / I3_QK;
++    constexpr int SG_PER_WG  = 16;
++    constexpr int WG_SIZE    = SG_PER_WG * 16;
++    const int     n_col_blks = (Npad + SG_PER_WG - 1) / SG_PER_WG;
++
++    stream->submit([&](sycl::handler & cgh) {
++        sycl::local_accessor<float, 1> sm_d(sycl::range<1>(SG_PER_WG), cgh);
++
++        cgh.parallel_for(
++            sycl::nd_range<2>(sycl::range<2>((size_t) n_sb, (size_t) n_col_blks * WG_SIZE),
++                              sycl::range<2>(1, (size_t) WG_SIZE)),
++            [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(16)]] {
++                const int ib   = (int) it.get_group(0);
++                const int col0 = (int) it.get_group(1) * SG_PER_WG;
++
++                // the tile of the work-group's 16 columns: uniform, so the whole group leaves on an empty one
++                const ggml_sycl_grouped_gemm_tile tile = tiles[col0 / I3_TMM];
++                if (tile.n1 <= tile.n0) {
++                    return;
++                }
++
++                auto      sg   = it.get_sub_group();
++                const int sgi  = (int) sg.get_group_linear_id();
++                const int lane = (int) sg.get_local_linear_id();
++                const int col  = col0 + sgi;
++
++                uint32_t * xq_row = xq_u32 + (size_t) col * (K / 4) + (size_t) ib * 64;
++
++                float dx = 0.0f;
++                const int row = tile.n0 + col % I3_TMM;
++                if (col < Npad && row < tile.n1) {
++                    const mmid_row_mapping m    = map[row];
++                    const float *          base = (const float *) (src1 + (size_t) (m.i1 % ne1) * nb1 +
++                                                                  (size_t) m.i2 * nb2) + (size_t) ib * I3_QK;
++
++                    sycl::float4 v[4];
++                    float        amax = 0.0f;
++#pragma unroll
++                    for (int c = 0; c < 4; ++c) {
++                        const float * p = base + c * 64 + lane * 4;
++                        v[c]            = sycl::float4(p[0], p[1], p[2], p[3]);
++                        amax            = sycl::fmax(amax, sycl::fabs(v[c].x()));
++                        amax            = sycl::fmax(amax, sycl::fabs(v[c].y()));
++                        amax            = sycl::fmax(amax, sycl::fabs(v[c].z()));
++                        amax            = sycl::fmax(amax, sycl::fabs(v[c].w()));
++                    }
++                    amax              = sycl::reduce_over_group(sg, amax, sycl::maximum<float>());
++                    dx                = amax / 127.0f;
++                    const float inv_d = amax > 1e-30f ? 127.0f / amax : 0.0f;
++
++                    auto qint = [&](float x) -> int {
++                        int q = (int) sycl::rint(x * inv_d);
++                        return q < -127 ? -127 : (q > 127 ? 127 : q);
++                    };
++
++#pragma unroll
++                    for (int c = 0; c < 4; ++c) {
++                        const int q0 = qint(v[c].x());
++                        const int q1 = qint(v[c].y());
++                        const int q2 = qint(v[c].z());
++                        const int q3 = qint(v[c].w());
++                        xq_row[c * 16 + lane] = (uint32_t) (uint8_t) (int8_t) q0 |
++                                                ((uint32_t) (uint8_t) (int8_t) q1 << 8) |
++                                                ((uint32_t) (uint8_t) (int8_t) q2 << 16) |
++                                                ((uint32_t) (uint8_t) (int8_t) q3 << 24);
++                    }
++                } else if (col < Npad) {
++                    // a column past the tile's last routed row: the kernel reads it and never stores it, so it
++                    // is zeroed (the 1D form read the tile's first row here)
++#pragma unroll
++                    for (int c = 0; c < 4; ++c) {
++                        xq_row[c * 16 + lane] = 0;
++                    }
++                }
++                if (lane == 0) {
++                    sm_d[sgi] = dx;
++                }
++
++                it.barrier(sycl::access::fence_space::local_space);
++                const int lid = (int) it.get_local_id(1);
++                if (lid < SG_PER_WG && col0 + lid < Npad) {
++                    xd[(size_t) ib * Npad + col0 + lid] = sm_d[lid];
++                }
++            });
++    });
++}
++
++// The routed rows and the weights of one thread, shared by both layouts.
++struct i3_routed_ctx {
++    const char *                        src0_dd;
++    size_t                              expert_stride;
++    const ggml_sycl_grouped_gemm_tile * tiles;
++    const uint32_t *                    xq_u32;
++    const float *                       xd;
++    const mmid_row_mapping *            map;
++    ggml_sycl_grouped_gemm_rows         dst_rows;
++    int                                 M;
++    int                                 Npad;
++    int                                 K;
++};
++
++// What the inner loop needs of its super-block, resolved once per thread and tile.
++struct i3_tile_ctx {
++    int              nb;       // 256-blocks of a row
++    int              nblocks;  // blocks of the expert slice
++    int              r0_safe;  // the thread's first weight row, or the last full group of 16
++    bool             active;   // the thread's rows exist
++    int              t0;       // the surface column of the tile
++    int              ncols;    // the tile's live routed rows
++    const char *     expert;   // the expert slice
++    const uint32_t * qs_soa;   // its first stream
++};
++
++// tile: the schedule tile (dimension 0), wg_m: the weight row block (dimension 1), sg: the thread
++static ESIMD_INLINE i3_tile_ctx i3_tile_setup(const i3_routed_ctx & c, int tile, int wg_m, int sg) {
++    using L = ggml_sycl_layout<block_iq3_s>;
++    const ggml_sycl_grouped_gemm_tile t = c.tiles[tile];
++    i3_tile_ctx                      k;
++    k.nb      = c.K / I3_QK;
++    k.nblocks = c.M * k.nb;
++    const int r0 = (wg_m * I3_WG + sg) * I3_NW;
++    k.active  = r0 < c.M;
++    k.r0_safe = k.active ? r0 : (c.M - I3_NW);
++    k.t0      = tile * I3_TMM;
++    k.ncols   = t.n1 - t.n0;
++    k.expert  = c.src0_dd + (size_t) t.expert * c.expert_stride;
++    k.qs_soa  = (const uint32_t *) (k.expert + (size_t) k.nblocks * ggml_sycl_layout_pre<L>(L::QS));
++    return k;
++}
++
++// the tile's dst rows, gathered once (a 64-bit modulo per column is emulated, so it is one 32-bit vector
++// op). The gather is masked to the tile's live columns: the last tile of the last expert has n0 + I3_TMM
++// beyond total_rows and the row array holds exactly total_rows entries.
++static ESIMD_INLINE void i3_store(const i3_routed_ctx & c, const i3_tile_ctx & k, int n0,
++                                  const sycl::ext::intel::esimd::simd<float, I3_RC * I3_NW> * acc) {
++    using namespace sycl::ext::intel::esimd;
++    const int32_t *              mp = (const int32_t *) (c.map + n0);
++    const simd<uint32_t, I3_TMM> mo(0, sizeof(mmid_row_mapping));
++    const simd_mask<I3_TMM>      cm = simd<int32_t, I3_TMM>(0, 1) < k.ncols;
++    const simd<int32_t, I3_TMM>  i1 = gather<int32_t, I3_TMM>(mp, mo, cm);
++    const simd<int32_t, I3_TMM>  i2 = gather<int32_t, I3_TMM>(mp + 1, mo, cm);
++    const simd<int32_t, I3_TMM>  r1 = i1 % simd<int32_t, I3_TMM>((int32_t) c.dst_rows.ne1);
++#pragma unroll
++    for (int col = 0; col < I3_TMM; ++col) {
++        if (col >= k.ncols) {
++            continue;
++        }
++        float * out = (float *) (c.dst_rows.base + (size_t) r1[col] * c.dst_rows.nb1 + (size_t) i2[col] * c.dst_rows.nb2) +
++                      k.r0_safe;
++        simd<float, I3_RC * I3_NW>       a = acc[col / I3_RC];
++        const simd<float, I3_NW>       v = a.template select<I3_NW, 1>((col % I3_RC) * I3_NW);
++        block_store<float, I3_NW>(out, v, element_aligned_tag{});
++    }
++}
++
++// The activation tile of one 32-value sub-block: 32 routed rows x 32 bytes, as [row][8 dwords].
++static ESIMD_INLINE sycl::ext::intel::esimd::simd<uint32_t, I3_TMM * 8> i3_load_a(const i3_routed_ctx & c,
++                                                                                  const i3_tile_ctx & k, int kq) {
++    namespace xmx = ggml_sycl_xmx::esimd;
++    const unsigned xq_pitch = (unsigned) c.K;
++    return xmx::load_2d<ggml_sycl_xmx::xe2, uint32_t, 8, I3_TMM>(c.xq_u32, xq_pitch - 1, (unsigned) c.Npad - 1,
++                                                                 xq_pitch - 1, kq, k.t0);
++}
++
++// One repeat of the A operand: 8 routed rows x 32 k.
++static ESIMD_INLINE sycl::ext::intel::esimd::simd<int8_t, I3_RC * 32> i3_a_repeat(
++    sycl::ext::intel::esimd::simd<uint32_t, I3_TMM * 8> a, int u) {
++    using namespace sycl::ext::intel::esimd;
++    return a.template select<I3_RC * 8, 1>(u * I3_RC * 8).template bit_cast_view<int8_t>();
++}
++
++// 8 dwords of each of 16 weight rows of the qs stream as [dword][row], the order the VNNI-4 B operand
++// wants, the strip starting at byte byte_col of the stream.
++// SoA: the reorder stream, one transposed 2D block load (the stream is pitch_bytes a row).
++// AOS: the canonical 110-byte block, which is not a multiple of 4: the slice's unaligned dword gather
++// returns [row][dword] and it is transposed here.
++template <bool AOS>
++static ESIMD_INLINE sycl::ext::intel::esimd::simd<uint32_t, 8 * I3_NW> i3_load_strip(
++    const grouped_gemm_esimd::slice<I3_NW, ggml_sycl_xmx::xe2> & sl, const grouped_gemm_esimd::field & f,
++    const uint32_t * soa, int pitch_bytes, int M, int byte_col, int r0_safe) {
++    using namespace sycl::ext::intel::esimd;
++    namespace xmx = ggml_sycl_xmx::esimd;
++    if constexpr (!AOS) {
++        return xmx::load_2d<ggml_sycl_xmx::xe2, uint32_t, 8, I3_NW, 1, /*Transposed=*/true>(
++            soa, (unsigned) pitch_bytes - 1, (unsigned) M - 1, (unsigned) pitch_bytes - 1, byte_col / 4, r0_safe);
++    } else {
++        simd<uint32_t, 8 * I3_NW> rw = sl.template rows<8>(f, byte_col / f.size, byte_col % f.size);
++        simd<uint32_t, 8 * I3_NW>       w;
++#pragma unroll
++        for (int j = 0; j < 8; ++j) {
++            w.template select<I3_NW, 1>(j * I3_NW) = rw.template select<I3_NW, 8>(j);
++        }
++        return w;
++    }
++}
++
++// The tile's per-256 activation scales, 8 floats a group of routed rows.
++static ESIMD_INLINE sycl::ext::intel::esimd::simd<float, I3_RC> i3_load_xv(const i3_routed_ctx & c,
++                                                                           const i3_tile_ctx & k, int ib, int g) {
++    using namespace sycl::ext::intel::esimd;
++    return block_load<float, I3_RC>(c.xd + (size_t) ib * c.Npad + k.t0 + I3_RC * g);
++}
++
++// One super-block's 16 weight rows x 32 routed rows, over the whole K. AOS: the canonical layout.
++template <bool AOS>
++struct grouped_gemm_iq3s_i8_xe2_kernel {
++    using HW = ggml_sycl_xmx::xe2;
++    using L  = ggml_sycl_layout<block_iq3_s>;
++    static constexpr grouped_gemm_esimd::field QS = grouped_gemm_esimd::field_of<block_iq3_s, L::QS>();
++    static constexpr grouped_gemm_esimd::field QH = grouped_gemm_esimd::field_of<block_iq3_s, L::QH>();
++    static constexpr grouped_gemm_esimd::field SG = grouped_gemm_esimd::field_of<block_iq3_s, L::SG>();
++    static constexpr grouped_gemm_esimd::field DD = grouped_gemm_esimd::field_of<block_iq3_s, L::D>();
++    static constexpr grouped_gemm_esimd::field SC = grouped_gemm_esimd::field_of<block_iq3_s, L::SC>();
++
++    i3_routed_ctx c;
++
++    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
++        run((int) it.get_group(0), (int) it.get_group(1), (int) it.get_local_id(0));
++    }
++
++    // One sub-block SB of a super-block: the 16 rows' 8 qs bytes (2 dwords a row of the strip qw), qh byte
++    // and sign dword are decoded to 8 dwords a row of signed int8 codes - the VNNI-4 order of B - and
++    // multiplied with the tile's activation sub-block by one DPAS per 8-token group. The int32 products are
++    // scaled by the sub-block's (1 + 2 * 4-bit scale) into ai. SB is a template argument, so every register
++    // select below is a compile-time one.
++    template <int SB>
++    ESIMD_INLINE void sub(const grouped_gemm_esimd::slice<I3_NW, HW> & sl, const i3_tile_ctx & k,
++                          sycl::ext::intel::esimd::simd<uint32_t, 8 * I3_NW> qw,
++                          sycl::ext::intel::esimd::simd<uint32_t, I3_NW> sc, int ib, int kn,
++                          sycl::ext::intel::esimd::simd<uint32_t, I3_TMM * 8> & acur,
++                          sycl::ext::intel::esimd::simd<int32_t, I3_RC * I3_NW> * ai) const {
++        using namespace sycl::ext::intel::esimd;
++        namespace xmx = ggml_sycl_xmx::esimd;
++        constexpr int h = SB % 4;
++
++        // the sub-block's 8 qs bytes (2 dwords a row), its qh byte (byte SB of the 8), its sign dword
++        // (dword SB of the 8) and its 4-bit scale
++        simd<uint32_t, 2 * I3_NW> q2 = qw.template select<2 * I3_NW, 1>(h * 2 * I3_NW);
++        simd<uint32_t, I3_NW> qhb = (sl.u32(QH, ib, 4 * (SB / 4)) >> (8 * (SB % 4))) & 0xffu;
++        simd<uint32_t, I3_NW> sgd = sl.u32(SG, ib, 4 * SB);
++        simd<int32_t, I3_NW>  sc32 = 1 + 2 * simd<int32_t, I3_NW>((sc >> (4 * SB)) & 0xfu);
++
++        simd<uint32_t, 8 * I3_NW> codes = 0;
++#pragma unroll
++        for (int g4 = 0; g4 < 2; ++g4) {
++            // grid entries 4*g4 .. 4*g4 + 3 of every row: the byte view of one qs dword a row is
++            // [row][entry], so the entry indices are that byte view with bit 8 from the qh byte
++            simd<uint32_t, I3_NW>    qd  = q2.template select<I3_NW, 1>(g4 * I3_NW);
++            simd<uint8_t, 4 * I3_NW> qb  = qd.template bit_cast_view<uint8_t>();
++            simd<uint32_t, 4 * I3_NW> qhr = qhb.template replicate_vs_w_hs<I3_NW, 1, 4, 0>(0);
++            simd<uint32_t, 4 * I3_NW> je(0, 1);
++            je &= 3;
++            je += 4 * g4;
++            simd<uint32_t, 4 * I3_NW> idx = simd<uint32_t, 4 * I3_NW>(qb) | (((qhr >> je) & 1) << 8);
++            simd<uint32_t, 4 * I3_NW> ge  = slm_gather<uint32_t, 4 * I3_NW>(idx * 4);
++
++            // the sign bits 4*(4*g4 + e) .. +3 of the sub-block's sign dword negate the four bytes of entry
++            // e: 0707's SWAR spread, nib * 0x00204081 putting bit b of the nibble on the top bit of byte b,
++            // (g ^ (m * 255)) + m being -g there (no codebook byte is 0, so the add never carries out of a
++            // byte)
++            // element i of these four-wide vectors is (row, entry e = i % 4): the nibble of the row's sign
++            // dword at bit 16*g4 + 4*e
++            simd<uint32_t, 4 * I3_NW> sgr = sgd.template replicate_vs_w_hs<I3_NW, 1, 4, 0>(0);
++            simd<uint32_t, 4 * I3_NW> sh(0, 4);
++            sh &= 12;
++            sh += 16 * g4;
++            simd<uint32_t, 4 * I3_NW> nib = (sgr >> sh) & 0xfu;
++            simd<uint32_t, 4 * I3_NW> m   = (nib * 0x00204081u) & 0x01010101u;
++            simd<uint32_t, 4 * I3_NW> sv  = (ge ^ (m * 255u)) + m;
++
++            // [row][entry] -> [k group][row]
++#pragma unroll
++            for (int e = 0; e < 4; ++e) {
++                codes.template select<I3_NW, 1>((4 * g4 + e) * I3_NW) = sv.template select<I3_NW, 4>(e);
++            }
++        }
++        const simd<int8_t, 32 * I3_NW> b_s8 = codes.template bit_cast_view<int8_t>();
++
++        // the next activation sub-block, issued before this sub-block's DPAS
++        const int next_k = (SB < 7) ? (ib * 256 + 32 * (SB + 1)) : (kn * 256);
++        simd<uint32_t, I3_TMM * 8> anx = i3_load_a(c, k, next_k / 4);
++
++        simd<int32_t, I3_RC * I3_NW> ir[I3_NGM];
++#pragma unroll
++        for (int u = 0; u < I3_NGM; ++u) {
++            ir[u] = xmx::dpas<8, I3_RC, int32_t>(b_s8, i3_a_repeat(acur, u));
++        }
++        // the codebook values reach 1..15 against activations of -127..127, so one 32-term product reaches
++        // 60,960: the int32 accumulator is used directly
++#pragma unroll
++        for (int u = 0; u < I3_NGM; ++u) {
++#pragma unroll
++            for (int rr = 0; rr < I3_RC; ++rr) {
++                const simd<int32_t, I3_NW> iw = ir[u].template select<I3_NW, 1>(rr * I3_NW);
++                ai[u].template select<I3_NW, 1>(rr * I3_NW) += iw * sc32;
++            }
++        }
++        acur = anx;
++    }
++
++    // tile: the schedule tile (dimension 0), wg_m: the weight row block (dimension 1), sg: the thread
++    ESIMD_INLINE void run(int tile, int wg_m, int sg) const {
++        using namespace sycl::ext::intel::esimd;
++        namespace xmx = ggml_sycl_xmx::esimd;
++
++        // the 512-entry codebook in SLM, read by every lane: the global gather of it cost 2.4x the FP16
++        // kernel. The first thread of the work-group writes it (2 KiB, shared by the 16 threads) and the
++        // work-group meets one barrier before the loop; the tile is uniform over the work-group, so the
++        // empty-tile return below is uniform too.
++        slm_init<I3_SLM>();
++        if (sg == 0) {
++#pragma unroll
++            for (int i = 0; i < 512; i += 64) {
++                slm_block_store<uint32_t, 64>(i * 4, block_load<uint32_t, 64>(iq3s_grid + i));
++            }
++        }
++        barrier();
++
++        const ggml_sycl_grouped_gemm_tile t = c.tiles[tile];
++        if (t.n1 <= t.n0) {
++            return;
++        }
++        const i3_tile_ctx k = i3_tile_setup(c, tile, wg_m, sg);
++        const int         nb = k.nb;
++        const grouped_gemm_esimd::slice<I3_NW, HW> sl = {
++            (const uint8_t *) k.expert, c.M, nb, k.nblocks, k.r0_safe, AOS, I3_BLK
++        };
++
++        simd<float, I3_RC * I3_NW> acc[I3_NGM];
++#pragma unroll
++        for (int g = 0; g < I3_NGM; ++g) {
++            acc[g] = 0.0f;
++        }
++
++        // the first activation sub-block (32 routed rows x 32 bytes) and the first qs strip
++        simd<uint32_t, I3_TMM * 8> acur = i3_load_a(c, k, 0);
++        simd<uint32_t, 8 * I3_NW>  qn   = i3_load_strip<AOS>(sl, QS, k.qs_soa, c.K / 4, c.M, 0, k.r0_safe);
++
++        for (int ib = 0; ib < nb; ++ib) {
++            if ((ib & (I3_KSYNC - 1)) == 0) {
++                barrier();
++            }
++
++            // the super-block's d (f16) and its 4 scale bytes of our 16 weight rows: the d + scales stream
++            // is 6 bytes a block (60 B for K = 2560, not 16-byte aligned), so both come with the slice's
++            // u16 gather, as the FP16 path's load_sb reads them
++            simd<uint16_t, I3_NW> dh = sl.u16(DD, ib, 0);
++            const simd<float, I3_NW> D = simd<sycl::half, I3_NW>(dh.template bit_cast_view<sycl::half>());
++            const simd<uint32_t, I3_NW> s0 = sl.u16(SC, ib, 0);
++            const simd<uint32_t, I3_NW> s1 = sl.u16(SC, ib, 2);
++            simd<uint32_t, I3_NW> sc = s0 | (s1 << 16);
++
++            // the tile's per-256 activation scales xv[g] (8 floats)
++            simd<float, I3_RC> xv[I3_NGM];
++#pragma unroll
++            for (int g = 0; g < I3_NGM; ++g) {
++                xv[g] = i3_load_xv(c, k, ib, g);
++            }
++
++            const int kn = (ib + 1 < nb) ? (ib + 1) : (nb - 1);
++
++            // the eight sub-block scales accumulate in int32: 8 * 60,960 * 31 = 15.1 M
++            simd<int32_t, I3_RC * I3_NW> ai[I3_NGM];
++#pragma unroll
++            for (int g = 0; g < I3_NGM; ++g) {
++                ai[g] = 0;
++            }
++
++            // A qs strip is 32 bytes = four sub-blocks; one strip is live at a time and the next is issued
++            // before this strip's DPAS (0774's qn / qw pair), the last one being the next super-block's
++            // first. The qh byte and the sign dword a sub-block needs are one dword a row each, gathered
++            // per sub-block (an 8-dword strip of those streams would sit in 32 registers for 4 bytes of
++            // use).
++#pragma unroll
++            for (int p = 0; p < 2; ++p) {
++                simd<uint32_t, 8 * I3_NW> qw = qn;
++                if (p < 1) {
++                    qn = i3_load_strip<AOS>(sl, QS, k.qs_soa, c.K / 4, c.M, ib * 64 + 32, k.r0_safe);
++                } else {
++                    qn = i3_load_strip<AOS>(sl, QS, k.qs_soa, c.K / 4, c.M, kn * 64, k.r0_safe);
++                }
++
++                // the sub-blocks of the strip: each decodes to 8 dwords a row, the VNNI-4 order of B
++                // (dword j holds k = 4j .. 4j + 3), and is one DPAS per 8-token group. The index is a
++                // template argument, so no register is picked by a runtime index (the 0770 rule).
++                if (p == 0) {
++                    sub<0>(sl, k, qw, sc, ib, kn, acur, ai);
++                    sub<1>(sl, k, qw, sc, ib, kn, acur, ai);
++                    sub<2>(sl, k, qw, sc, ib, kn, acur, ai);
++                    sub<3>(sl, k, qw, sc, ib, kn, acur, ai);
++                } else {
++                    sub<4>(sl, k, qw, sc, ib, kn, acur, ai);
++                    sub<5>(sl, k, qw, sc, ib, kn, acur, ai);
++                    sub<6>(sl, k, qw, sc, ib, kn, acur, ai);
++                    sub<7>(sl, k, qw, sc, ib, kn, acur, ai);
++                }
++            }
++
++#pragma unroll
++            for (int g = 0; g < I3_NGM; ++g) {
++#pragma unroll
++                for (int rr = 0; rr < I3_RC; ++rr) {
++                    const simd<float, I3_NW> fai = ai[g].template select<I3_NW, 1>(rr * I3_NW);
++                    acc[g].template select<I3_NW, 1>(rr * I3_NW) += (D * fai) * float(xv[g][rr]);
++                }
++            }
++        }
++
++        if (!k.active) {
++            return;
++        }
++        i3_store(c, k, t.n0, acc);
++    }
++
++    auto get(syclexp::properties_tag) const {
++        return syclexp::properties{ sycl::ext::intel::experimental::grf_size<256> };
++    }
++};
++
++// shape and layout gate
++static bool iq3s_i8_shape_ok(int64_t M, int64_t K, bool reordered) {
++    if (M <= 0 || K < I3_QK || K % I3_QK != 0 || M % I3_NW != 0) {
++        return false;
++    }
++    if (reordered) {
++        // the transposed 2D load of the qs strip wants a 64-byte aligned surface and a pitch of whole
++        // 16-byte blocks: the qs stream is K / 4 bytes a row
++        const int64_t qs_pitch = K / 4;
++        if (qs_pitch < 64 || qs_pitch % 16 != 0) {
++            return false;
++        }
++    }
++    return true;
++}
++
++static bool launch_iq3s_i8_routed(const char * src0_dd, size_t expert_stride, const char * src1,
++                                  size_t nb1, size_t nb2, int64_t ne1, const mmid_row_mapping * map,
++                                  const ggml_sycl_grouped_gemm_tile * tiles,
++                                  const ggml_sycl_grouped_gemm_rows & dst_rows, int64_t n_tiles, int M, int K,
++                                  bool reordered, ggml_sycl_pool & pool, dpct::queue_ptr stream) {
++    if (!iq3s_i8_shape_ok(M, K, reordered)) {
++        return false;
++    }
++    const size_t align = reordered ? 64 : 4;
++    if ((uintptr_t) src0_dd % align != 0 || (expert_stride != 0 && expert_stride % align != 0)) {
++        return false;
++    }
++    if (n_tiles > INT_MAX / I3_TMM || (int64_t) (n_tiles * I3_TMM) > INT_MAX / K) {
++        return false;
++    }
++
++    const int Npad = (int) (n_tiles * I3_TMM);
++
++    ggml_sycl_pool_alloc<uint32_t> xq_u32(pool, (size_t) Npad * (K / 4));
++    ggml_sycl_pool_alloc<float>    xd(pool, (size_t) (K / I3_QK) * Npad);
++
++    if (((uintptr_t) xq_u32.get() % 64) != 0 || ((uintptr_t) xd.get() % 64) != 0) {
++        return false;
++    }
++
++    quant_i8_256_routed(src1, nb1, nb2, ne1, map, tiles, xq_u32.get(), xd.get(), Npad, K, stream);
++
++    const size_t n_wg_m = (size_t) ((M + I3_WG * I3_NW - 1) / (I3_WG * I3_NW));
++    // the tile is dimension 0 and the local range follows it: the work-groups dispatched next to each other
++    // are one row block over the tiles of the same expert and re-read the same weight rows out of L2
++    const sycl::nd_range<2> range(sycl::range<2>((size_t) n_tiles * I3_WG, n_wg_m), sycl::range<2>(I3_WG, 1));
++
++    const i3_routed_ctx ctx = { src0_dd, expert_stride, tiles, xq_u32.get(), xd.get(), map, dst_rows, M, Npad, K };
++
++    if (reordered) {
++        stream->parallel_for(range, grouped_gemm_iq3s_i8_xe2_kernel<false>{ ctx });
++    } else {
++        stream->parallel_for(range, grouped_gemm_iq3s_i8_xe2_kernel<true>{ ctx });
++    }
++    return true;
++}
++
++}  // namespace
++
++// Everything the grouped launch checks before it queues work, as one predicate the graph recorder can ask
++// (ggml_sycl_mul_mat_id_needs_sync mirrors the launch with it). It queues nothing. expert_stride,
++// src1_ne1 and dst_ne1 are the launch's own arguments: the predicate is false for exactly the calls
++// ggml_sycl_grouped_gemm_iq3s_i8_xe2 returns false for, so the mirror cannot disagree with the launch.
++bool ggml_sycl_grouped_gemm_iq3s_i8_xe2_supported(ggml_type src0_type, int64_t n_as, int64_t n_ids,
++                                                  int64_t n_tokens, int64_t M, int64_t K, bool reordered,
++                                                  size_t expert_stride, int64_t src1_ne1, int64_t dst_ne1,
++                                                  dpct::queue_ptr stream) {
++    if (src0_type != GGML_TYPE_IQ3_S || g_ggml_sycl_mmid_iq3s_i8_dpas == 0 ||
++        g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 ||
++        !ggml_sycl_grouped_gemm_esimd_enabled() ||
++        !device_supports_xe2_i8_dpas(stream)) {
++        return false;
++    }
++    if (n_as <= 0 || n_as > GGML_SYCL_MMID_SCHED_MAX_EXPERTS || n_ids <= 0 || n_tokens <= 0 ||
++        n_ids > INT32_MAX / n_tokens || M <= 0 || K <= 0 || M > INT_MAX || K > INT_MAX ||
++        src1_ne1 <= 0 || dst_ne1 <= 0) {
++        return false;
++    }
++    if (expert_stride != 0 && expert_stride % (reordered ? 64 : 4) != 0) {
++        return false;
++    }
++    if (!iq3s_i8_shape_ok(M, K, reordered)) {
++        return false;
++    }
++    const sycl::device device = stream->get_device();
++    // the 256-item quantizer work-group, and the larger of the two SLM footprints this arm launches: the
++    // route schedule's 3 * (n_as + 1) counters and the kernel's 2 KiB codebook
++    const size_t slm_need = std::max((size_t) (3 * (n_as + 1) * sizeof(uint32_t)), (size_t) I3_SLM);
++    if (device.get_info<sycl::info::device::max_work_group_size>() < 256 ||
++        device.get_info<sycl::info::device::local_mem_size>() < slm_need) {
++        return false;
++    }
++    const int64_t total_rows = n_ids * n_tokens;
++    const int64_t max_tiles  = total_rows <= n_as ? total_rows : n_as + (total_rows - n_as) / I3_TMM;
++    return max_tiles > 0 && max_tiles <= INT_MAX / I3_TMM && max_tiles * I3_TMM <= INT_MAX / K;
++}
++
++bool ggml_sycl_grouped_gemm_iq3s_i8_xe2(ggml_type src0_type, const void * src0_base, size_t expert_stride,
++                                        const ggml_sycl_grouped_gemm_rows & src1,
++                                        const ggml_sycl_grouped_gemm_rows & dst,
++                                        const int32_t * ids_dev, size_t ids_token_stride, int64_t n_as,
++                                        int64_t n_ids, int64_t n_tokens, int64_t M, int64_t K, bool reordered,
++                                        ggml_sycl_pool & pool, dpct::queue_ptr stream) {
++    if (!ggml_sycl_grouped_gemm_iq3s_i8_xe2_supported(src0_type, n_as, n_ids, n_tokens, M, K, reordered,
++                                                      expert_stride, src1.ne1, dst.ne1, stream)) {
++        return false;
++    }
++
++    const int64_t total_rows = n_ids * n_tokens;
++    const int64_t max_tiles  = total_rows <= n_as ? total_rows : n_as + (total_rows - n_as) / I3_TMM;
++
++    const mmid_iq3s_i8_knobs & kn = mmid_iq3s_i8_knobs_get();
++    if (kn.log != 0) {
++        const uint64_t n = g_mmid_iq3s_i8_fires.fetch_add(1, std::memory_order_relaxed) + 1;
++        if (n == 1 || n % 100 == 0) {
++            GGML_LOG_INFO("mmid_iq3s_i8_dpas: fire=%" PRIu64 " (n_as=%" PRId64 ", n_ids=%" PRId64
++                          ", n_tokens=%" PRId64 ", M=%" PRId64 ", K=%" PRId64 ", reordered=%d)\n",
++                          n, n_as, n_ids, n_tokens, M, K, (int) reordered);
++        }
++    }
++
++    ggml_sycl_pool_alloc<mmid_row_mapping>            rows(pool, total_rows);
++    ggml_sycl_pool_alloc<ggml_sycl_grouped_gemm_tile> tiles(pool, max_tiles);
++    ggml_sycl_pool_alloc<uint32_t>                    offsets(pool, n_as + 1);
++    if (!ggml_sycl_build_mmid_schedule(ids_dev, ids_token_stride, n_as, n_ids, n_tokens, max_tiles, rows.get(),
++                                       tiles.get(), offsets.get(), stream)) {
++        return false;
++    }
++
++    return launch_iq3s_i8_routed((const char *) src0_base, expert_stride, src1.base, src1.nb1, src1.nb2,
++                                 src1.ne1, rows.get(), tiles.get(), dst, max_tiles, (int) M, (int) K, reordered,
++                                 pool, stream);
++}
++
++#else
++
++bool ggml_sycl_grouped_gemm_iq3s_i8_xe2_supported(ggml_type, int64_t, int64_t, int64_t, int64_t, int64_t, bool,
++                                                  size_t, int64_t, int64_t, dpct::queue_ptr) {
++    return false;
++}
++
++bool ggml_sycl_grouped_gemm_iq3s_i8_xe2(ggml_type, const void *, size_t, const ggml_sycl_grouped_gemm_rows &,
++                                        const ggml_sycl_grouped_gemm_rows &, const int32_t *, size_t, int64_t,
++                                        int64_t, int64_t, int64_t, int64_t, bool, ggml_sycl_pool &,
++                                        dpct::queue_ptr) {
++    return false;
++}
++
++#endif
+diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
+index c1f086c..1c86867 100644
+--- a/ggml/src/ggml-sycl/ggml-sycl.cpp
++++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
+@@ -190,6 +190,8 @@ int g_ggml_sycl_mmid_q4k_i8_dpas = 1;
+ // 0773: the routed Q5_K / Q6_K / IQ4_XS INT8 DPAS arm (dense-gemm-kquant-i8-xe2.cpp), on the same device
+ // schedule
+ int g_ggml_sycl_mmid_kquant_i8_dpas = 1;
++// 0782: the routed IQ3_S INT8 DPAS arm (dense-gemm-iq3s-i8-xe2.cpp), on the same device schedule
++int g_ggml_sycl_mmid_iq3s_i8_dpas = 1;
+ // 0746: the dense Q8_0 INT8 DPAS arm, gated like the Q4_K one (0704)
+ int g_ggml_sycl_dense_q8_0_i8_dpas = 1;
+ int g_ggml_sycl_dense_q8_0_i8_max_cols = 4096;
+@@ -558,6 +560,7 @@ static void ggml_check_sycl() try {
+         g_ggml_sycl_mmid_iq4nl_i8_dpas = ggml_sycl_get_env("GGML_SYCL_MMID_IQ4NL_I8_DPAS", 1);
+         g_ggml_sycl_mmid_q4k_i8_dpas = ggml_sycl_get_env("GGML_SYCL_MMID_Q4K_I8_DPAS", 1);
+         g_ggml_sycl_mmid_kquant_i8_dpas = ggml_sycl_get_env("GGML_SYCL_MMID_KQUANT_I8_DPAS", 1);
++        g_ggml_sycl_mmid_iq3s_i8_dpas = ggml_sycl_get_env("GGML_SYCL_MMID_IQ3S_I8_DPAS", 1);
+         g_ggml_sycl_dense_iq4nl_i8_max_cols = ggml_sycl_get_env("GGML_SYCL_DENSE_IQ4NL_I8_MAX_COLS", 1024);
+         g_ggml_sycl_dense_iq4nl_i8_min_weights = ggml_sycl_get_env("GGML_SYCL_DENSE_IQ4NL_I8_MIN_WEIGHTS", 4 * 1024 * 1024);
+         g_ggml_sycl_dense_q8_0_i8_dpas = ggml_sycl_get_env("GGML_SYCL_DENSE_Q8_0_I8_DPAS", 1);
+@@ -738,6 +741,7 @@ static void ggml_check_sycl() try {
+         GGML_LOG_INFO("  GGML_SYCL_MMID_IQ4NL_I8_DPAS: %d\n", g_ggml_sycl_mmid_iq4nl_i8_dpas);
+         GGML_LOG_INFO("  GGML_SYCL_MMID_Q4K_I8_DPAS: %d\n", g_ggml_sycl_mmid_q4k_i8_dpas);
+         GGML_LOG_INFO("  GGML_SYCL_MMID_KQUANT_I8_DPAS: %d\n", g_ggml_sycl_mmid_kquant_i8_dpas);
++        GGML_LOG_INFO("  GGML_SYCL_MMID_IQ3S_I8_DPAS: %d\n", g_ggml_sycl_mmid_iq3s_i8_dpas);
+         GGML_LOG_INFO("  GGML_SYCL_DENSE_Q8_0_I8_DPAS: %d (max_cols=%d, min_weights=%lld)\n",
+                       g_ggml_sycl_dense_q8_0_i8_dpas, g_ggml_sycl_dense_q8_0_i8_max_cols,
+                       (long long) g_ggml_sycl_dense_q8_0_i8_min_weights);
+@@ -6290,6 +6294,19 @@ static bool ggml_sycl_mmid_kquant_reorders_src0(const ggml_tensor * src0, const
+            g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F32;
+ }
+ 
++// 0782: whether the routed IQ3_S INT8 DPAS arm reorders src0 before it launches. The arm reads whichever
++// layout the weight has, so it is free to run on a canonical weight too (the expert cache's USM host banks
++// store canonical GGUF blocks); but it must reorder on exactly the predicate mul_mat_id_reorders_src0()
++// asks (same switch, same type, same schedule eligibility, same dynamic precision), or a recorded graph
++// would capture the in-place reorder kernel (which is not idempotent) and ggml_sycl_mul_mat_id_needs_sync()
++// would see another layout than the one it runs with. It takes dst, like the mirror, so the two cannot
++// drift.
++static bool ggml_sycl_mmid_iq3s_reorders_src0(const ggml_tensor * src0, const ggml_tensor * dst) {
++    return g_ggml_sycl_mmid_iq3s_i8_dpas != 0 && g_ggml_sycl_enable_esimd && src0->type == GGML_TYPE_IQ3_S &&
++           ggml_sycl_mul_mat_id_device_sched_eligible(dst) &&
++           g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F32;
++}
++
+ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
+                                  ggml_tensor *dst) try {
+     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/3);
+@@ -6411,6 +6428,32 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
+         }
+     }
+ 
++    // 0782: IQ3_S on the Xe2 INT8 DPAS, over the same device schedule as the FP16 grouped GEMM. The reorder
++    // is the tree's own MoE layout policy (the FP16 grouped path and the decode mat-vec both call
++    // opt_for_reorder_id), so this arm asks for it too and reads whichever layout the weight has:
++    // reordered (one transposed 2D block load a qs strip) or canonical (the slice's unaligned dword
++    // gather, the layout the expert cache's USM host banks hold).
++    if (g_ggml_sycl_mmid_iq3s_i8_dpas != 0 && g_ggml_sycl_enable_esimd && src0->type == GGML_TYPE_IQ3_S &&
++        ggml_sycl_mul_mat_id_device_sched_eligible(dst)) {
++        // The reorder predicate is one function with mul_mat_id_reorders_src0(), which the graph recorder
++        // asks before it records: a weight is reordered here only when the recorder pre-reordered it, so a
++        // recorded graph never captures the in-place reorder kernel (it is not idempotent) and
++        // ggml_sycl_mul_mat_id_needs_sync() sees the layout the recorded graph runs with.
++        if (ggml_sycl_mmid_iq3s_reorders_src0(src0, dst)) {
++            opt_for_reorder_id(&ctx, src0);
++        }
++        const bool reordered = src0->extra && ((const ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder;
++        const ggml_sycl_grouped_gemm_rows src1_rows = { (char *) src1->data, nullptr, ne11, nb11, nb12 };
++        const ggml_sycl_grouped_gemm_rows dst_rows = { (char *) dst->data, nullptr, ne1, nb1, nb2 };
++        if (ggml_sycl_grouped_gemm_iq3s_i8_xe2(src0->type, src0->data, nb02, src1_rows, dst_rows,
++                (const int32_t *) ids->data, ids->nb[1], n_as, n_ids, ids->ne[1], ne01, ne10, reordered,
++                ctx.pool(), stream)) {
++            g_sycl_ftrace_kernel = "sycl_mmid_iq3s_i8_dpas";
++            ggml_sycl_mmid_kquant_zero_skipped_rows(ids, dst, stream);
++            return;
++        }
++    }
++
+     if (ggml_sycl_mul_mat_id_device_sched_eligible(dst)) {
+         if (g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F32 &&
+             ggml_sycl_xmx_gather_type_enabled(src0->type)) {
+@@ -9727,6 +9770,13 @@ static bool ggml_sycl_mul_mat_id_needs_sync(ggml_backend_sycl_context * ctx, con
+         // 0773 runs on the device schedule and takes the layout the weight has: no host wait
+         return false;
+     }
++    if (src0->type == GGML_TYPE_IQ3_S && ggml_sycl_mul_mat_id_device_sched_eligible(dst) &&
++        ggml_sycl_grouped_gemm_iq3s_i8_xe2_supported(src0->type, src0->ne[2], ids->ne[0], ids->ne[1],
++                                                     src0->ne[1], src0->ne[0], reordered, src0->nb[2],
++                                                     src1->ne[1], dst->ne[1], ctx->stream())) {
++        // 0782 runs on the device schedule and takes the layout the weight has: no host wait
++        return false;
++    }
+     if (src0->type == GGML_TYPE_Q8_0 && reordered && ggml_sycl_mul_mat_id_device_sched_eligible(dst) &&
+         ggml_sycl_grouped_gemm_q8_0_i8_xe2_supported(src0->type, src0->ne[2], ids->ne[0], ids->ne[1],
+                                                      src0->ne[1], src0->ne[0], reordered, src0->nb[2],
+@@ -9748,7 +9798,8 @@ static bool mul_mat_id_reorders_src0(const ggml_tensor * dst) {
+     // precision, which ggml_sycl_mmid_kquant_reorders_src0() asks itself
+     return ggml_sycl_mul_mat_id_device_sched_eligible(dst) &&
+            g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F32 &&
+-           (ggml_sycl_xmx_gather_type_enabled(src0->type) || ggml_sycl_mmid_kquant_reorders_src0(src0, dst));
++           (ggml_sycl_xmx_gather_type_enabled(src0->type) || ggml_sycl_mmid_kquant_reorders_src0(src0, dst) ||
++            ggml_sycl_mmid_iq3s_reorders_src0(src0, dst));
+ }
+ 
+ // true when the node and its SYCL sources live in this device's buffers (no split or other-device buffers)
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 01d4bfb..c11b871 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -189,6 +189,21 @@ if (GGML_OPENCL AND NOT GGML_BACKEND_DL)
+     add_test(NAME test-opencl-miss-cpu COMMAND $<TARGET_FILE:test-opencl-miss-cpu>)
+ endif()
+ 
++# patch 0782: device-free CPU twin of the routed IQ3_S Xe2 INT8 DPAS arm (decode against
++# dequantize_row_iq3_s, both weight layouts, the assembled routed MUL_MAT_ID with skipped rows),
++# tied to the shipped kernel and dispatch sources as text.
++if (GGML_SYCL AND NOT GGML_BACKEND_DL)
++    add_executable(test-sycl-mmid-iq3s test-sycl-mmid-iq3s.cpp)
++    target_include_directories(test-sycl-mmid-iq3s PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
++    # ggml-base only (dequantize_row_iq3_s and the fp16 conversions): the twin is device-free and must
++    # run on a host without a GPU
++    target_link_libraries(test-sycl-mmid-iq3s PRIVATE ggml-base)
++    target_compile_definitions(test-sycl-mmid-iq3s PRIVATE
++        SYCL_IQ3S_KERNEL_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-sycl/dense-gemm-iq3s-i8-xe2.cpp"
++        SYCL_IQ3S_DISPATCH_PATH="${PROJECT_SOURCE_DIR}/ggml/src/ggml-sycl/ggml-sycl.cpp")
++    add_test(NAME test-sycl-mmid-iq3s COMMAND $<TARGET_FILE:test-sycl-mmid-iq3s>)
++endif()
++
+ # patch 0071: the int8 DPAS expert GEMM's device-free pieces (s8 decode against
+ # ggml's dequantizers, the q8_1-style quantizer, the dispatch rule). The helpers
+ # are the kernels' own text (kq_i8_ops.inc), prepended to the OpenCL source too.
+diff --git a/tests/test-sycl-mmid-iq3s.cpp b/tests/test-sycl-mmid-iq3s.cpp
+new file mode 100644
+index 0000000..4ed0c51
+--- /dev/null
++++ b/tests/test-sycl-mmid-iq3s.cpp
+@@ -0,0 +1,678 @@
++// 0782: device-free CPU twin of the routed IQ3_S Xe2 INT8 DPAS arm (ggml/src/ggml-sycl/
++// dense-gemm-iq3s-i8-xe2.cpp). No GPU, no SYCL runtime: the kernel's register arithmetic, both weight
++// layouts, the route schedule, the activation quantizer and the store are re-executed here in plain C++ and
++// compared with a CPU reference.
++//
++// What is checked, each with a case that goes red when the rule is dropped:
++//
++//   1. the per-sub-block decode (qs byte | qh bit << 8 -> SLM codebook entry -> SWAR sign spread -> int8
++//      codes, times d * (1 + 2 * 4-bit scale)) against ggml's own dequantize_row_iq3_s, value for value,
++//      over random blocks. The SWAR spread is carry-free only because no codebook byte is 0 (values 1..15):
++//      that premise is asserted too. A deliberately broken constant (0x00204080, a wrong scale, a wrong qh
++//      bit) must make this check report a mismatch, or the check measures nothing.
++//   2. both weight layouts read through the same offsets the kernel's slice computes: the canonical
++//      110-byte block (not a multiple of 4: the unaligned dword chain of the 8-dword qs strip, the dword
++//      gathers of qh and signs, the u16 gathers of d and the scale bytes) and the reorder (SoA) streams
++//      reorder_qw_iq3_s writes ([qs 64][qh 8][signs 32][d 2 + scales 4] a block). The SoA reader must
++//      return the canonical reader's bytes for every row and block.
++//   3. the assembled routed MUL_MAT_ID: the counting-sort schedule with its 32-row tiles, dropped (-1)
++//      routes, the per-256 int8 activation quantizer, the 16-row x 32-routed-row tiles, the int32
++//      per-sub-block accumulation, the f32 (d * sum) * dx product, the store through the route map and the
++//      zero fill of the skipped rows - against a float reference over the same quantized activations
++//      (tight: only the summation order differs) and against the unquantized product (the int8 path's own
++//      error, reported and bounded).
++//   4. the kernel and dispatch sources as text: the constants and call sites the twin mirrors are read
++//      from the shipped files, so the twin cannot drift from the kernel unnoticed.
++//
++// Shapes: the Flash-Next expert shapes K = 2560 with M = 1024 and M = 2560, T = 1, 4, 32, 64.
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <random>
++#include <string>
++#include <vector>
++
++#include "ggml-quants.h"
++#define GGML_COMMON_IMPL_CPP
++#include "ggml-common.h"
++#undef GGML_COMMON_IMPL_CPP
++
++static int g_bad = 0;
++
++#define CHECK(cond, ...)                                 \
++    do {                                                 \
++        if (!(cond)) {                                   \
++            std::printf("FAIL: ");                       \
++            std::printf(__VA_ARGS__);                    \
++            std::printf("\n");                           \
++            ++g_bad;                                     \
++        }                                                \
++    } while (0)
++
++static uint32_t rd32(const uint8_t * p) {
++    return (uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16) | ((uint32_t) p[3] << 24);
++}
++
++static uint16_t rd16(const uint8_t * p) {
++    return (uint16_t) ((uint32_t) p[0] | ((uint32_t) p[1] << 8));
++}
++
++// ---------------------------------------------------------------------------------------------------
++// 1. the decode
++// ---------------------------------------------------------------------------------------------------
++
++// one 32-value sub-block of one weight row as the kernel's registers hold it: 8 qs bytes, the sub-block's
++// qh byte, its 32 sign bits and the 4-bit scale. The three constants are the kernel's; a test passes a
++// broken one to prove the check can fail.
++struct decode_consts {
++    uint32_t swar_mul;   // 0x00204081: bit b of the nibble onto the top bit of byte b
++    uint32_t swar_mask;  // 0x01010101
++    int      scale_mul;  // 2: the scale is 1 + 2 * nibble
++    int      qh_shift;   // 8: the ninth index bit
++};
++
++// the constants the shipped kernel carries
++static const decode_consts & good_consts() {
++    static const decode_consts dc = { 0x00204081u, 0x01010101u, 2, 8 };
++    return dc;
++}
++
++static void iq3s_codes(const uint8_t * qs8, uint32_t qh_byte, uint32_t sign_dword, int8_t out[32],
++                       const decode_consts & dc) {
++    for (int g4 = 0; g4 < 2; ++g4) {
++        const uint32_t qd = rd32(qs8 + 4 * g4);
++        for (int e = 0; e < 4; ++e) {
++            // the byte view of one qs dword a row is [row][entry]: entry 4*g4 + e is byte e
++            const uint32_t idx = ((qd >> (8 * e)) & 0xffu) | (((qh_byte >> (4 * g4 + e)) & 1u) << dc.qh_shift);
++            const uint32_t ge  = iq3s_grid[idx];  // the SLM table the kernel gathers
++            // the sign bits 4*(4*g4 + e) .. +3 negate the four bytes of the entry
++            const uint32_t nib = (sign_dword >> (16 * g4 + 4 * e)) & 0xfu;
++            const uint32_t m   = (nib * dc.swar_mul) & dc.swar_mask;
++            const uint32_t sv  = (ge ^ (m * 255u)) + m;
++            for (int b = 0; b < 4; ++b) {
++                out[4 * (4 * g4 + e) + b] = (int8_t) (uint8_t) (sv >> (8 * b));
++            }
++        }
++    }
++}
++
++static int check_decode(std::mt19937 & rng, int rounds, const decode_consts & dc) {
++    int mismatches = 0;
++    for (int t = 0; t < rounds; ++t) {
++        uint8_t raw[sizeof(block_iq3_s)];
++        for (auto & b : raw) {
++            b = (uint8_t) (rng() & 0xFF);
++        }
++        block_iq3_s * blk = (block_iq3_s *) raw;
++        // a sane fp16 d; every other byte is a valid code
++        const ggml_half dh = ggml_fp32_to_fp16(0.002f + 0.0005f * (float) (rng() % 40));
++        std::memcpy(&blk->d, &dh, sizeof(dh));
++
++        float ref[QK_K];
++        dequantize_row_iq3_s(blk, ref, QK_K);
++
++        const float d = ggml_fp16_to_fp32(blk->d);
++        for (int sb = 0; sb < 8; ++sb) {
++            const uint8_t * qs8 = blk->qs + 8 * sb;
++            const uint32_t  qhb = blk->qh[sb];
++            const uint32_t  sgd = rd32(blk->signs + 4 * sb);
++            const int       nib = (blk->scales[sb / 2] >> (4 * (sb % 2))) & 0xf;
++            const float     db  = d * (float) (1 + dc.scale_mul * nib);
++
++            int8_t codes[32];
++            iq3s_codes(qs8, qhb, sgd, codes, dc);
++            for (int k = 0; k < 32; ++k) {
++                if (codes[k] == 0) {
++                    // the SWAR spread would carry out of a zero byte into the next one
++                    ++mismatches;
++                }
++                if (db * (float) codes[k] != ref[32 * sb + k]) {
++                    ++mismatches;
++                }
++            }
++        }
++    }
++    return mismatches;
++}
++
++// ---------------------------------------------------------------------------------------------------
++// 2. both layouts, read through the offsets the kernel's slice computes
++// ---------------------------------------------------------------------------------------------------
++
++// { bytes a block before the field's stream, bytes a block of the stream, offset in the canonical block,
++//   offset in the stream } - ggml_sycl_layout<block_iq3_s>
++struct field {
++    int pre;
++    int size;
++    int aos;
++    int off;
++};
++
++static const field F_QS = { 0, 64, 2, 0 };
++static const field F_QH = { 64, 8, 66, 0 };
++static const field F_SG = { 72, 32, 74, 0 };
++static const field F_D  = { 104, 6, 0, 0 };    // d and the scale bytes share one stream
++static const field F_SC = { 104, 6, 106, 2 };
++
++static constexpr int BLK = (int) sizeof(block_iq3_s);  // 110
++
++// slice::at
++static uint32_t field_at(const field & f, int ib, int inner, bool aos, int m0, int bpr, int nblocks) {
++    const int stride = aos ? BLK : f.size;
++    return (uint32_t) ((aos ? f.aos : nblocks * f.pre + f.off) + (m0 * bpr + ib) * stride + inner);
++}
++
++// the slice's unaligned dword gather (gather_unaligned_n with W dwords): sh = (o & 2) << 3 is 0 or 16 and
++// the run is shifted by half a dword per row
++static void gather_unaligned(const uint8_t * x, uint32_t o, int W, uint32_t * g) {
++    const uint32_t oa   = o & ~3u;
++    const uint32_t sh   = (o & 2u) << 3;
++    const uint32_t hm   = 0u - (sh >> 4);
++    uint32_t       lo[8];
++    for (int v = 0; v < W; ++v) {
++        lo[v] = rd32(x + oa + 4 * v);
++    }
++    const uint32_t tail = rd32(x + oa + ((4u * (uint32_t) W) & hm));
++    for (int v = 0; v < W; ++v) {
++        const uint32_t a = lo[v];
++        const uint32_t b = (v + 1 < W) ? lo[v + 1] : tail;
++        g[v]             = (a >> sh) | ((b << 16) & hm);
++    }
++}
++
++struct subblock_bits {
++    uint8_t  qs[8];
++    uint32_t qh;
++    uint32_t signs;
++    uint16_t d;
++    uint8_t  sc[4];
++};
++
++// what the kernel reads of one row's super-block, through the slice, in either layout
++static void read_superblock(const uint8_t * slice_base, bool aos, int m0, int bpr, int nblocks, int ib,
++                            subblock_bits out[8]) {
++    for (int sb = 0; sb < 8; ++sb) {
++        subblock_bits & s = out[sb];
++        // qs: 8 bytes a sub-block, two dwords a row; the canonical block is unaligned, so the 8-dword
++        // strip is the slice's shifted chain
++        const uint32_t o = field_at(F_QS, ib, 8 * sb, aos, m0, bpr, nblocks);
++        uint32_t       w[2];
++        gather_unaligned(slice_base, o, 2, w);
++        for (int j = 0; j < 2; ++j) {
++            for (int b = 0; b < 4; ++b) {
++                s.qs[4 * j + b] = (uint8_t) (w[j] >> (8 * b));
++            }
++        }
++        // qh: byte sb of the 8, and the sign dword sb of the 8
++        uint32_t qd[1];
++        gather_unaligned(slice_base, field_at(F_QH, ib, 4 * (sb / 4), aos, m0, bpr, nblocks), 1, qd);
++        s.qh = (qd[0] >> (8 * (sb % 4))) & 0xffu;
++        gather_unaligned(slice_base, field_at(F_SG, ib, 4 * sb, aos, m0, bpr, nblocks), 1, qd);
++        s.signs = qd[0];
++        // d and the 4 scale bytes: u16 gathers of the 6-byte d + scales stream
++        s.d = rd16(slice_base + field_at(F_D, ib, 0, aos, m0, bpr, nblocks));
++        const uint16_t s0 = rd16(slice_base + field_at(F_SC, ib, 0, aos, m0, bpr, nblocks));
++        const uint16_t s1 = rd16(slice_base + field_at(F_SC, ib, 2, aos, m0, bpr, nblocks));
++        const uint32_t sc = (uint32_t) s0 | ((uint32_t) s1 << 16);
++        for (int j = 0; j < 4; ++j) {
++            s.sc[j] = (uint8_t) (sc >> (8 * j));
++        }
++    }
++}
++
++// the reorder (SoA) form of a slice, as reorder_qw_iq3_s writes it
++static void reorder_iq3s(const uint8_t * canonical, int nblocks, std::vector<uint8_t> & soa) {
++    soa.assign((size_t) nblocks * BLK, 0);
++    for (int ib = 0; ib < nblocks; ++ib) {
++        const block_iq3_s * x = (const block_iq3_s *) (canonical + (size_t) ib * BLK);
++        uint8_t *          q = soa.data() + (size_t) ib * 64;
++        uint8_t *          h = soa.data() + (size_t) nblocks * 64 + (size_t) ib * 8;
++        uint8_t *          s = soa.data() + (size_t) nblocks * 72 + (size_t) ib * 32;
++        uint8_t *          m = soa.data() + (size_t) nblocks * 104 + (size_t) ib * 6;
++        std::memcpy(q, x->qs, 64);
++        std::memcpy(h, x->qh, 8);
++        std::memcpy(s, x->signs, 32);
++        std::memcpy(m, &x->d, 2);
++        std::memcpy(m + 2, x->scales, 4);
++    }
++}
++
++// ---------------------------------------------------------------------------------------------------
++// 3. the assembled routed MUL_MAT_ID
++// ---------------------------------------------------------------------------------------------------
++
++struct tile {
++    int expert;
++    int n0;
++    int n1;
++};
++
++struct rowmap {
++    int i1;
++    int i2;
++};
++
++// the device schedule (ggml_sycl_build_mmid_schedule) on the host: rows grouped by expert, 32 a tile,
++// dropped routes (id < 0 or >= n_as) left out and named (0, 0)
++static void build_schedule(const std::vector<int32_t> & ids, int n_as, int n_ids, int n_tokens, int tile_bn,
++                           std::vector<rowmap> & rows, std::vector<tile> & tiles) {
++    const int n_routes = n_ids * n_tokens;
++    std::vector<int> cnt((size_t) n_as + 1, 0);
++    rows.assign((size_t) n_routes, rowmap{ 0, 0 });
++    for (int r = 0; r < n_routes; ++r) {
++        const int e = ids[(size_t) (r / n_ids) * n_ids + (r % n_ids)];
++        if (e >= 0 && e < n_as) {
++            cnt[(size_t) e + 1]++;
++        }
++    }
++    for (int e = 0; e < n_as; ++e) {
++        cnt[(size_t) e + 1] += cnt[(size_t) e];
++    }
++    std::vector<int> cur(cnt.begin(), cnt.end() - 1);
++    for (int r = 0; r < n_routes; ++r) {
++        const int e = ids[(size_t) (r / n_ids) * n_ids + (r % n_ids)];
++        if (e >= 0 && e < n_as) {
++            rows[(size_t) cur[(size_t) e]++] = rowmap{ r % n_ids, r / n_ids };
++        }
++    }
++    tiles.clear();
++    for (int e = 0; e < n_as; ++e) {
++        const int base = cnt[(size_t) e];
++        const int end  = cnt[(size_t) e + 1];
++        for (int n0 = base; n0 < end; n0 += tile_bn) {
++            tiles.push_back(tile{ e, n0, std::min(n0 + tile_bn, end) });
++        }
++    }
++}
++
++struct case_result {
++    double max_err_quant;  // the twin against a float reference over the same quantized activations
++    double max_err_float;  // the twin against the unquantized product (the int8 path's own error)
++    double max_ref;
++    int    skipped;
++    int    stored;
++};
++
++static case_result run_case(std::mt19937 & rng, int n_as, int M, int K, int n_ids, int n_tokens, bool aos,
++                            double * layout_max_err) {
++    const int nb      = K / QK_K;
++    const int nblocks = M * nb;
++
++    // the experts: random codes, a sane d
++    std::vector<uint8_t> src0((size_t) n_as * nblocks * BLK);
++    for (int e = 0; e < n_as; ++e) {
++        for (int ib = 0; ib < nblocks; ++ib) {
++            uint8_t *      raw = src0.data() + ((size_t) e * nblocks + ib) * BLK;
++            block_iq3_s * blk = (block_iq3_s *) raw;
++            for (int j = 0; j < 64; ++j) {
++                blk->qs[j] = (uint8_t) (rng() & 0xFF);
++            }
++            for (int j = 0; j < 8; ++j) {
++                blk->qh[j] = (uint8_t) (rng() & 0xFF);
++            }
++            for (int j = 0; j < 32; ++j) {
++                blk->signs[j] = (uint8_t) (rng() & 0xFF);
++            }
++            for (int j = 0; j < 4; ++j) {
++                blk->scales[j] = (uint8_t) (rng() & 0xFF);
++            }
++            const ggml_half dh = ggml_fp32_to_fp16(0.004f + 0.001f * (float) (rng() % 8));
++            std::memcpy(&blk->d, &dh, sizeof(dh));
++        }
++    }
++
++    // both layouts of every expert, and the check that the two readers agree
++    std::vector<std::vector<uint8_t>> soa((size_t) n_as);
++    for (int e = 0; e < n_as; ++e) {
++        const uint8_t * canon = src0.data() + (size_t) e * nblocks * BLK;
++        reorder_iq3s(canon, nblocks, soa[(size_t) e]);
++        for (int ib = 0; ib < nb; ++ib) {
++            subblock_bits a[8], b[8];
++            read_superblock(canon, true, 0, nb, nblocks, ib, a);
++            read_superblock(soa[(size_t) e].data(), false, 0, nb, nblocks, ib, b);
++            for (int sb = 0; sb < 8; ++sb) {
++                const bool same = std::memcmp(a[sb].qs, b[sb].qs, 8) == 0 && a[sb].qh == b[sb].qh &&
++                                  a[sb].signs == b[sb].signs && a[sb].d == b[sb].d &&
++                                  std::memcmp(a[sb].sc, b[sb].sc, 4) == 0;
++                if (!same && layout_max_err) {
++                    *layout_max_err = std::max(*layout_max_err, 1.0);
++                }
++            }
++        }
++        // the last row group too: the slice's m0 is the thread's first row
++        for (int m0 = 16; m0 + 16 <= M; m0 += 16) {
++            subblock_bits a[8], b[8];
++            read_superblock(canon, true, m0, nb, nblocks, nb - 1, a);
++            read_superblock(soa[(size_t) e].data(), false, m0, nb, nblocks, nb - 1, b);
++            for (int sb = 0; sb < 8; ++sb) {
++                const bool same = std::memcmp(a[sb].qs, b[sb].qs, 8) == 0 && a[sb].qh == b[sb].qh &&
++                                  a[sb].signs == b[sb].signs && a[sb].d == b[sb].d &&
++                                  std::memcmp(a[sb].sc, b[sb].sc, 4) == 0;
++                if (!same && layout_max_err) {
++                    *layout_max_err = std::max(*layout_max_err, 1.0);
++                }
++            }
++        }
++    }
++
++    // the activations and the route ids (top n_ids of n_as, with skipped slots)
++    std::vector<float> src1((size_t) n_tokens * K);
++    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
++    for (auto & v : src1) {
++        v = dist(rng);
++    }
++    std::vector<int32_t> ids((size_t) n_tokens * n_ids);
++    for (int t = 0; t < n_tokens; ++t) {
++        for (int s = 0; s < n_ids; ++s) {
++            // every third token skips one slot: the -1 row the schedule drops
++            ids[(size_t) t * n_ids + s] = (s == n_ids - 1 && (t % 3) == 1) ? -1 : (t * 3 + s * 5) % n_as;
++        }
++    }
++
++    std::vector<rowmap> rows;
++    std::vector<tile>   tiles;
++    build_schedule(ids, n_as, n_ids, n_tokens, 32, rows, tiles);
++
++    const int n_tiles = (int) tiles.size();
++    const int Npad    = n_tiles * 32;
++
++    // the activation quantizer (0704's quant_i8_256 over the routed rows): xq [Npad][K] int8, xd [K/256][Npad]
++    std::vector<int8_t> xq((size_t) Npad * K, 0);
++    std::vector<float>  xd((size_t) nb * Npad, 0.0f);
++    for (int col = 0; col < Npad; ++col) {
++        const tile & tl  = tiles[(size_t) (col / 32)];
++        const int    row = tl.n0 + col % 32;
++        if (row >= tl.n1) {
++            continue;  // a column past the tile's last routed row is zeroed, never stored
++        }
++        const rowmap m    = rows[(size_t) row];
++        const float *base = src1.data() + (size_t) m.i2 * K;  // i1 % ne1 == i1 here (one row a token)
++        for (int ib = 0; ib < nb; ++ib) {
++            const float * p    = base + (size_t) ib * QK_K;
++            float         amax = 0.0f;
++            for (int k = 0; k < QK_K; ++k) {
++                amax = std::fmax(amax, std::fabs(p[k]));
++            }
++            const float dx    = amax / 127.0f;
++            const float inv_d = amax > 1e-30f ? 127.0f / amax : 0.0f;
++            int8_t *      q    = xq.data() + (size_t) col * K + (size_t) ib * QK_K;
++            for (int k = 0; k < QK_K; ++k) {
++                int v = (int) std::rint(p[k] * inv_d);
++                v     = v < -127 ? -127 : (v > 127 ? 127 : v);
++                q[k]  = (int8_t) v;
++            }
++            xd[(size_t) ib * Npad + col] = dx;
++        }
++    }
++
++    // the kernel: one thread per (tile, 16 weight rows); the twin runs every thread of the launch
++    std::vector<float> dst((size_t) n_tokens * n_ids * M, 0.0f);
++    int                stored = 0;
++    for (int t = 0; t < n_tiles; ++t) {
++        const tile & tl = tiles[(size_t) t];
++        if (tl.n1 <= tl.n0) {
++            continue;
++        }
++        const int ncols = tl.n1 - tl.n0;
++        const uint8_t * slice = aos ? src0.data() + (size_t) tl.expert * nblocks * BLK : soa[(size_t) tl.expert].data();
++
++        for (int r0 = 0; r0 < M; r0 += 16) {
++            float acc[32][16];
++            for (int c = 0; c < 32; ++c) {
++                for (int j = 0; j < 16; ++j) {
++                    acc[c][j] = 0.0f;
++                }
++            }
++            for (int ib = 0; ib < nb; ++ib) {
++                // the thread's 16 rows of this super-block, read once in whichever layout it holds
++                subblock_bits bits[16][8];
++                float         d[16];
++                for (int j = 0; j < 16; ++j) {
++                    read_superblock(slice, aos, r0 + j, nb, nblocks, ib, bits[j]);
++                    d[j] = ggml_fp16_to_fp32((ggml_half) bits[j][0].d);
++                }
++                int32_t ai[32][16];
++                for (int c = 0; c < 32; ++c) {
++                    for (int j = 0; j < 16; ++j) {
++                        ai[c][j] = 0;
++                    }
++                }
++                for (int sb = 0; sb < 8; ++sb) {
++                    int8_t  codes[16][32];
++                    int32_t sc32[16];
++                    for (int j = 0; j < 16; ++j) {
++                        iq3s_codes(bits[j][sb].qs, bits[j][sb].qh, bits[j][sb].signs, codes[j], good_consts());
++                        const uint32_t sc = (uint32_t) bits[j][sb].sc[0] | ((uint32_t) bits[j][sb].sc[1] << 8) |
++                                            ((uint32_t) bits[j][sb].sc[2] << 16) | ((uint32_t) bits[j][sb].sc[3] << 24);
++                        sc32[j] = 1 + 2 * (int32_t) ((sc >> (4 * sb)) & 0xfu);
++                    }
++                    for (int c = 0; c < 32; ++c) {
++                        const int8_t * a = xq.data() + (size_t) (t * 32 + c) * K + (size_t) ib * QK_K + 32 * sb;
++                        for (int j = 0; j < 16; ++j) {
++                            int32_t sum = 0;
++                            for (int k = 0; k < 32; ++k) {
++                                sum += (int32_t) codes[j][k] * (int32_t) a[k];
++                            }
++                            ai[c][j] += sum * sc32[j];
++                        }
++                    }
++                }
++                for (int c = 0; c < 32; ++c) {
++                    const float xv = xd[(size_t) ib * Npad + t * 32 + c];
++                    for (int j = 0; j < 16; ++j) {
++                        acc[c][j] += (d[j] * (float) ai[c][j]) * xv;
++                    }
++                }
++            }
++            // the store: each routed row back to its slot and token, masked to the tile's live columns
++            for (int c = 0; c < ncols; ++c) {
++                const rowmap m  = rows[(size_t) (tl.n0 + c)];
++                float *      out = dst.data() + ((size_t) m.i2 * n_ids + (size_t) m.i1) * M + r0;
++                for (int j = 0; j < 16; ++j) {
++                    out[j] = acc[c][j];
++                }
++                ++stored;
++            }
++        }
++    }
++    // the skipped rows: the schedule dropped them, so their dst rows are zeroed
++    int skipped = 0;
++    for (int t = 0; t < n_tokens; ++t) {
++        for (int s = 0; s < n_ids; ++s) {
++            if (ids[(size_t) t * n_ids + s] == -1) {
++                float * out = dst.data() + ((size_t) t * n_ids + (size_t) s) * M;
++                for (int j = 0; j < M; ++j) {
++                    out[j] = 0.0f;
++                }
++                ++skipped;
++            }
++        }
++    }
++
++    // reference A: the float product over the same quantized activations (exact weights)
++    // reference B: the unquantized product
++    case_result res = { 0.0, 0.0, 0.0, skipped, stored };
++    std::vector<float> w((size_t) QK_K);
++    for (int t = 0; t < n_tokens; ++t) {
++        for (int s = 0; s < n_ids; ++s) {
++            const int e  = ids[(size_t) t * n_ids + s];
++            float *   out = dst.data() + ((size_t) t * n_ids + (size_t) s) * M;
++            if (e < 0) {
++                for (int j = 0; j < M; ++j) {
++                    if (out[j] != 0.0f) {
++                        res.max_err_quant = std::max(res.max_err_quant, 1e30);
++                    }
++                }
++                continue;
++            }
++            // the quantized activation row of this (token, slot): the column the schedule gave it
++            int col = -1;
++            for (int tt = 0; tt < n_tiles && col < 0; ++tt) {
++                for (int c = 0; c < tiles[(size_t) tt].n1 - tiles[(size_t) tt].n0; ++c) {
++                    const rowmap m = rows[(size_t) (tiles[(size_t) tt].n0 + c)];
++                    if (m.i1 == s && m.i2 == t) {
++                        col = tt * 32 + c;
++                        break;
++                    }
++                }
++            }
++            CHECK(col >= 0, "the schedule dropped a live route (token %d slot %d)", t, s);
++            const int8_t * q  = xq.data() + (size_t) col * K;
++            const float *  x  = src1.data() + (size_t) t * K;
++            for (int m = 0; m < M; ++m) {
++                double refa = 0.0;
++                double refb = 0.0;
++                for (int ib = 0; ib < nb; ++ib) {
++                    const block_iq3_s * blk =
++                        (const block_iq3_s *) (src0.data() + ((size_t) e * nblocks + (size_t) m * nb + ib) * BLK);
++                    dequantize_row_iq3_s(blk, w.data(), QK_K);
++                    const float dx = xd[(size_t) ib * Npad + col];
++                    for (int k = 0; k < QK_K; ++k) {
++                        refa += (double) w[(size_t) k] * (double) ((float) q[(size_t) ib * QK_K + k] * dx);
++                        refb += (double) w[(size_t) k] * (double) x[(size_t) ib * QK_K + k];
++                    }
++                }
++                const double got = (double) out[m];
++                res.max_ref      = std::max(res.max_ref, std::fabs(refb));
++                res.max_err_quant = std::max(res.max_err_quant, std::fabs(got - refa));
++                res.max_err_float = std::max(res.max_err_float, std::fabs(got - refb));
++            }
++        }
++    }
++    return res;
++}
++
++// ---------------------------------------------------------------------------------------------------
++// 4. the shipped sources as text
++// ---------------------------------------------------------------------------------------------------
++
++static std::string read_file(const char * path) {
++    std::string out;
++    if (!path) {
++        return out;
++    }
++    FILE * f = std::fopen(path, "rb");
++    if (!f) {
++        return out;
++    }
++    char buf[4096];
++    size_t n;
++    while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) {
++        out.append(buf, n);
++    }
++    std::fclose(f);
++    return out;
++}
++
++static void check_sources() {
++#ifdef SYCL_IQ3S_KERNEL_PATH
++    const std::string k = read_file(SYCL_IQ3S_KERNEL_PATH);
++    CHECK(!k.empty(), "cannot read the kernel source %s", SYCL_IQ3S_KERNEL_PATH);
++    if (!k.empty()) {
++        // the constants and expressions the twin mirrors
++        const char * needles[] = {
++            "0x00204081u",                                 // the SWAR nibble spread
++            "0x01010101u",                                 // its mask
++            "(m * 255u)",                                  // the negate
++            "1 + 2 * simd<int32_t, I3_NW>",                // the 4-bit scale
++            "(((qhr >> je) & 1) << 8)",                    // the ninth index bit
++            "slm_gather<uint32_t, 4 * I3_NW>(idx * 4)",    // the codebook read
++            "slm_init<I3_SLM>()",                          // the 2 KiB table
++            "GGML_SYCL_MMID_IQ3S_I8_DPAS_LOG",             // the fire counter
++            "ggml_sycl_grouped_gemm_iq3s_i8_xe2_supported",
++        };
++        for (const char * n : needles) {
++            CHECK(k.find(n) != std::string::npos, "the kernel source no longer carries %s", n);
++        }
++        // no runtime-indexed local array: the 0770 rule the 0-spill gate depends on
++        CHECK(k.find("ss[") == std::string::npos, "a private array appeared in the kernel source");
++    }
++#else
++    CHECK(false, "SYCL_IQ3S_KERNEL_PATH is not defined: the twin would not be tied to the kernel");
++#endif
++#ifdef SYCL_IQ3S_DISPATCH_PATH
++    const std::string d = read_file(SYCL_IQ3S_DISPATCH_PATH);
++    CHECK(!d.empty(), "cannot read the dispatch source %s", SYCL_IQ3S_DISPATCH_PATH);
++    if (!d.empty()) {
++        const char * needles[] = {
++            "GGML_SYCL_MMID_IQ3S_I8_DPAS",
++            "sycl_mmid_iq3s_i8_dpas",
++            "ggml_sycl_mmid_iq3s_reorders_src0",
++            "ggml_sycl_grouped_gemm_iq3s_i8_xe2(src0->type",
++            "ggml_sycl_grouped_gemm_iq3s_i8_xe2_supported(src0->type",
++        };
++        for (const char * n : needles) {
++            CHECK(d.find(n) != std::string::npos, "the dispatch source no longer carries %s", n);
++        }
++        // the default is 1, like 0745 / 0765 / 0767 / 0774
++        CHECK(d.find("ggml_sycl_get_env(\"GGML_SYCL_MMID_IQ3S_I8_DPAS\", 1)") != std::string::npos,
++              "GGML_SYCL_MMID_IQ3S_I8_DPAS no longer defaults to 1");
++    }
++#endif
++}
++
++int main() {
++    std::mt19937 rng(0x0782);
++
++    // 1. the decode, and the red cases that prove the check can fail
++    const decode_consts & good = good_consts();
++    const int            bad0 = check_decode(rng, 64, good);
++    CHECK(bad0 == 0, "the decode differs from dequantize_row_iq3_s in %d values", bad0);
++
++    const decode_consts bad_swar  = { 0x00204080u, 0x01010101u, 2, 8 };
++    const decode_consts bad_scale = { 0x00204081u, 0x01010101u, 1, 8 };
++    const decode_consts bad_qh    = { 0x00204081u, 0x01010101u, 2, 7 };
++    CHECK(check_decode(rng, 16, bad_swar) > 0, "a broken SWAR constant was not caught");
++    CHECK(check_decode(rng, 16, bad_scale) > 0, "a broken scale was not caught");
++    CHECK(check_decode(rng, 16, bad_qh) > 0, "a broken qh bit was not caught");
++
++    // 2 + 3. both layouts, the Flash-Next shapes
++    struct shape {
++        int M;
++        int K;
++        int T;
++    };
++    const shape shapes[] = {
++        { 1024, 2560, 1 }, { 1024, 2560, 4 }, { 1024, 2560, 32 }, { 1024, 2560, 64 },
++        { 2560, 2560, 1 }, { 2560, 2560, 4 },
++    };
++    const int n_as  = 16;
++    const int n_ids = 4;
++
++    for (const shape & s : shapes) {
++        for (int aos = 0; aos < 2; ++aos) {
++            double layout_err = 0.0;
++            const case_result r = run_case(rng, n_as, s.M, s.K, n_ids, s.T, aos != 0, &layout_err);
++            std::printf("M=%4d K=%4d T=%2d %s: stored=%d skipped=%d max_err(quant ref)=%.3e "
++                        "max_err(float ref)=%.3e max|ref|=%.3e\n",
++                        s.M, s.K, s.T, aos ? "canonical" : "reordered", r.stored, r.skipped, r.max_err_quant,
++                        r.max_err_float, r.max_ref);
++            CHECK(layout_err == 0.0, "the two layouts disagree (M=%d K=%d T=%d %s)", s.M, s.K, s.T,
++                  aos ? "canonical" : "reordered");
++            CHECK(r.skipped > 0 || s.T < 2, "no skipped row was exercised (T=%d)", s.T);
++            CHECK(r.stored > 0, "nothing was stored (M=%d K=%d T=%d)", s.M, s.K, s.T);
++            // the twin's arithmetic against the float reference over the same quantized activations: only
++            // the summation order differs
++            CHECK(r.max_err_quant <= 1e-3 * std::fmax(r.max_ref, 1e-6),
++                  "the twin differs from the quantized-activation reference by %.3e (max|ref| %.3e)",
++                  r.max_err_quant, r.max_ref);
++            // the int8 path's own error against the unquantized product
++            CHECK(r.max_err_float <= 0.05 * std::fmax(r.max_ref, 1e-6),
++                  "the int8 path differs from the float product by %.3e (max|ref| %.3e)", r.max_err_float,
++                  r.max_ref);
++        }
++    }
++
++    // 4. the shipped sources
++    check_sources();
++
++    if (g_bad == 0) {
++        std::printf("test-sycl-mmid-iq3s: OK\n");
++        return 0;
++    }
++    std::printf("test-sycl-mmid-iq3s: %d FAILURE(S)\n", g_bad);
++    return 1;
++}
