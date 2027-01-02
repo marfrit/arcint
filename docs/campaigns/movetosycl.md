@@ -1,6 +1,6 @@
 # movetosycl — Full Migration of arcint from OpenCL (`ggml-opencl`) to SYCL (`ggml-sycl`)
 
-**Open** (2026-12-27, operator). Branch: `movetosycl` (rebased onto `development` v2.0.1 at `87b290ab`, pinned `llama.cpp` `74e7f44650e264c311e777cd894e24f9847dc050`, 440 patches).
+**Active on `development`** (opened 2026-12-27; `movetosycl` merged into `development` at `d7f986b9` on 2027-01-01 at 493 patches; current tip `150daac2`, 497 patches on pinned `llama.cpp` `74e7f44650e264c311e777cd894e24f9847dc050`). SYCL is now the primary Battlemage backend for Qwen4-35B-A3B (B70 + DFlash2) and Inkling 2 Mini (B60 + DSpark); OpenCL remains in-tree for transitioning runner-ups (Qwen3.8-Flash-Next host-RAM expert cache in progress, Dory 2.0, Neutrino-2, companion services).
 
 ---
 
@@ -7124,3 +7124,84 @@ table grew to 27 (the same stale comment `0778` left behind) — corrected to 27
 | `row_sum_norm_scale` fires 192/192 verify + 192/192 prefill, 0 remaining `sycl_DIV` | `measured-here` |
 | The catalogue holds: 27 entries, 22 loop names in `compute_one` order, no undeclared `fused_name_out` | `code` (`ggml-sycl-fusions.h` vs `ggml-sycl.cpp`) + `measured-here` (sites cell) |
 | The stale "25 entries" test comment is fixed | `code` |
+---
+
+## 47. Untraced 493-patch B70 benchmark, README cutover, and merge to `development` (`ff67778b` / `d7f986b9`, `measured-here`)
+
+With the 27-entry SYCL fusion catalogue (`0779`, §46) green and Fusionator tracing disabled, the consolidated 493-patch `movetosycl` tree passed an untraced AOT (`bmg-g31`, `0` downgrades, `0` CPU placements, `0` `xe` faults) served benchmark on B70 and was promoted to `development`:
+
+| Model & Card | Configuration | pp693 t/s | pp4k t/s | pp32k t/s | tg_d0 t/s | tg32k t/s | Evidence class |
+|---|---|---:|---:|---:|---:|---:|---|
+| **Qwen4-35B-A3B (B70)** | `332k` ctx, `q8_0` KV, `ub=2048` | **2,485.1** | **3,630.1** | **3,040.6** | **92.4** | **76.7** | `measured-here` |
+| **Inkling 2 Mini + DSpark (B70)** | `262k` SWA, `q8_0:q4_0` KV, `ub=1024` | **1,819.5** | **2,065.6** | **1,625.0** | **51.1** | **54.3** | `measured-here` |
+
+- `ff67778b`: updated `README.md` to declare SYCL the primary Battlemage backend, list supported runner-ups still transitioning from OpenCL, and record the 493-patch untraced B60/B70 table and AOT build recipe.
+- `d7f986b9`: merged `movetosycl` (`0700`–`0779`, 493 patches) into `development` and pushed to `origin/development`.
+
+---
+
+## 48. TQ #519 / #550 — DFlash2 SYCL grouped causal conv (`0780`), latent `llama-graph.cpp` fixes (`0781`), live B70 `119.9 t/s`, and production cutover (`eb99cf59`, `measured-here`)
+
+### 48.1 `0780` (`GGML_SYCL_DFLASH2_CONV`) settlement (`measured-here`)
+
+`0780` adds the SYCL arm of `0613`'s `GGML_OP_DFLASH2_CONV` (Intel Xe2 SIMD16 grouped causal conv). On B70 Card Window #1c it cleared every settlement gate and flipped default-OFF -> default-ON (`115d69d8` / `eb99cf59`):
+
+- **Correctness:** `test-dflash2-conv` **8/8 PASS (`max_err=0`, `diff_bits=0`)**; `WALK_CHECK=1` + `FEAT_DEV_CHECK=1` **0 mismatches**; 4/4 short `T=0` pairs byte-identical; `100` fused fires, `0` downgrades.
+- **Hardware kernel profile (`unitrace 2.4.1` on B70):** `kernel_dflash2_conv_f32_sg16` AOT SIMD16 **16 GRF, 0 spill, 0 SLM, `1.71 us/call`** (`dflash_walk_sycl`: 11 GRF, 0 spill, `2.40 us/call`). Standalone device-ASan compile (`icpx -fsycl -Xarch_device -fsanitize=address`) clean (`rc=0`); `xe2-isa-lint --max-spill 0` clean on both `bmg-g31` and `bmg-g21`.
+- **Throughput (Card Window #1c):** propose latency **-26% to -31%**; net decode **+5.3% to +9.2%** at `T=0` and **+13.3%** at `K=5, T=0.7`.
+
+### 48.2 `0781` — two latent `llama-graph.cpp` DFlash2 aborts caught live (`code` + `measured-here`)
+
+1. **`build_logits()` (`0588`):** `ids = ggml_reshape_2d(...)` under `ARCINT_SPEC_TOPK=1` was never passed to `ggml_build_forward_expand(gf, ids)`, triggering a `tensor->data != NULL` abort on read-back.
+2. **`build_h_nextn_dev()`:** asserted `ggml_nrows(src) == n_tokens`, aborting `sched_reserve()` whenever default `--llama-dflash-ubatch 64` exceeded `dflash2`'s `block_size=8` packed lattice rows. Fixed to accept `1..n_tokens` via `ggml_view_1d`.
+
+### 48.3 Live B70 Card Window #2 & production cutover (`measured-here`)
+
+With `0780` default-ON + `0781` at default `--llama-dflash-ubatch 64` and full laminar flags (`ARCINT_DFLASH_FEAT_DEV=1`, `ARCINT_DFLASH_WALK=1`, `ARCINT_VERIFY_WALK_DEV=1`, `ARCINT_SPEC_TOPK=1`, `dflash2-ref-q4km.gguf`, `K=3`, `T=0`):
+
+- **Live B70 speed:** **`119.9 t/s`** (**`+29.8%`** over the `92.4 t/s` plain SYCL base), `3.00 tok/verify`, `68.8%` accept, `rows pulled 1/43`, `80` default-ON `dflash2_conv` fires, `0` mismatches across `221+171+267` checked feature rows, `0` downgrades, `0` `xe` faults.
+- **Production B70 cutover:** `Qwen4-35B-A3B` production unit promoted to the 495-patch SYCL + DFlash2 (`dflash2-ref-q4km K=3`) binary at full `332,032` context — boots in `2.6 s`, spill guard `29,424 / 32,656 MiB` (`90.1%`, `3.2 GiB` headroom, `291 MiB` draft/head), `0` downgrades, `0` CPU placements, `0` `xe` faults.
+- **Standing SOP & hygiene (`a6278be3`, `79679120`):** added mandatory **DFlash2 -> MTP** speculative decoding evaluation rule to `AGENTS.md` for every served model; backfilled `0613` OpenCL `DFLASH2_CONV` switch rows in `docs/switches.md` (TQ #552); installed the Xe2 profiling & verification toolkit (`unitrace 2.4.1`, `xe2-isa-lint.py`, standalone device-ASan, Advisor/VTune, `cutlass-sycl`, TQ #547).
+
+---
+
+## 49. Live B70 `unitrace` + Fusionator verify dissection & Verify Win #1 `0783` (`150daac2`, `measured-here` + `code`)
+
+### 49.1 Dissection of the `23.30 ms` 4-token verify step (`measured-here`)
+
+Pairing Fusionator op tracing with a live B70 `unitrace` hardware timeline on Qwen4-35B-A3B + DFlash2 identified the next three laminar bottlenecks:
+
+| Rank | Bottleneck in 4-token verify (`23.30 ms` total) | Measured cost | Tracking |
+|---|---|---:|---|
+| #1 | `sycl_mm_xmx_batch_q8_0` skinny decode/verify calls (`261` calls at `20-28%` BW) | `3.20 ms` (`13.7%`) | TQ #555 (`0784`, in progress) |
+| #2 | Tiny F32 `MUL_MAT` falling into oneMKL `sgemm_nocopy_tn_16x8_2x4x4` (`40x` MoE router `[2048,256]x[2048,4]` `1.06 ms` + `40x` shared-expert gate `[2048,1]x[2048,4]` `0.47 ms`) | `1.53 ms` (`6.6%`) | **`0783`** (TQ #554, landed) |
+| #3 | Laminar hygiene: `concat_T_sycl_non_cont` (`1024 B` private mem/thread) + `11,905` D2D memcpys across capture | — | TQ #556 (`0785`, in progress) |
+
+### 49.2 `0783` — laminar multi-column F32 matvec (`1 <= N <= 8`) (`code` + `measured-here`)
+
+- Adds `mmv-f32.{hpp,cpp}` (16-lane sub-group register-tiled float4 + scalar paths, compile-time `N` in `1..8`, no SLM/barriers, dispatched for contiguous F32 `K >= 256, M <= 512, 1 <= N <= 8`) and extends `dot_sigmoid_mul_add` from `N=1` to `1 <= N <= 8`.
+- **Verification (`150daac2`, 497 patches):** `339/339` CPU twin checks PASS (`max_err=0.0` vs double reference across 50 shapes); static AOT `bmg-g31` + `bmg-g21` builds clean with **`0` spills** under `xe2-isa-lint --max-spill 0`; cross-model review **`Verdict: INTEGRATE`**. Live B70 A/B verification (expected `~1.53 ms/verify` recovery) is queued for the next B70 card window (TQ #554).
+
+---
+
+## 50. Qwen3.8-Flash-Next SYCL Wave B (`0782`, `IQ3_S` Xe2 ESIMD INT8 DPAS routed MoE) (`a8bd41c2`, `measured-here`)
+
+First compute wave for bringing `Qwen3.8-Flash-Next` (`125B-A6B`, 512 experts, `top-10`, `IQ3_S`) onto SYCL (`0782`, TQ #553):
+
+- **Kernel (`code`):** Xe2 ESIMD INT8 DPAS routed `IQ3_S` GEMM for `MUL_MAT_ID` (`GGML_SYCL_MMID_IQ3S_DPAS`), zero-spill on both `bmg-g31` and `bmg-g21` zebin audits; `12/12` `test-sycl-mmid-iq3s` PASS; cross-model review **`Verdict: INTEGRATE`** (`0` blockers, `0` mismatches over 4,000 random blocks against `dequantize_row_iq3_s`).
+- **Live B70 Card Window #2b (`measured-here`):** **`32/32` `test-backend-ops MUL_MAT_ID type_a=iq3_s` PASS** (ON and OFF, `0` `xe` faults). Exact Flash-Next routed shapes (`512` experts, `top-10`, `M=640`, `K=2560`):
+
+| Batch `n` | Baseline (`us`) | `0782` ESIMD DPAS (`us`) | Speedup | Effective TFLOPS | Evidence class |
+|---:|---:|---:|---:|---:|---|
+| `n=16` | `1,429.04` | **`358.70`** | **`3.98x`** | `1.46` | `measured-here` |
+| `n=512` | `3,105.81` | **`1,244.33`** | **`2.50x`** | `13.48` | `measured-here` |
+
+### 50.1 Next open SYCL work packages
+
+| Ticket | Scope | State |
+|---|---|---|
+| TQ #551 | Flash-Next SYCL Wave A: host-RAM MoE expert-cache USM registry + async DMA hooks | In progress |
+| TQ #554 | Live B70 A/B verification of `0783` (`mmv-f32` multi-col + `dot_sigmoid_mul_add`) | Queued for B70 window |
+| TQ #555 | Verify Win #2 (`0784`): `q8_0` multi-column matvec for skinny `sycl_mm_xmx_batch_q8_0` | In progress |
+| TQ #556 | Laminar cleanup (`0785`): `concat_T_sycl_non_cont` private-mem elimination + D2D memcpy audit | In progress |
+| TQ #557 | Inkling-2-Mini drafter verification on SYCL B60 (`DSpark` vs `DFlash2` per mandatory SOP) | Harness ready, queued for B60 window |
