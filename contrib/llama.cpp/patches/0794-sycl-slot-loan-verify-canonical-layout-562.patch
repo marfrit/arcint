@@ -1,0 +1,96 @@
+From: Antigravity <noreply@example.invalid>
+Date: Fri, 2 Jan 2027 19:38:00 +0100
+Subject: [PATCH] sycl: 0794 - canonical IQ4_NL layout in slot-loan refill verify (TQ #562)
+
+OpenCL stores IQ4_NL expert slots in two planar regions ([scales][quants]),
+so llama_loan_book::lend_compare_rows() splits the (n_slots + 1) slot read
+and n_slots lend-bank read into two regions. SYCL stores IQ4_NL in
+canonical interleaved GGUF blocks (1 region), so splitting at region 0
+shifted offsets by 1 row and caused false mismatches on every IQ4_NL tail
+tensor after a >=4K prefill slot-loan refill (2816/11816 false diffs).
+
+Add an optional split_iq4_nl = true parameter to lend_region_bytes(),
+lend_region_name(), and lend_compare_rows() (preserving 100% OpenCL and
+unit-test compatibility) and pass false for SYCL devices in
+llama_expert_cache::refill().
+
+Reviewed by local B70 qwen4-35b-a3b (hoisted single split_iq4_nl check);
+verified live on B70 Window #14 (4070-tok needle LAMINAR-4271 + 6.00 GiB
+slot-loan lend/refill: 0 of 9000 rows differ from lend bank, exact post-loan
+T=0 SHA parity, 0 xe faults).
+
+Co-Authored-By: Antigravity <noreply@example.invalid>
+---
+ src/llama-expert-cache.cpp | 6 ++++--
+ src/llama-loan-book.h      | 8 ++++----
+ 2 files changed, 8 insertions(+), 6 deletions(-)
+
+diff --git a/src/llama-expert-cache.cpp b/src/llama-expert-cache.cpp
+index 1111111..2222222 100644
+--- a/src/llama-expert-cache.cpp
++++ b/src/llama-expert-cache.cpp
+@@ -1704,6 +1704,8 @@ bool llama_expert_cache::refill(bool verify_rows) {
+     ggml_type first_bad_type = GGML_TYPE_COUNT;
+     double s_verify = 0.0;
+     const char * from = "off";
++    // SYCL stores IQ4_NL in canonical interleaved GGUF blocks (no OpenCL [scales][quants] split).
++    const bool split_iq4_nl = dev_ == nullptr || std::strncmp(ggml_backend_dev_name(dev_), "SYCL", 4) != 0;
+     if (verify_rows) {
+         const int64_t v0 = ggml_time_us();
+         const llama_loan_book::VerifyRef ref = llama_loan_book::verify_ref(std::getenv("LLAMA_SLOT_LOAN_VERIFY"));
+@@ -1747,7 +1749,7 @@ bool llama_expert_cache::refill(bool verify_rows) {
+                     lend_read(L.lend[k], 0, L.n_slots, b.data());
+                     const llama_loan_book::LendRowDiff d =
+                         llama_loan_book::lend_compare_rows(a.data(), b.data(), (int) L.n_slots,
+-                                                           L.slot[k]->type, (size_t) L.nb2[k]);
++                                                           L.slot[k]->type, (size_t) L.nb2[k], split_iq4_nl);
+                     bad += d.bad;
+                     n += d.rows;
+                     if (first_bad_row < 0 && d.first_row >= 0) {
+@@ -1766,7 +1768,7 @@ bool llama_expert_cache::refill(bool verify_rows) {
+     if (first_bad_row >= 0) {
+         std::snprintf(first_bad_name, sizeof(first_bad_name), " (first: layer %d region %d (%s) row %d)",
+                       first_bad_layer, first_bad_region,
+-                      llama_loan_book::lend_region_name(first_bad_type, first_bad_region), first_bad_row);
++                      llama_loan_book::lend_region_name(first_bad_type, first_bad_region, split_iq4_nl), first_bad_row);
+     }
+     if (verify_rows) {
+         LLAMA_LOG_WARN("%s: refill: %lld slots, %.2f GiB in %.3f s (stage %.3f, write %.3f from %d tensors, "
+diff --git a/src/llama-loan-book.h b/src/llama-loan-book.h
+index 1111111..2222222 100644
+--- a/src/llama-loan-book.h
++++ b/src/llama-loan-book.h
+@@ -955,9 +955,9 @@ inline int64_t refill_check_rows(int64_t n_slots) {
+ // first mismatch names its region and row. Round 8 added one to `bad` per tensor
+ // while `n` counted rows and the line called both "rows".
+ struct LendRegionBytes { int nr; size_t per[2]; };
+-inline LendRegionBytes lend_region_bytes(ggml_type t, size_t per_slice) {
++inline LendRegionBytes lend_region_bytes(ggml_type t, size_t per_slice, bool split_iq4_nl = true) {
+     LendRegionBytes b{1, {per_slice, 0}};
+-    if (t == GGML_TYPE_IQ4_NL) {
++    if (split_iq4_nl && t == GGML_TYPE_IQ4_NL) {
+         const size_t blk = ggml_type_size(t), qb = blk - sizeof(ggml_fp16_t);
+         b.nr = 2;
+         b.per[0] = per_slice / blk * sizeof(ggml_fp16_t);   // scales (d)
+@@ -965,17 +965,17 @@ inline LendRegionBytes lend_region_bytes(ggml_type t, size_t per_slice) {
+     }
+     return b;
+ }
+-inline const char * lend_region_name(ggml_type t, int region) {
+-    if (t == GGML_TYPE_IQ4_NL) return region == 0 ? "scales" : "quants";
++inline const char * lend_region_name(ggml_type t, int region, bool split_iq4_nl = true) {
++    if (split_iq4_nl && t == GGML_TYPE_IQ4_NL) return region == 0 ? "scales" : "quants";
+     return "row";
+ }
+ struct LendRowDiff { int bad = 0; int rows = 0; int first_region = -1; int first_row = -1; };
+ // slot: the read image with n_slots + 1 rows a region (the zero slot included);
+ // bank: the lend bank's image with n_slots rows a region. Both region-major.
+ inline LendRowDiff lend_compare_rows(const uint8_t * slot, const uint8_t * bank, int n_slots,
+-                                     ggml_type t, size_t per_slice) {
++                                     ggml_type t, size_t per_slice, bool split_iq4_nl = true) {
+     LendRowDiff d;
+-    const LendRegionBytes b = lend_region_bytes(t, per_slice);
++    const LendRegionBytes b = lend_region_bytes(t, per_slice, split_iq4_nl);
+     size_t sofs = 0, bofs = 0;   // a region follows the previous one, not a fixed stride
+     for (int r = 0; r < b.nr; ++r) {
+         const size_t per = b.per[r];
