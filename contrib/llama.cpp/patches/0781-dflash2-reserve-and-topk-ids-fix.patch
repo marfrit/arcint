@@ -1,0 +1,101 @@
+From: Markus Fritsche <mfritsche@reauktion.de>
+Subject: [PATCH] llama: dflash2's h_nextn_dev row count + the verify top-k ids view into the graph (0781, TQ #550)
+
+Origin: arcint
+Author: Markus Fritsche
+
+0781 fixes two latent llama-graph.cpp aborts the B70 card window caught
+live while proving 0780 (TQ #550). Both predate 0780 and fire on paths
+0780's window legs exercise.
+
+Bug A - the verify top-k's ids view never enters the graph (0588's
+ARCINT_SPEC_TOPK=1 path). build_logits stores the ids reshape view as
+res->t_logits_topk_ids but expands only vals; ggml_get_rows holds the raw
+top-k output as src[1], so the view is an orphan of the compute graph -
+nothing references it, it is never allocated, and the read-back after the
+compute aborts on GGML_ASSERT(tensor->data != NULL && "tensor not
+allocated") in ggml_backend_tensor_get(res->t_logits_topk_ids). Fix:
+expand the view itself. As an output-marked graph node gallocr initialises
+it as a view of the top-k output (parents first, topological order), so
+the read-back - and llama_get_logits_topk - read allocated data.
+
+Bug B - build_h_nextn_dev asserted ggml_nrows(src) == n_tokens. dflash2's
+packed lattice carries block_size * n_blocks rows with block_size =
+min(tokens_per_block, hparams.dflash_block_size = 8) (src/models/
+dflash2.cpp), while the reserve graph is built at n_tokens =
+min(n_ctx, reserve_ubatch) = 64 (llama_context::sched_reserve) - so with
+ARCINT_DFLASH_WALK=1 (llama_set_embeddings_nextn_dev(ctx_dft_, true)) the
+first request's reserve aborts on 8 != 64, and any decode ubatch above 8
+tokens aborts the same way. Fix: accept 1..n_tokens rows. The input idxs
+stays n_tokens wide - llm_graph_input_batch_idxs::set_input writes exactly
+ubatch.n_tokens == n_tokens entries - and when n_rows < n_tokens the
+set_rows takes a ggml_view_1d of the first n_rows indices, which keeps
+ggml_set_rows' b->ne[1] == c->ne[0] assert and whose kernel reads
+idxs[0..n_rows) only. A view of an input tensor is this tree's own pattern
+(build_rs_inp_impl's s_copy_main). Every other model setting t_h_nextn
+has n_rows == n_tokens and takes the no-view path unchanged.
+
+Verification (evidence class): `measured-here` - Bug A's orphan view was
+reproduced device-free on halzen: a standalone ggml.c graph test against
+the pin's sources shows the ids reshape absent from cgraph->nodes while
+its TOP_K parent is present (ids_reshape_in_nodes=0, topk_in_nodes=1), so
+the view cannot be allocated; with the expand, the view is a node.
+`code` - Bug B's shapes: sched_reserve's n_tokens (llama-context.cpp),
+dflash2.cpp's block_size cap and packed reshape, ggml_set_rows' asserts
+and kernel row loop (ggml.c, ggml-cpu/ops.cpp), and set_input's exact
+n_tokens writes (llama-graph.cpp). Both aborts were seen live on the B70
+window (TQ #550). Series: apply-series.sh applies 495/495 on a fresh pin
+tree via git apply (stops at the first that fails; no fuzz possible, 0
+.rej/.orig in the tree); pytest tests/python unchanged from the pre-0781
+baseline. halzen: the g31 main, arcint-g31 and g21 AOT rebuilds after
+0780's promote + 0781 are rc=0 and xe2-isa-lint --max-spill 0 reports 0
+dflash2 spills (the incremental arcint log reports 0 spill lines at all);
+dflash2-conv.cpp compiles clean with device-ASan (icpx -fsycl,
+-fsycl-targets=spir64_gen, the bmg-g31 backend options, -Xarch_device
+-fsanitize=address, rc=0); the full-libggml-sycl device-ASan link was
+cancelled by the operator (halzen build-lock contention) - the standalone
+kernel compile is the ASan evidence of record for this patch.
+
+Co-Authored-By: pi qwen4-35b-a3b <noreply@example.invalid>
+
+---
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -5387,7 +5387,12 @@
+         ggml_tensor * vals = ggml_get_rows(ctx0, lg3, ids);              // [1, k, n_tokens]
+         vals = ggml_reshape_2d(ctx0, vals, k, lg->ne[1]);                // [k, n_tokens] F32
+         ids  = ggml_reshape_2d(ctx0, ids,  k, lg->ne[1]);
++        // 0781: the ids reshape is a graph result the context reads back (llama_get_logits_topk),
++        // but get_rows holds the raw top-k output, so nothing else in the graph references this
++        // view: it must be expanded itself or it is never allocated and the read-back asserts
++        // "tensor not allocated" (measured: the view is an orphan of the compute graph).
+         ggml_build_forward_expand(gf, vals);
++        ggml_build_forward_expand(gf, ids);
+         res->t_logits_topk_ids = ids;
+         res->t_logits_topk_val = vals;
+     }
+@@ -5430,14 +5435,22 @@
+     }
+ 
+     // the device buffer is only enabled for the unmasked extraction, which has a row per batch token
+-    GGML_ASSERT(src->ne[0] == h_nextn_dev->ne[0] && ggml_nrows(src) == n_tokens);
++    // - except dflash2's packed lattice, whose rows are block_size * n_blocks with block_size capped
++    // at hparams.dflash_block_size (0781): the reserve graph's n_tokens is reserve_ubatch (64 by
++    // default) while the lattice carries 8, so the row count is 1..n_tokens, and the set_rows takes
++    // a view of the first n_rows of the input idxs. The input stays n_tokens wide - set_input always
++    // writes ubatch.n_tokens entries - and a view of an input tensor is this tree's pattern (e.g.
++    // build_rs_inp_impl's s_copy_main).
++    const int64_t n_rows = ggml_nrows(src);
++    GGML_ASSERT(src->ne[0] == h_nextn_dev->ne[0] && n_rows > 0 && n_rows <= n_tokens);
+ 
+     auto inp = std::make_unique<llm_graph_input_batch_idxs>();
+ 
+     inp->idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_tokens);
+     ggml_set_input(inp->idxs);
+ 
+-    ggml_build_forward_expand(gf, ggml_set_rows(ctx0, h_nextn_dev, ggml_reshape_2d(ctx0, src, src->ne[0], n_tokens), inp->idxs));
++    ggml_tensor * idxs = n_rows < n_tokens ? ggml_view_1d(ctx0, inp->idxs, n_rows, 0) : inp->idxs;
++    ggml_build_forward_expand(gf, ggml_set_rows(ctx0, h_nextn_dev, ggml_reshape_2d(ctx0, src, src->ne[0], n_rows), idxs));
+ 
+     res->add_input(std::move(inp));
+ }

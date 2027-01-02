@@ -289,7 +289,7 @@ parity_pair base-k7-t0-30k conv-k7-t0-30k
 [[ -n "$DFLASH_REF" ]] && parity_pair ref-base-k3-t0 ref-conv-k3-t0
 
 if grep -q "^exactness-walkcheck" "$OUT/summary.txt" 2>/dev/null; then
-    mm=$(awk -F'\t' '/^exactness-walkcheck/ {for(i=1;i<=NF;i++) if ($i ~ /^check_mismatches=/) {sub(/^check_mismatches=/,"",$i); print $i}}' "$OUT/summary.txt")
+    mm=$(awk -F'\t' '/^exactness-walkcheck/ {for(i=1;i<=NF;i++) if ($i ~ /^check_mismatches=/) {sub(/^check_mismatches=/,"",$i); sub(/ .*/,"",$i); print $i}}' "$OUT/summary.txt")
     [[ "$mm" == "0" ]] && echo "EXACTNESS (walk+feat check): PASS" || { echo "EXACTNESS: FAIL (mismatches=$mm)"; fail=1; }
 fi
 if grep -q "^fires-trace" "$OUT/summary.txt" 2>/dev/null; then
