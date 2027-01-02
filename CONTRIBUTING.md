@@ -10,13 +10,14 @@
 `development` starts from the latest release tag. A feature reaches
 `development` only when all of these hold:
 
-- it is measured on the cards it serves on, not just on a CPU host. The CPU cannot run the OpenCL kernels, so a CPU-only pass does not count;
+- it is measured on the cards it serves on, not just on a CPU host. The CPU cannot run the GPU kernels (SYCL or OpenCL), so a CPU-only pass does not count;
 - it meets the answer-level bar (right facts, needle and task battery; mean KL to the CPU reference at most 0.03 nats worse than the baseline; argmax agreement at most 1 point lower), including at micro-batch 1 where the change touches a decode path;
 - its tests can fail: a red case was run, and it failed;
-- the patch builds with the recipe from the pinned llama.cpp plus the series, and the unit tests pass.
+- the patch builds with the recipe from the pinned llama.cpp plus the series, and the unit tests pass;
+- on SYCL, a kernel arm is spill-free (`xe2-isa-lint --max-spill 0` on both AOT targets) and a new fusion is declared in the fusion catalogue (`docs/fusionator.md`).
 
 The commit collector `qfndev` — raw work, working notes, experiments and the
-campaign documents (`docs/campaigns`) — was retired at 2.0.0 (TQ #465); the
+campaign documents (`docs/campaigns`) — was retired at 2.0.0; the
 branch model is the two above. Its record is archived at the git tag
 `qfndev-history` (`docs/history.md`); a citation of a campaign document,
 a design note, a milestone or window record in this tree names a file at

@@ -594,7 +594,10 @@ numbers, which stay as labels in the record) and 0097-0586 one by one, their
 measurements, KL, red cases and reviews in `contrib/llama.cpp/README.md` (a
 section a patch, a range section a merge's series; `measured-here` throughout).
 The table below names the mechanisms of the folded series by their old labels;
-`docs/concepts.md` reads the whole catalogue by mechanism. By what they change:
+`docs/concepts.md` reads the whole catalogue by mechanism (both backends, SYCL and
+OpenCL), `docs/fusionator.md` the trace-to-fusion workflow and the SYCL fusion
+catalogue, `docs/benchmarks.md` the measured numbers, `docs/models.md` the
+supported models. By what they change:
 
 | area | patches | what |
 |---|---|---|

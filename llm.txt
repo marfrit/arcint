@@ -1,70 +1,204 @@
 # arcint
 
-> OpenAI-compatible inference server for Intel Arc Pro B70 (32 GB) and B60 (24 GB) (Battlemage / Xe2, Linux `xe` driver).
-> Runs GGUF models via `libllama` (llama.cpp pinned at `74e7f44` + 424 patches in `contrib/llama.cpp/patches`) on ggml's OpenCL backend with Intel XMX DPAS, GatedDeltaNet, flash-attention, quantized-KV, and host-RAM expert-cache kernels.
-> Companion packages built on the same patched `ggml`: `arcint-imggen` (`sd-server`) and `arcint-stt` (`whisper-server`).
+> OpenAI-compatible inference server for Intel Arc Pro B70 (32 GB) and B60 (24 GB)
+> (Battlemage / Xe2, Linux `xe` driver).
+> Runs GGUF models via `libllama` (llama.cpp pinned at `74e7f44` + 497 patches in
+> `contrib/llama.cpp/patches`) on ggml's SYCL backend: ESIMD Xe2 INT8 DPAS GEMMs,
+> quantized-KV DPAS flash attention, fused GatedDeltaNet / Inkling-2 kernels, laminar
+> graph fusions, oneDNN + oneMKL, AOT-compiled for `bmg-g21` / `bmg-g31`. The OpenCL
+> backend stays in-tree for runner-up models still moving over.
+> Companion packages on the same patched `ggml`: `arcint-imggen` (`sd-server`) and
+> `arcint-stt` (`whisper-server`).
 
-## Current State (1.9.7 / development)
+## Current State (2.0.1 / development)
 
 - **Admission tiers (`src/core/admission.cpp`):**
-  - `optimized for`: Qwen3.8-27B (`qwen35`/`qwen35_loop`), Qwen3.8-Flash-Next (`qwen4exp`), Inkling 2 Mini (`inkling2_loop`).
-  - `verified`: Qwen3.6-27B-A3B (`qwen35moe`), Dory 1.0-4B (`dory`), Llama 2 7B (`llama`), Qwen2.5-VL-7B (`qwen2vl`), Qwen3-TTS-1.7B (`qwen3tts` with `--tts`).
-  - `runs`: any other GGUF architecture `libllama` loads that passes the spill guard (Qwen4-35B-A3B, Muse Glimmer 1.5 `muse-glimmer`, GPT-OSS 20B `gpt-oss`, Mistral Small 3.2 / Cydonia 24B, Gemma 4 E4B, Granite 4.2 8B).
-- **Chat dialects (`src/core/dialect.h`):** Qwen/generic (the `think` pair, `src/core/markers.h`), Inkling, Harmony (GPT-OSS), MuseGlimmer (`to=self` reasoning + ATEM XML tool calls), Gemma 4, Granite, Dory, Mistral/Llama.
-- **OpenCL kernel series (`contrib/llama.cpp/patches`):** 12 folded topic patches (`0000-01`..`0000-12`, covering original 0001–0096) + patches `0097`–`0604` (K-quant/IQ/NVFP4/MXFP4 XMX DPAS, Q4_0/Q8_0/Q5_0/IQ3_S/IQ4_NL experts, GDN replay & fusions, laminar decode/prefill, device-side DFlash walk, async tensor reads, per-device context serialization).
-- **Lever policy (`docs/decisions/2026-12-18-audited-levers-off-unless-proven.md`):** audited prefill/new switches ship off unless a proof record exists; proven decode levers ship on (`docs/decisions/2026-12-19-head-defaults.md`).
-- **Known refusal:** `--lane-ctx` (named lanes / unified KV) is refused at startup due to patch 0119 slot collision; use `--n-ctx` or `--parallel N`.
+  - `optimized for`: Qwen3.8-27B (`qwen35`/`qwen35_loop`), Qwen3.8-Flash-Next (`qwen4exp`),
+    Inkling 2 Mini (`inkling2_loop`).
+  - `verified`: Qwen3.6-27B-A3B (`qwen35moe`), Dory 1.0-4B (`dory`), Llama 2 7B (`llama`),
+    Qwen2.5-VL-7B (`qwen2vl`), Qwen3-TTS-1.7B (`qwen3tts` with `--tts`).
+  - `runs`: any other GGUF architecture `libllama` loads that passes the spill guard —
+    including Qwen4-35B-A3B (`qwen4exp`), Muse Glimmer 1.5 (`muse-glimmer`), Dory 2.0
+    (`dory2`), Neutrino-2 (`FV51` + EAGLE-3 v2), GPT-OSS 20B (`gpt-oss`), Mistral Small 3.2
+    / Cydonia 24B, Gemma 4 E4B, Granite 4.2 8B. A `runs` model logs a downgrade count at
+    start, disables token mode / `--tool-grammar`, and returns 400 on chat routes if the file
+    has no chat template.
+- **SYCL primary (promoted, verified on B60 / B70):** Qwen4-35B-A3B (`qwen4exp`, UD-Q4_K_M,
+  `0` downgrades, `0` CPU placements, `332k` ctx on B70) and Inkling 2 Mini (IQ4_NL + SWA +
+  `q8_0:q4_0` KV + DSpark, beats OpenCL across all 5 B60 cells).
+- **Chat dialects (`src/core/dialect.h`):** Qwen/generic (the `think` pair,
+  `src/core/markers.h`), Inkling, Harmony (GPT-OSS), MuseGlimmer (`to=self` reasoning + ATEM
+  XML tool calls), Gemma 4, Granite, Dory, Mistral/Llama.
+- **Kernel series (`contrib/llama.cpp/patches`):** 12 folded topic patches (`0000-01` ..
+  `0000-12`, covering original 0001–0096) + `0097`–`0625` (OpenCL: K-quant/IQ/NVFP4/MXFP4
+  XMX DPAS, Q4_0/Q8_0/Q5_0/IQ3_S/IQ4_NL experts, GDN replay & fusions, laminar decode/prefill,
+  device-side DFlash walk, async tensor reads, per-device context serialization) + `0700`–`0783`
+  (SYCL: Xe2 INT8 DPAS dense and routed MoE GEMMs, DPAS quantized-KV FA, Inkling-2 fusions,
+  Fusionator trace exporter, 27-entry fusion catalogue, laminar decode fusions, DFlash2
+  grouped causal conv, multi-column F32 matvec).
+- **SYCL Fusionator:** `GGML_SYCL_FUSIONATOR_TRACE` writes a `fusionator-trace` v1.1 file with
+  a probed device row and the 27-entry SYCL fusion catalogue. See `docs/fusionator.md`.
+- **Lever policy (`docs/decisions/2026-12-18-audited-levers-off-unless-proven.md`):** audited
+  prefill/new switches ship off unless a proof record exists; proven decode levers ship on
+  (`docs/decisions/2026-12-19-head-defaults.md`). Settlement is binary: default-ON after a
+  card-proven A/B, otherwise delete.
+- **Known refusal:** `--lane-ctx` (named lanes / unified KV) is refused at startup due to
+  patch 0119 slot collision; use `--n-ctx` or `--parallel N`.
 
 ## Contracts & Invariants
 
-- **Correctness bar:** mean KL against CPU/reference <= 0.03 nats (typically <= 0.005), 0 unaccepted `DOWNGRADE` keys, answer-quality gate against the previous release (`docs/decisions/2026-12-10-answer-quality-release-gate.md`).
-- **No silent truncation:** prompts exceeding context return HTTP 400 (`context_length_exceeded`).
-- **Spill guard:** device memory accounting vs `xe` VRAM size (B60 24,480 MiB / B70 32,656 MiB) + 422 MiB margin; refuses over-budget starts unless `--llama-allow-spill <GiB>` covers the spill with >= 2 GiB host `MemAvailable`.
-- **Single-card default:** refuses ambiguous start on multi-GPU hosts without `--device` or `ZE_AFFINITY_MASK`; two-card splitting only via `--llama-layer-split`.
-- **Strict request validation (`src/core/chat.cpp` `kRequestFieldRefusals`):** fields whose silent drop changes semantics return HTTP 400; unsupported diagnostic/sampler fields warn once per process.
-- **Security:** `--api-key-file` protects all routes except `GET/HEAD /health` and CORS preflights (keeps SHA-256 only); `--slots` never exposes prompt/generation text; `X-Request-Id` validated to `[A-Za-z0-9._:-]{1,128}` and logged as `rid=<id>`.
+- **Correctness bar:** mean KL against the reference at most 0.03 nats worse than the baseline
+  arm, argmax agreement at most 1 point lower, right facts and needle
+  (`docs/decisions/2026-12-10-answer-quality-release-gate.md`).
+- **No silent truncation:** prompts exceeding context return HTTP 400
+  (`context_length_exceeded`) with exact counts.
+- **Spill guard:** device memory accounting vs `xe` VRAM size (B60 24,480 MiB / B70
+  32,656 MiB) + 422 MiB margin; refuses over-budget starts unless `--llama-allow-spill <GiB>`
+  covers the spill with >= 2 GiB host `MemAvailable`.
+- **Single-card default:** refuses ambiguous start on multi-GPU hosts without `--device` or
+  `ZE_AFFINITY_MASK`; two-card splitting only via `--llama-layer-split`.
+- **Strict request validation (`src/core/chat.cpp` `kRequestFieldRefusals`):** fields whose
+  silent drop changes semantics return HTTP 400; unsupported diagnostic/sampler fields warn
+  once per process.
+- **Security:** `--api-key-file` protects all routes except `GET/HEAD /health` and CORS
+  preflights (keeps SHA-256 only); `--slots` never exposes prompt/generation text;
+  `X-Request-Id` validated to `[A-Za-z0-9._:-]{1,128}` and logged as `rid=<id>`.
+
+## Speculative Decoding SOP (every served model)
+
+1. **DFlash2 first:** if a compatible DFlash2 drafter GGUF exists, run a regime-matched card
+   A/B (`ARCINT_DFLASH_FEAT_DEV=1`, `ARCINT_DFLASH_WALK=1`, `ARCINT_VERIFY_WALK_DEV=1`,
+   `ARCINT_SPEC_TOPK=1`, `GGML_SYCL_DFLASH2_CONV=1` default-ON): require `fires > 0`, `T=0`
+   parity, `0` downgrades, `0` check mismatches, spill-guard fit at prod `--n-ctx`, across
+   short + 30k and `K={3,5,7}`.
+2. **Native MTP / model drafter:** if no DFlash2 drafter exists or DFlash2 loses the A/B,
+   evaluate native MTP (`--llama-mtp`) or the model's drafter (Inkling DSpark) under the same
+   parity + spill-guard + A/B gate.
+3. **Plain last:** serve without a drafter only if neither is available or both lose.
 
 ## HTTP Surface
 
-- `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/responses`, `GET /v1/responses/renderer` (feyntalk token mode)
+- `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/responses`,
+  `GET /v1/responses/renderer` (feyntalk token mode)
 - `POST /v1/embeddings`, `POST /embeddings` (requires `--embedding`)
-- `POST /v1/audio/speech`, `GET /v1/audio/voices` (requires `--tts`; server-enrolled voices only)
+- `POST /v1/audio/speech`, `GET /v1/audio/voices` (requires `--tts`; server-enrolled voices
+  only)
 - `POST /tokenize`, `POST /detokenize`
-- `GET /v1/models`, `GET /health`, `GET /props`, `GET /metrics` (`--metrics`), `GET /slots` (`--slots`)
+- `GET /v1/models`, `GET /health`, `GET /props`, `GET /metrics` (`--metrics`), `GET /slots`
+  (`--slots`)
 
 ## Key CLI Options (`arcint --help`)
 
-- **Model & device:** `--engine llama`, `--gguf FILE`, `--device GPU.N|NAME|CPU`, `--served-model-name NAME`, `--n-ctx N`, `--parallel N`, `--prefill-chunk N`, `--prefill-ubatch N`, `--queue-timeout S`
-- **Network & auth:** `--host ADDR`, `--port N`, `--http-threads N`, `--api-key KEY`, `--api-key-file PATH`, `--tls-cert FILE --tls-key FILE` (requires `-DARCINT_TLS=ON`), `--metrics`, `--slots`
-- **KV, checkpoints & memory:** `--llama-kv K[:V]`, `--llama-swa-window` / `--no-llama-swa-window`, `--llama-checkpoints N` (32), `--llama-checkpoint-step T` (8192), `--llama-reserve-cells N`, `--llama-allow-spill GIB`, `--llama-threads N`
-- **MoE & multi-card:** `--llama-cpu-moe N`, `--llama-expert-cache MIB[,MIB]`, `--llama-expert-profile FILE`, `--llama-layer-split K`
-- **Speculative decoding:** `--llama-mtp N`, `--llama-mtp-gguf FILE`, `--llama-mtp-vocab FILE`, `--llama-mtp-min-p P`, `--llama-mtp-card N`, `--llama-mtp-depth-max N`; `--llama-dflash-gguf FILE`, `--llama-dflash N`, `--llama-dflash-min-p P`, `--llama-dflash-ubatch N`, `--llama-dflash-kv K[:V]`, `--llama-dflash-shortlist K`
-- **Templates, tools & loop guard:** `--chat-template-file PATH`, `--chat-template-kwarg KEY=VALUE`, `--think-eog-mask`, `--tool-grammar`, `--tool-call-cut item|text`, `--loop-guard off|detect|nudge|slap|door|ladder|ladder-nodoor`, `--loop-guard-{door-grace,window,threshold,grace,match}`
-- **Sampling rows:** `--temp`, `--top-p`, `--top-k`, `--min-p`, `--repetition-penalty`, `--presence-penalty`; `--nothink-*`; `--answer-*`
-- **Multimodal & embeddings:** `--mmproj FILE`, `--tts`, `--tts-gen-device gpu|cpu`, `--tts-profiles DIR`; `--embedding`, `--pooling none|mean|cls|last`, `--embd-normalize N`
-- **Looped models:** `--llama-dory-loops`, `--llama-dory-kv`, `--llama-dory-max-loops`, `--llama-qwen35-loop-passes`
+- **Model & device:** `--engine llama`, `--gguf FILE`, `--device GPU.N|NAME|CPU`,
+  `--served-model-name NAME`, `--n-ctx N`, `--parallel N`, `--prefill-chunk N`,
+  `--prefill-ubatch N`, `--queue-timeout S`
+- **Network & auth:** `--host ADDR`, `--port N`, `--http-threads N`, `--api-key KEY`,
+  `--api-key-file PATH`, `--tls-cert FILE --tls-key FILE` (requires `-DARCINT_TLS=ON`),
+  `--metrics`, `--slots`
+- **KV, checkpoints & memory:** `--llama-kv K[:V]`, `--llama-swa-window` /
+  `--no-llama-swa-window`, `--llama-checkpoints N` (32), `--llama-checkpoint-step T` (8192),
+  `--llama-reserve-cells N`, `--llama-allow-spill GIB`, `--llama-threads N`
+- **MoE & multi-card:** `--llama-cpu-moe N`, `--llama-expert-cache MIB[,MIB]`,
+  `--llama-expert-profile FILE`, `--llama-layer-split K`
+- **Speculative decoding:** `--llama-mtp N`, `--llama-mtp-gguf FILE`, `--llama-mtp-vocab FILE`,
+  `--llama-mtp-min-p P`, `--llama-mtp-card N`, `--llama-mtp-depth-max N`;
+  `--llama-dflash-gguf FILE`, `--llama-dflash N`, `--llama-dflash-min-p P`,
+  `--llama-dflash-ubatch N`, `--llama-dflash-kv K[:V]`, `--llama-dflash-shortlist K`
+- **Templates, tools & loop guard:** `--chat-template-file PATH`,
+  `--chat-template-kwarg KEY=VALUE`, `--think-eog-mask`, `--tool-grammar`,
+  `--tool-call-cut item|text`, `--loop-guard off|detect|nudge|slap|door|ladder|ladder-nodoor`,
+  `--loop-guard-{door-grace,window,threshold,grace,match}`
+- **Sampling rows:** `--temp`, `--top-p`, `--top-k`, `--min-p`, `--repetition-penalty`,
+  `--presence-penalty`; `--nothink-*`; `--answer-*`
+- **Multimodal & embeddings:** `--mmproj FILE`, `--tts`, `--tts-gen-device gpu|cpu`,
+  `--tts-profiles DIR`; `--embedding`, `--pooling none|mean|cls|last`, `--embd-normalize N`
+- **Looped models:** `--llama-dory-loops`, `--llama-dory-kv`, `--llama-dory-max-loops`,
+  `--llama-qwen35-loop-passes`
 - **Test stub:** `--stub`, `--stub-delay-ms N`, `-v`, `-vv`, `--version`
+
+## Environment Switches
+
+- **Laminar / speculative (default-ON unless noted):** `ARCINT_DFLASH_FEAT_DEV`,
+  `ARCINT_DFLASH_WALK`, `ARCINT_VERIFY_WALK_DEV`, `ARCINT_SPEC_TOPK`, `ARCINT_GREEDY_DEVICE`,
+  `ARCINT_LOGITS_INPLACE`, `ARCINT_ARGMAX_SIMD`; opt-in `ARCINT_DFLASH_DEFER_INJECT`,
+  `ARCINT_MASK_DEV`, `ARCINT_DRAFT_HEAD_ARGMAX_DEV`, `ARCINT_SPEC_TOPK_CHECK`,
+  `ARCINT_VERIFY_WALK_DEV_CHECK`.
+- **SYCL (`GGML_SYCL_*`):** `GGML_SYCL_ENABLE_FUSION` (master fusion switch, default on),
+  `GGML_SYCL_DFLASH2_CONV` (default on), `GGML_SYCL_DENSE_I8_DPAS`, `GGML_SYCL_ENABLE_ESIMD`,
+  `GGML_SYCL_MMID_ESIMD`, `GGML_SYCL_DENSE_ESIMD_MAX_COLS`, `GGML_SYCL_ENABLE_DNN`,
+  `GGML_SYCL_FUSE_CONV_WINDOW`, `GGML_SYCL_MMID_IQ3S_DPAS`, `GGML_SYCL_GRAPH`,
+  `GGML_SYCL_DNN_DETERMINISTIC`, `GGML_SYCL_FUSIONATOR_TRACE` / `_STEPS` / `_SKIP` / `_FLAGS`,
+  `GGML_SYCL_FTRACE_DRAIN`.
+- **OpenCL (`GGML_OPENCL_*`):** `GGML_OPENCL_FA_PORT`, `GGML_OPENCL_FA_PORT_SPLIT`,
+  `GGML_OPENCL_DEPTH_MIX`, `GGML_OPENCL_BANK_STREAM`, `LLAMA_EXPERT_CACHE_CPU_MISSES`,
+  `LLAMA_SLOT_LOAN_MIB`, `LLAMA_KV_STREAM_UNSAFE`, `GGML_OPENCL_FA_PAGED_OVERLAP`.
+- **Test / fault-injection (never on serving units):** `GGML_OPENCL_FA_PORT_PROBE`,
+  `GGML_OPENCL_FA_PORT_RED`, `GGML_OPENCL_CPY_TRANSPOSE_RED`, `GGML_OPENCL_DEPTH_MIX_OPTS`,
+  `GGML_OPENCL_FA_BIAS_GQA_FAIL`.
+- Every switch, its class, its default and its evidence row: **`docs/switches.md`**.
 
 ## Repository Layout
 
-- `src/`: `config`, `util/`, `core/` (admission, chat, dialect, reasoning, toolcall, toolgrammar, sampling, spill_guard, loop guard), `exec/` (backend_llama, backend_stub, llama_spec, llama_dflash, llama_dspark, opencl_card_select), `api/`, `http/`
-- `contrib/llama.cpp/`: patch series (`patches/`), `apply-series.sh`, reference drafts (`drafts/`), `README.md`
-- `contrib/`: `packaging/` (`.deb` recipes), `systemd/` (example units), `sdcpp/` (`arcint-imggen`), `whisper/` (`arcint-stt`), `refkernels/trellis-fa/`, `llama-eval-dump/`, `llama-loan-kld/`
-- `docs/`: `llama-engine.md`, `concepts.md`, `switches.md`, `decisions/`, `docker.md`, `embedding-service.md`, `speech-service.md`, `imggen.md`, `imggen-service.md`, `feyntalk.md`, `sop-card-window.md`, `release-checklist.md`
-- `tools/`: scoreboard, gates, kernel tuning (`kq_tune/`), DSpark/MTP converters, diagnostics
-- `tests/`: device-free `unit` ctest suite (`tests/test_*.cpp`, `tests/python/`) and GPU acceptance harness (`tests/acceptance/`)
+- `src/`: `config`, `util/`, `core/` (admission, chat, dialect, reasoning, toolcall,
+  toolgrammar, sampling, spill_guard, loop guard), `exec/` (backend_llama, backend_stub,
+  llama_spec, llama_dflash, llama_dspark, ftrace_phase, opencl_card_select), `api/`, `http/`
+- `contrib/llama.cpp/`: patch series (`patches/`), `apply-series.sh`, reference drafts
+  (`drafts/`), `README.md`
+- `contrib/`: `fusionator/ggml-opmap.json`, `packaging/` (`.deb` recipes), `systemd/` (example
+  units), `sdcpp/` (`arcint-imggen`), `whisper/` (`arcint-stt`), `refkernels/trellis-fa/`,
+  `llama-eval-dump/`, `llama-loan-kld/`
+- `docs/`: `benchmarks.md`, `models.md`, `fusionator.md`, `switches.md`, `llama-engine.md`,
+  `concepts.md`, `decisions/`, `campaigns/movetosycl.md`, `docker.md`, `embedding-service.md`,
+  `speech-service.md`, `imggen.md`, `imggen-service.md`, `feyntalk.md`, `sop-card-window.md`,
+  `release-checklist.md`, `neutrino2-howto.md`
+- `tools/`: scoreboard, gates, kernel tuning (`kq_tune/`), DSpark/MTP converters, diagnostics,
+  `ftrace_launch_compare.py`
+- `tests/`: device-free `unit` ctest suite (`tests/test_*.cpp`, `tests/python/`) and GPU
+  acceptance harness (`tests/acceptance/`)
 - `third_party/`: vendored `cpp-httplib`, `nlohmann/json`, `minja`
 
 ## Build
 
 ```bash
-# Stub + device-free unit tests
+# Stub + device-free unit tests (any Linux, no card)
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j"$(nproc)"
 ctest --test-dir build --output-on-failure -L unit
 
-# Serving build (llama.cpp @ 74e7f44 with contrib/llama.cpp/patches applied)
+# SYCL AOT serving build (primary Battlemage backend)
+source /opt/intel/oneapi/setvars.sh
 contrib/llama.cpp/apply-series.sh <llama.cpp>
-cmake -S . -B build-ll -DARCINT_LLAMA=ON -DARCINT_LLAMA_DIR=<llama.cpp> \
-      -DCMAKE_BUILD_TYPE=Release -DGGML_OPENCL_USE_ADRENO_KERNELS=OFF
+cmake -S . -B build-sycl -G Ninja \
+      -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx \
+      -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
+      -DARCINT_LLAMA=ON -DARCINT_BACKEND=sycl -DARCINT_LLAMA_DIR=<llama.cpp> \
+      -DARCINT_SYCL_AOT_TARGETS=bmg-g21 \
+      -DARCINT_GIT_SHA=$(git rev-parse --short=12 HEAD)
+cmake --build build-sycl -j4 --target arcint
+
+# OpenCL serving build (fallback / runner-up models)
+cmake -S . -B build-ll -DARCINT_LLAMA=ON -DARCINT_BACKEND=opencl \
+      -DARCINT_LLAMA_DIR=<llama.cpp> -DCMAKE_BUILD_TYPE=Release \
+      -DGGML_OPENCL_USE_ADRENO_KERNELS=OFF \
+      -DARCINT_GIT_SHA=$(git rev-parse --short=12 HEAD)
 cmake --build build-ll -j"$(nproc)"
 ```
+
+- `-DARCINT_TLS=ON` links OpenSSL and enables `--tls-cert`/`--tls-key` (omitted by default);
+  `-DARCINT_WERROR=ON` for warning-clean builds; the test ladder is in `DEVELOPMENT.md`.
+- **GPU runtime (Debian trixie):** Intel's release `.deb` packages from
+  [intel/compute-runtime](https://github.com/intel/compute-runtime/releases) (with matching
+  IGC, gmmlib and Level Zero loader) plus `ocl-icd` under the `xe` driver.
+- **Packaging & containers:** Debian recipes in `contrib/packaging` (`arcint`,
+  `arcint-imggen`, `arcint-stt`); container docs in `docs/docker.md`.
+
+## Links
+
+- `llm.txt` — full CLI flags, environment switches, serving profiles, setup details
+- `docs/fusionator.md` — Fusionator developer guide (trace → fusion workflow, catalogue
+  invariant, landing checklist)
+- `docs/benchmarks.md` — full benchmark matrices and dated public comparison citations
+- `docs/models.md` — supported models, runner-ups, companion services, per-model limits
+- `docs/switches.md` — every environment switch, its class and its evidence
+- `docs/llama-engine.md`, `docs/concepts.md` — engine mechanisms and kernel catalogue
+- `docs/campaigns/movetosycl.md` — SYCL migration log and measured gates
+- `DESIGN.md`, `CHANGELOG.md`, `DEVELOPMENT.md`, `CONTRIBUTING.md`
